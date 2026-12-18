@@ -27,7 +27,7 @@ struct ScalkBridgeTests {
         #expect(res.ok)
         #expect(res.primary == "355/226")
         #expect(res.exact)
-        #expect(res.secondary?.hasPrefix("1.57079") == true)
+        #expect(res.secondary?.contains("1.57079") == true)
     }
 
     @Test("PEMDAS infix arithmetic evaluates accurately")
@@ -63,7 +63,8 @@ struct ScalkBridgeTests {
         let bridge = ScalkBridge()
         let res = bridge.eval("cv 100 fpm m/s")
         #expect(res.ok)
-        #expect(res.primary.contains("0.508"))
+        #expect(res.primary == "127/250 m/s")
+        #expect(res.secondary?.contains("0.508") == true)
         #expect(res.copyAscii.contains("m/s"))
     }
 
