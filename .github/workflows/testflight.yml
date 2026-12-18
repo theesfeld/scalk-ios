@@ -90,8 +90,9 @@ jobs:
           BUILD_NUMBER: ${{ steps.version.outputs.build_number }}
         run: |
           set -eu
+          CLEAN_TEAM="$(printf '%s' "$APPLE_TEAM_ID" | tr -d '[:space:]')"
           brew install xcodegen
-          awk -v team="$APPLE_TEAM_ID" -v mver="$MARKETING_VERSION" -v bver="$BUILD_NUMBER" '
+          awk -v team="$CLEAN_TEAM" -v mver="$MARKETING_VERSION" -v bver="$BUILD_NUMBER" '
             /^[[:space:]]*DEVELOPMENT_TEAM:/ { sub(/:.*/, ": \"" team "\"") }
             /^[[:space:]]*MARKETING_VERSION:/ { sub(/:.*/, ": \"" mver "\"") }
             /^[[:space:]]*CURRENT_PROJECT_VERSION:/ { sub(/:.*/, ": \"" bver "\"") }
@@ -101,19 +102,33 @@ jobs:
           xcodegen generate
           test -d scalk.xcodeproj
 
-      - name: Prepare temporary App Store Connect API key
-        id: asc_key
+      - name: Archive, Cloud-Sign & Upload to TestFlight
         shell: sh
         env:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_PRIVATE_KEY_P8: ${{ secrets.ASC_PRIVATE_KEY_P8 }}
+          MARKETING_VERSION: ${{ steps.version.outputs.marketing_version }}
+          BUILD_NUMBER: ${{ steps.version.outputs.build_number }}
         run: |
           set -eu
           CLEAN_TEAM="$(printf '%s' "$APPLE_TEAM_ID" | tr -d '[:space:]')"
           CLEAN_KEY_ID="$(printf '%s' "$ASC_KEY_ID" | tr -d '[:space:]')"
           CLEAN_ISSUER="$(printf '%s' "$ASC_ISSUER_ID" | tr -d '[:space:]')"
+
+          # Non-secret format diagnostics (lengths/patterns only, never prints values)
+          echo "Secret shape check: team_len=$(printf '%s' "$CLEAN_TEAM" | wc -c | tr -d ' '), key_id_len=$(printf '%s' "$CLEAN_KEY_ID" | wc -c | tr -d ' '), issuer_len=$(printf '%s' "$CLEAN_ISSUER" | wc -c | tr -d ' ')"
+          if ! printf '%s' "$CLEAN_ISSUER" | grep -Eq '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'; then
+            echo "WARNING: ASC_ISSUER_ID does not look like a 36-char UUID (8-4-4-4-12)." >&2
+          fi
+          if ! printf '%s' "$CLEAN_KEY_ID" | grep -Eq '^[A-Za-z0-9]{8,12}$'; then
+            echo "WARNING: ASC_KEY_ID does not look like a 10-char Key ID." >&2
+          fi
+          if ! printf '%s' "$CLEAN_TEAM" | grep -Eq '^[A-Za-z0-9]{10}$'; then
+            echo "WARNING: APPLE_TEAM_ID does not look like a 10-char Apple Team ID." >&2
+          fi
+
           KEY_PATH="${RUNNER_TEMP}/AuthKey_${CLEAN_KEY_ID}.p8"
           umask 077
           case "$ASC_PRIVATE_KEY_P8" in
@@ -129,19 +144,7 @@ jobs:
             echo "ERROR: ASC_PRIVATE_KEY_P8 is not a valid PEM private key." >&2
             exit 1
           }
-          printf 'key_path=%s\n' "$KEY_PATH" >> "$GITHUB_OUTPUT"
-          printf 'team_id=%s\n' "$CLEAN_TEAM" >> "$GITHUB_OUTPUT"
-          printf 'key_id=%s\n' "$CLEAN_KEY_ID" >> "$GITHUB_OUTPUT"
-          printf 'issuer_id=%s\n' "$CLEAN_ISSUER" >> "$GITHUB_OUTPUT"
 
-      - name: Archive Release build for iOS & embed App Group entitlements
-        shell: sh
-        env:
-          APPLE_TEAM_ID: ${{ steps.asc_key.outputs.team_id }}
-          MARKETING_VERSION: ${{ steps.version.outputs.marketing_version }}
-          BUILD_NUMBER: ${{ steps.version.outputs.build_number }}
-        run: |
-          set -eu
           # 1. Build unsigned Release archive (Apple Cloud Signing signs during export + upload)
           xcodebuild archive \
             -project scalk.xcodeproj \
@@ -149,7 +152,7 @@ jobs:
             -configuration Release \
             -destination "generic/platform=iOS" \
             -archivePath "${RUNNER_TEMP}/scalk.xcarchive" \
-            DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
+            DEVELOPMENT_TEAM="$CLEAN_TEAM" \
             MARKETING_VERSION="$MARKETING_VERSION" \
             CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
             CODE_SIGNING_ALLOWED=NO
@@ -162,15 +165,7 @@ jobs:
           fi
           codesign --entitlements ScalkApp/Scalk.entitlements --force --sign "-" "$APP_BUNDLE"
 
-      - name: Export & Upload to TestFlight (Apple Cloud Signing)
-        shell: sh
-        env:
-          APPLE_TEAM_ID: ${{ steps.asc_key.outputs.team_id }}
-          ASC_ISSUER_ID: ${{ steps.asc_key.outputs.issuer_id }}
-          ASC_KEY_ID: ${{ steps.asc_key.outputs.key_id }}
-          KEY_PATH: ${{ steps.asc_key.outputs.key_path }}
-        run: |
-          set -eu
+          # 3. Export + Apple Cloud-Managed Signing + Direct Upload to TestFlight
           EXPORT_PLIST="${RUNNER_TEMP}/ExportOptions.plist"
           cat > "$EXPORT_PLIST" <<EOF
           <?xml version="1.0" encoding="UTF-8"?>
@@ -184,7 +179,7 @@ jobs:
             <key>signingStyle</key>
             <string>automatic</string>
             <key>teamID</key>
-            <string>${APPLE_TEAM_ID}</string>
+            <string>${CLEAN_TEAM}</string>
             <key>uploadSymbols</key>
             <true/>
             <key>manageAppVersionAndBuildNumber</key>
@@ -193,14 +188,34 @@ jobs:
           </plist>
           EOF
 
+          set +e
           xcodebuild -exportArchive \
             -archivePath "${RUNNER_TEMP}/scalk.xcarchive" \
             -exportPath "${RUNNER_TEMP}/export" \
             -exportOptionsPlist "$EXPORT_PLIST" \
             -allowProvisioningUpdates \
             -authenticationKeyPath "$KEY_PATH" \
-            -authenticationKeyID "$ASC_KEY_ID" \
-            -authenticationKeyIssuerID "$ASC_ISSUER_ID"
+            -authenticationKeyID "$CLEAN_KEY_ID" \
+            -authenticationKeyIssuerID "$CLEAN_ISSUER"
+          EXPORT_RC=$?
+          set -e
+
+          if [ "$EXPORT_RC" -ne 0 ]; then
+            echo "--- Xcode Distribution Failure Diagnostics ---" >&2
+            DIST_LOG_DIR="$(ls -td "${TMPDIR:-/tmp}"/ScalkApp_*.xcdistributionlogs 2>/dev/null | head -n 1 || true)"
+            if [ -n "$DIST_LOG_DIR" ] && [ -d "$DIST_LOG_DIR" ]; then
+              for LOGF in "$DIST_LOG_DIR/IDEDistribution.critical.log" "$DIST_LOG_DIR/IDEDistribution.standard.log"; do
+                if [ -f "$LOGF" ]; then
+                  echo "=== $(basename "$LOGF") ===" >&2
+                  grep -iE "error|fail|status|auth|token|profile|cert|team|bundle|group|permission|forbidden|unauthorized|expired|reason|detail|code" "$LOGF" | tail -n 80 >&2 || true
+                fi
+              done
+            fi
+            exit "$EXPORT_RC"
+          fi
+
+          rm -f "$KEY_PATH"
+          echo "Uploaded scalk ${MARKETING_VERSION} (build ${BUILD_NUMBER}) to TestFlight!"
 
       - name: Scrub temporary App Store Connect API key & signing artifacts
         if: always()
