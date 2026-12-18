@@ -252,15 +252,286 @@ struct ScalkBridgeTests {
         #expect(prefs.displayDigits == AppPreferences.maxDisplayDigits)
         prefs.formatMode = 9
         #expect(prefs.formatMode == 3)
-        #expect(prefs.showBaseConversions == false)
+        #expect(prefs.showDecimalPreview == true)
+        #expect(prefs.showHexPreview == false)
+        #expect(prefs.showOctalPreview == false)
+        #expect(prefs.showBinaryPreview == false)
         #expect(prefs.showGhostPreview == true)
-        prefs.showBaseConversions = true
+
+        prefs.showDecimalPreview = false
+        prefs.showHexPreview = true
+        prefs.showOctalPreview = true
+        prefs.showBinaryPreview = true
         prefs.showGhostPreview = false
         prefs.setMacro("cv fpm m/s", for: "^")
+
         let reloaded = AppPreferences(defaults: defaults)
-        #expect(reloaded.showBaseConversions == true)
+        #expect(reloaded.showDecimalPreview == false)
+        #expect(reloaded.showHexPreview == true)
+        #expect(reloaded.showOctalPreview == true)
+        #expect(reloaded.showBinaryPreview == true)
         #expect(reloaded.showGhostPreview == false)
         #expect(reloaded.macro(for: "^") == "cv fpm m/s")
+
+        reloaded.resetAllToDefaults()
+        #expect(reloaded.showDecimalPreview == true)
+        #expect(reloaded.showHexPreview == false)
+        #expect(reloaded.showOctalPreview == false)
+        #expect(reloaded.showBinaryPreview == false)
+        #expect(reloaded.showGhostPreview == true)
+        #expect(reloaded.macro(for: "^") == nil)
+    }
+
+    @Test("AppPreferences persists custom templates add, reload, and remove")
+    @MainActor
+    func customTemplatesPersistence() {
+        let suiteName = "com.theesfeld.scalk.tests.templates.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let prefs = AppPreferences(defaults: defaults)
+        #expect(prefs.customTemplates.isEmpty)
+
+        // Blank title or body is rejected cleanly
+        #expect(prefs.addCustomTemplate(title: "   ", body: "* 5 6") == nil)
+        #expect(prefs.addCustomTemplate(title: "Empty", body: "\n  ") == nil)
+        #expect(prefs.customTemplates.isEmpty)
+
+        let added = prefs.addCustomTemplate(
+            title: "  HVAC CFM  ",
+            body: "area = 2.5\nvel = 600\n* area vel"
+        )
+        #expect(added != nil)
+        #expect(added?.title == "HVAC CFM")
+        #expect(prefs.customTemplates.count == 1)
+
+        // Persistence round-trip
+        let reloaded = AppPreferences(defaults: defaults)
+        #expect(reloaded.customTemplates.count == 1)
+        #expect(reloaded.customTemplates.first?.title == "HVAC CFM")
+        #expect(reloaded.customTemplates.first?.body == "area = 2.5\nvel = 600\n* area vel")
+
+        // Remove persists cleanly
+        if let id = reloaded.customTemplates.first?.id {
+            reloaded.removeCustomTemplate(id: id)
+        }
+        #expect(reloaded.customTemplates.isEmpty)
+        let afterRemove = AppPreferences(defaults: defaults)
+        #expect(afterRemove.customTemplates.isEmpty)
+    }
+
+    @Test("Undo banner supports clear/restore/dismiss and yields cleanly to user interaction")
+    @MainActor
+    func sessionStoreUndoLifecycle() {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("scalk-undo-tests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let io = ScalkDocumentIO(baseDirectory: tempDir)
+        let store = ScalkSessionStore(bridge: ScalkBridge(), documentIO: io)
+
+        store.evaluateExpression("* 5 6")
+        store.evaluateExpression("/ 5 2")
+        #expect(store.entries.count == 2)
+
+        // Clear tape arms Undo banner and clears any competing status toast
+        store.showStatus("Copied")
+        #expect(store.statusMessage == "Copied")
+        store.clearTapeWithUndo()
+        #expect(store.entries.isEmpty)
+        #expect(store.canUndoClear == true)
+        #expect(store.lastUndoLabel == "Tape cleared")
+        #expect(store.statusMessage == nil)
+
+        // Undo restores all entries and shows confirmation toast
+        store.undoLastClear()
+        #expect(store.canUndoClear == false)
+        #expect(store.lastUndoLabel == nil)
+        #expect(store.entries.count == 2)
+        #expect(store.lastResult?.primary == "5/2")
+        #expect(store.statusMessage == "Restored")
+
+        // Explicit dismissUndo() clears banner without restoring
+        store.clearTapeWithUndo()
+        #expect(store.canUndoClear == true)
+        store.dismissUndo()
+        #expect(store.canUndoClear == false)
+        #expect(store.lastUndoLabel == nil)
+        #expect(store.entries.isEmpty)
+
+        // Typing/interaction immediately dismisses an active Undo toast
+        store.evaluateExpression("* 3 4")
+        store.clearTapeWithUndo()
+        #expect(store.canUndoClear == true)
+        store.appendToken("7")
+        #expect(store.canUndoClear == false)
+
+        store.evaluateCurrentInput()
+        store.clearTapeWithUndo()
+        #expect(store.canUndoClear == true)
+        store.appendOperator("+")
+        #expect(store.canUndoClear == false)
+
+        store.clearInput()
+        store.evaluateExpression("+ 1 2")
+        store.clearTapeWithUndo()
+        #expect(store.canUndoClear == true)
+        store.insertAns()
+        #expect(store.canUndoClear == false)
+
+        store.clearInput()
+        store.evaluateExpression("+ 1 2")
+        store.clearTapeWithUndo()
+        #expect(store.canUndoClear == true)
+        store.insertSmartParens()
+        #expect(store.canUndoClear == false)
+
+        store.clearInput()
+        store.evaluateExpression("+ 1 2")
+        store.clearTapeWithUndo()
+        #expect(store.canUndoClear == true)
+        store.insertSpace()
+        #expect(store.canUndoClear == false)
+
+        store.evaluateExpression("+ 1 2")
+        store.clearTapeWithUndo()
+        #expect(store.canUndoClear == true)
+        store.evaluateCurrentInput()
+        #expect(store.canUndoClear == false)
+
+        store.evaluateExpression("+ 1 2")
+        store.createNotebook(title: "Second")
+        let secondID = store.activeNotebookID
+        store.evaluateExpression("* 2 9")
+        store.clearTapeWithUndo()
+        #expect(store.canUndoClear == true)
+        if let firstID = store.notebooks.first(where: { $0.id != secondID })?.id {
+            store.selectNotebook(firstID)
+        }
+        #expect(store.canUndoClear == false)
+    }
+
+    @Test("Session store QoL: empty equals, deduped errors, operator backspace, smart spacing")
+    @MainActor
+    func sessionStoreQoLBehaviors() {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("scalk-qol-tests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let io = ScalkDocumentIO(baseDirectory: tempDir)
+        let store = ScalkSessionStore(bridge: ScalkBridge(), documentIO: io)
+
+        // Pressing `=` on empty or whitespace input stays completely calm
+        store.inputText = "   "
+        let emptyRes = store.evaluateCurrentInput()
+        #expect(emptyRes == nil)
+        #expect(store.entries.isEmpty)
+        #expect(store.lastError == nil)
+        #expect(store.inputText.isEmpty)
+
+        // Pressing `=` twice on an error does not duplicate error rows
+        store.inputText = "(/ 1 0)"
+        let err1 = store.evaluateCurrentInput()
+        #expect(err1?.ok == false)
+        #expect(store.entries.count == 1)
+        let err2 = store.evaluateCurrentInput()
+        #expect(err2?.ok == false)
+        #expect(store.entries.count == 1)
+
+        // Backspace removes operator + trailing space cleanly in 1 tap
+        store.clearInput()
+        store.appendOperator("+")
+        #expect(store.inputText == "+ ")
+        store.backspace()
+        #expect(store.inputText.isEmpty)
+
+        store.insertSmartParens()
+        store.appendOperator("+")
+        #expect(store.inputText == "(+ ")
+        store.backspace()
+        #expect(store.inputText == "(")
+
+        store.clearInput()
+        store.appendToken("5")
+        store.appendOperator("+")
+        #expect(store.inputText == "5 + ")
+        store.backspace()
+        #expect(store.inputText == "5 ")
+        store.backspace()
+        #expect(store.inputText == "5")
+
+        // Smart spacing prevents token gluing while preserving digits, decimals, fractions, and exponents
+        store.clearInput()
+        store.appendToken("5")
+        store.insertAns()
+        #expect(store.inputText == "5 ans")
+        store.appendToken("6")
+        #expect(store.inputText == "5 ans 6")
+
+        store.clearInput()
+        store.appendToken("5")
+        store.appendToken("30")
+        #expect(store.inputText == "5 30")
+
+        store.clearInput()
+        store.appendToken("5")
+        store.appendToken("6")
+        store.appendToken(".")
+        store.appendToken("2")
+        #expect(store.inputText == "56.2")
+
+        store.clearInput()
+        store.appendToken("5")
+        store.appendToken("/")
+        store.appendToken("2")
+        #expect(store.inputText == "5/2")
+    }
+
+    @Test("Widget secondary preview respects all 4 preview toggles and never leaks 0x1e")
+    @MainActor
+    func widgetSecondaryPreviewFiltering() {
+        let suiteName = "com.theesfeld.scalk.tests.widget.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let prefs = AppPreferences(defaults: defaults)
+        let intRes = ScalkEvalResult(
+            ok: true,
+            primary: "30",
+            secondary: "0x1e",
+            tertiary: "0b11110",
+            secondaryIsExact: true,
+            typeName: "int",
+            exact: true
+        )
+        let ratRes = ScalkEvalResult(
+            ok: true,
+            primary: "5/2",
+            secondary: "= 2.5",
+            secondaryIsExact: true,
+            typeName: "rat",
+            exact: true
+        )
+
+        // Defaults: decimal ON, hex/oct/bin OFF -> no 0x1e leak, clean `= 2.5` without double `= =`
+        #expect(ScalkSessionStore.formattedWidgetSecondaryPreview(for: intRes, preferences: prefs) == nil)
+        #expect(ScalkSessionStore.formattedWidgetSecondaryPreview(for: ratRes, preferences: prefs) == "= 2.5")
+
+        // Turning decimal OFF hides `= 2.5`
+        prefs.showDecimalPreview = false
+        #expect(ScalkSessionStore.formattedWidgetSecondaryPreview(for: ratRes, preferences: prefs) == nil)
+
+        // Enabling each base individually surfaces only the requested base(s)
+        prefs.showHexPreview = true
+        #expect(ScalkSessionStore.formattedWidgetSecondaryPreview(for: intRes, preferences: prefs) == "0x1e")
+
+        prefs.showHexPreview = false
+        prefs.showOctalPreview = true
+        #expect(ScalkSessionStore.formattedWidgetSecondaryPreview(for: intRes, preferences: prefs) == "0o36")
+
+        prefs.showOctalPreview = false
+        prefs.showBinaryPreview = true
+        #expect(ScalkSessionStore.formattedWidgetSecondaryPreview(for: intRes, preferences: prefs) == "0b11110")
     }
 
     @Test("v2.0 FFI: non-mutating evalPreview, userBindings, and sampleFunction")

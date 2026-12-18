@@ -114,6 +114,21 @@ public struct AppGroupSharedState: Codable, Sendable, Equatable {
     }
 }
 
+// MARK: - User Custom Templates
+
+/// User-saved custom formula or multi-line workflow template persisted in `AppPreferences`.
+public struct ScalkCustomTemplate: Identifiable, Codable, Hashable, Sendable {
+    public var id: UUID
+    public var title: String
+    public var body: String
+
+    public init(id: UUID = UUID(), title: String, body: String) {
+        self.id = id
+        self.title = title
+        self.body = body
+    }
+}
+
 // MARK: - Observable User Preferences
 
 @Observable
@@ -148,9 +163,13 @@ public final class AppPreferences {
         static let formatMode = "scalk.pref.formatMode"
         static let hapticsEnabled = "scalk.pref.hapticsEnabled"
         static let pinDynamicIsland = "scalk.pref.pinDynamicIsland"
-        static let showBaseConversions = "scalk.pref.showBaseConversions"
+        static let showDecimalPreview = "scalk.pref.showDecimalPreview"
+        static let showHexPreview = "scalk.pref.showHexPreview"
+        static let showOctalPreview = "scalk.pref.showOctalPreview"
+        static let showBinaryPreview = "scalk.pref.showBinaryPreview"
         static let showGhostPreview = "scalk.pref.showGhostPreview"
         static let customKeyMacros = "scalk.pref.customKeyMacros"
+        static let customTemplates = "scalk.pref.customTemplates"
     }
 
     @ObservationIgnored private let defaults: UserDefaults
@@ -177,6 +196,7 @@ public final class AppPreferences {
             let clamped = min(max(fontSize, Self.minFontSize), Self.maxFontSize)
             if clamped != fontSize {
                 fontSize = clamped
+                return
             }
             persist(clamped, forKey: Keys.fontSize)
         }
@@ -195,6 +215,7 @@ public final class AppPreferences {
             let clamped = min(max(displayDigits, Self.minDisplayDigits), Self.maxDisplayDigits)
             if clamped != displayDigits {
                 displayDigits = clamped
+                return
             }
             persist(clamped, forKey: Keys.displayDigits)
         }
@@ -206,6 +227,7 @@ public final class AppPreferences {
             let clamped = min(max(formatMode, 0), 3)
             if clamped != formatMode {
                 formatMode = clamped
+                return
             }
             persist(clamped, forKey: Keys.formatMode)
         }
@@ -219,8 +241,20 @@ public final class AppPreferences {
         didSet { persist(pinDynamicIsland, forKey: Keys.pinDynamicIsland) }
     }
 
-    public var showBaseConversions: Bool {
-        didSet { persist(showBaseConversions, forKey: Keys.showBaseConversions) }
+    public var showDecimalPreview: Bool {
+        didSet { persist(showDecimalPreview, forKey: Keys.showDecimalPreview) }
+    }
+
+    public var showHexPreview: Bool {
+        didSet { persist(showHexPreview, forKey: Keys.showHexPreview) }
+    }
+
+    public var showOctalPreview: Bool {
+        didSet { persist(showOctalPreview, forKey: Keys.showOctalPreview) }
+    }
+
+    public var showBinaryPreview: Bool {
+        didSet { persist(showBinaryPreview, forKey: Keys.showBinaryPreview) }
     }
 
     public var showGhostPreview: Bool {
@@ -230,6 +264,11 @@ public final class AppPreferences {
     /// Optional per-key long-press macro overrides keyed by key ID (`"^"`, `"*"`, `"-"`, `"/"`, `"()"`, `"0"`).
     public var customKeyMacros: [String: String] {
         didSet { persistJSON(customKeyMacros, forKey: Keys.customKeyMacros) }
+    }
+
+    /// Persisted user-defined custom templates for the Function & Template drawer.
+    public var customTemplates: [ScalkCustomTemplate] {
+        didSet { persistJSON(customTemplates, forKey: Keys.customTemplates) }
     }
 
     /// Most recently persisted Widget & Dynamic Island state (ignored by SwiftUI observation to prevent double re-renders).
@@ -306,10 +345,28 @@ public final class AppPreferences {
             self.pinDynamicIsland = false
         }
 
-        if resolvedDefaults.object(forKey: Keys.showBaseConversions) != nil {
-            self.showBaseConversions = resolvedDefaults.bool(forKey: Keys.showBaseConversions)
+        if resolvedDefaults.object(forKey: Keys.showDecimalPreview) != nil {
+            self.showDecimalPreview = resolvedDefaults.bool(forKey: Keys.showDecimalPreview)
         } else {
-            self.showBaseConversions = false
+            self.showDecimalPreview = true
+        }
+
+        if resolvedDefaults.object(forKey: Keys.showHexPreview) != nil {
+            self.showHexPreview = resolvedDefaults.bool(forKey: Keys.showHexPreview)
+        } else {
+            self.showHexPreview = false
+        }
+
+        if resolvedDefaults.object(forKey: Keys.showOctalPreview) != nil {
+            self.showOctalPreview = resolvedDefaults.bool(forKey: Keys.showOctalPreview)
+        } else {
+            self.showOctalPreview = false
+        }
+
+        if resolvedDefaults.object(forKey: Keys.showBinaryPreview) != nil {
+            self.showBinaryPreview = resolvedDefaults.bool(forKey: Keys.showBinaryPreview)
+        } else {
+            self.showBinaryPreview = false
         }
 
         if resolvedDefaults.object(forKey: Keys.showGhostPreview) != nil {
@@ -323,6 +380,13 @@ public final class AppPreferences {
             self.customKeyMacros = decodedMacros
         } else {
             self.customKeyMacros = [:]
+        }
+
+        if let templateData = resolvedDefaults.data(forKey: Keys.customTemplates),
+           let decodedTemplates = try? JSONDecoder().decode([ScalkCustomTemplate].self, from: templateData) {
+            self.customTemplates = decodedTemplates
+        } else {
+            self.customTemplates = []
         }
 
         self.sharedState = AppGroupSharedState.load(from: resolvedDefaults)
@@ -367,15 +431,17 @@ public final class AppPreferences {
 
     /// Returns the user's custom long-press macro snippet for `keyID`, or `nil` when using the default.
     public func macro(for keyID: String) -> String? {
-        guard let value = customKeyMacros[keyID], !value.isEmpty else {
+        guard let value = customKeyMacros[keyID],
+              !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else {
             return nil
         }
         return value
     }
 
-    /// Sets or clears (`nil` / empty string) a custom long-press macro snippet for `keyID`.
+    /// Sets or clears (`nil` / blank string) a custom long-press macro snippet for `keyID`.
     public func setMacro(_ snippet: String?, for keyID: String) {
-        if let snippet, !snippet.isEmpty {
+        if let snippet, !snippet.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             customKeyMacros[keyID] = snippet
         } else {
             customKeyMacros.removeValue(forKey: keyID)
@@ -384,6 +450,39 @@ public final class AppPreferences {
 
     public func resetKeyMacros() {
         customKeyMacros = [:]
+    }
+
+    /// Saves a new custom template (inserted at the top), ignoring blank titles or bodies.
+    @discardableResult
+    public func addCustomTemplate(title: String, body: String) -> ScalkCustomTemplate? {
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanBody = body
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanTitle.isEmpty, !cleanBody.isEmpty else { return nil }
+        let template = ScalkCustomTemplate(title: cleanTitle, body: cleanBody)
+        customTemplates.insert(template, at: 0)
+        return template
+    }
+
+    /// Updates an existing custom template by `id`, ignoring blank titles or bodies.
+    public func updateCustomTemplate(id: UUID, title: String, body: String) {
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanBody = body
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanTitle.isEmpty, !cleanBody.isEmpty,
+              let idx = customTemplates.firstIndex(where: { $0.id == id })
+        else { return }
+        customTemplates[idx].title = cleanTitle
+        customTemplates[idx].body = cleanBody
+    }
+
+    /// Removes the custom template matching `id`.
+    public func removeCustomTemplate(id: UUID) {
+        customTemplates.removeAll { $0.id == id }
     }
 
     /// Select a built-in adaptive output accent preset and clear any custom hex override.
@@ -457,7 +556,10 @@ public final class AppPreferences {
         formatMode = 0
         hapticsEnabled = true
         pinDynamicIsland = false
-        showBaseConversions = false
+        showDecimalPreview = true
+        showHexPreview = false
+        showOctalPreview = false
+        showBinaryPreview = false
         showGhostPreview = true
         customKeyMacros = [:]
     }

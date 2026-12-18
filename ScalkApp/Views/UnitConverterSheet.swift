@@ -20,6 +20,8 @@ public struct UnitConverterSheet: View {
     @State private var toUnit: String = "m/s"
     @State private var searchQuery: String = ""
     @State private var livePreview: ScalkEvalResult?
+    @State private var didCopyPreview: Bool = false
+    @State private var copyFeedbackTask: Task<Void, Never>?
 
     @FocusState private var focusedField: FocusField?
 
@@ -169,11 +171,12 @@ public struct UnitConverterSheet: View {
         valueText
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: ",", with: ".")
+            .replacingOccurrences(of: "−", with: "-")
     }
 
     private var isPartialNumberEntry: Bool {
         let s = sanitizedValueText
-        return s == "-" || s == "." || s == "-."
+        return s == "-" || s == "+" || s == "." || s == "-." || s == "+."
     }
 
     private var commandString: String {
@@ -181,13 +184,19 @@ public struct UnitConverterSheet: View {
         return "cv \(val) \(fromUnit) \(toUnit)"
     }
 
+    private var trimmedSearchQuery: String {
+        searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
     private var filteredCatalogUnits: [CatalogEntry] {
-        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let q = trimmedSearchQuery
         guard !q.isEmpty else { return [] }
         return store.catalog.units.filter { unit in
             unit.id.lowercased().contains(q)
+                || (unit.symbol?.lowercased().contains(q) ?? false)
                 || unit.name.lowercased().contains(q)
                 || unit.category.lowercased().contains(q)
+                || (unit.dimension?.lowercased().contains(q) ?? false)
                 || unit.summary.lowercased().contains(q)
         }
     }
@@ -199,8 +208,8 @@ public struct UnitConverterSheet: View {
                     livePreviewCard
                     valueInputSection
                     categoryStrip
-                    unitSelectionGrid(title: "FROM", selected: $fromUnit, options: selectedCategory.options)
-                    unitSelectionGrid(title: "TO", selected: $toUnit, options: selectedCategory.options)
+                    unitSelectionGrid(title: "FROM", selected: $fromUnit, opposite: $toUnit, options: selectedCategory.options)
+                    unitSelectionGrid(title: "TO", selected: $toUnit, opposite: $fromUnit, options: selectedCategory.options)
                     catalogSearchSection
                 }
                 .padding(16)
@@ -246,6 +255,12 @@ public struct UnitConverterSheet: View {
         .onChange(of: commandString) { _, _ in
             refreshLivePreview()
         }
+        .onChange(of: isPartialNumberEntry) { _, _ in
+            refreshLivePreview()
+        }
+        .onDisappear {
+            copyFeedbackTask?.cancel()
+        }
     }
 
     // MARK: - Live Converted Preview Card
@@ -278,9 +293,9 @@ public struct UnitConverterSheet: View {
                     toUnit = oldFrom
                 } label: {
                     Image(systemName: "arrow.left.arrow.right")
-                        .font(.system(size: 14, weight: .bold))
+                        .font(.system(size: 15, weight: .bold))
                         .foregroundStyle(palette.accent)
-                        .frame(width: 38, height: 38)
+                        .frame(width: 44, height: 44)
                         .background(
                             Circle().fill(palette.accent.opacity(0.16))
                         )
@@ -308,7 +323,7 @@ public struct UnitConverterSheet: View {
                             .minimumScaleFactor(0.65)
                             .lineLimit(2)
 
-                        if let sec = preview.secondary, !sec.isEmpty {
+                        if let sec = preview.secondary, !sec.isEmpty, !Self.isRadixLiteral(sec) {
                             Text("\(preview.secondaryIsExact ? "=" : "≈") \(sec)")
                                 .scalkMonoFont(preferences.fontChoice, size: 13, weight: .medium, relativeTo: .caption)
                                 .foregroundStyle(palette.fgMuted)
@@ -322,18 +337,19 @@ public struct UnitConverterSheet: View {
                         haptics.evalSuccess()
                         let payload = preview.copyAscii.isEmpty ? preview.primary : preview.copyAscii
                         store.copyText(payload, label: "Copied \(preview.primary)")
+                        triggerCopyFeedback()
                     } label: {
-                        Image(systemName: "doc.on.doc")
-                            .font(.caption.weight(.semibold))
+                        Image(systemName: didCopyPreview ? "checkmark" : "doc.on.doc")
+                            .font(.subheadline.weight(.semibold))
                             .foregroundStyle(palette.ok)
-                            .frame(width: 36, height: 36)
+                            .frame(width: 44, height: 44)
                             .background(
-                                Circle().fill(palette.ok.opacity(0.14))
+                                Circle().fill(palette.ok.opacity(didCopyPreview ? 0.24 : 0.14))
                             )
                             .contentShape(Circle())
                     }
                     .buttonStyle(ConverterTapButtonStyle())
-                    .accessibilityLabel("Copy converted answer")
+                    .accessibilityLabel(didCopyPreview ? "Copied converted answer" : "Copy converted answer")
                 }
             } else if let err = livePreview?.error, !err.isEmpty {
                 HStack(spacing: 6) {
@@ -379,8 +395,10 @@ public struct UnitConverterSheet: View {
                         Text("Use ans (\(lastScalar))")
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(palette.ok)
+                            .lineLimit(1)
                             .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
+                            .padding(.vertical, 6)
+                            .frame(minHeight: 32)
                             .background(
                                 Capsule().fill(palette.ok.opacity(0.16))
                             )
@@ -393,21 +411,38 @@ public struct UnitConverterSheet: View {
                 }
             }
 
-            HStack(spacing: 8) {
+            HStack(spacing: 4) {
                 TextField("Value (e.g. 100 or -40)", text: $valueText)
                     .focused($focusedField, equals: .value)
                     .keyboardType(.decimalPad)
                     .scalkMonoFont(preferences.fontChoice, size: 20, weight: .semibold, relativeTo: .title3)
                     .foregroundStyle(palette.fgPrimary)
+                    .padding(.leading, 14)
+                    .frame(minHeight: 48)
+
+                if !valueText.isEmpty {
+                    Button {
+                        haptics.utilityTap()
+                        valueText = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(palette.fgMuted)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(ConverterTapButtonStyle())
+                    .accessibilityLabel("Clear value")
+                }
 
                 Button {
                     haptics.utilityTap()
                     toggleSign()
                 } label: {
                     Text("±")
-                        .font(.subheadline.weight(.bold))
+                        .font(.body.weight(.bold))
                         .foregroundStyle(palette.accent)
-                        .frame(width: 34, height: 34)
+                        .frame(width: 44, height: 44)
                         .background(
                             RoundedRectangle(cornerRadius: 10, style: .continuous)
                                 .fill(palette.accent.opacity(0.14))
@@ -415,10 +450,10 @@ public struct UnitConverterSheet: View {
                         .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
                 .buttonStyle(ConverterTapButtonStyle())
+                .padding(.trailing, 4)
                 .accessibilityLabel("Negate value")
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
+            .padding(.vertical, 4)
             .background(
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
                     .fill(palette.bgSurface)
@@ -455,7 +490,7 @@ public struct UnitConverterSheet: View {
                         .foregroundStyle(active ? palette.accent : palette.fgPrimary)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 8)
-                        .frame(minHeight: 36)
+                        .frame(minHeight: 40)
                         .background(
                             Capsule()
                                 .fill(active ? palette.accent.opacity(0.20) : palette.bgSurface)
@@ -477,6 +512,7 @@ public struct UnitConverterSheet: View {
     private func unitSelectionGrid(
         title: String,
         selected: Binding<String>,
+        opposite: Binding<String>,
         options: [UnitOption]
     ) -> some View {
         let columns = [GridItem(.adaptive(minimum: 78), spacing: 8)]
@@ -490,6 +526,9 @@ public struct UnitConverterSheet: View {
                     let isSelected = selected.wrappedValue == opt.code
                     Button {
                         haptics.selectionChanged()
+                        if opt.code == opposite.wrappedValue && selected.wrappedValue != opt.code {
+                            opposite.wrappedValue = selected.wrappedValue
+                        }
                         selected.wrappedValue = opt.code
                     } label: {
                         VStack(spacing: 2) {
@@ -530,27 +569,71 @@ public struct UnitConverterSheet: View {
                     .font(.caption2.weight(.bold))
                     .foregroundStyle(palette.fgMuted)
 
-                TextField("Search fpm, inH2O, eV, kWh, MPa…", text: $searchQuery)
-                    .focused($focusedField, equals: .search)
-                    .autocorrectionDisabled()
-                    .textInputAutocapitalization(.never)
-                    .scalkMonoFont(preferences.fontChoice, size: 14, relativeTo: .callout)
-                    .foregroundStyle(palette.fgPrimary)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 10)
+                HStack(spacing: 4) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(palette.fgMuted)
+                        .padding(.leading, 12)
+
+                    TextField("Search fpm, inH2O, eV, kWh, MPa…", text: $searchQuery)
+                        .focused($focusedField, equals: .search)
+                        .submitLabel(.search)
+                        .onSubmit { focusedField = nil }
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .scalkMonoFont(preferences.fontChoice, size: 14, relativeTo: .callout)
+                        .foregroundStyle(palette.fgPrimary)
+                        .padding(.trailing, searchQuery.isEmpty ? 12 : 0)
+                        .frame(minHeight: 44)
+
+                    if !searchQuery.isEmpty {
+                        Button {
+                            haptics.utilityTap()
+                            searchQuery = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundStyle(palette.fgMuted)
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(ConverterTapButtonStyle())
+                        .accessibilityLabel("Clear unit search")
+                    }
+                }
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(palette.bgSurface)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(focusedField == .search ? palette.accent : palette.borderSubtle, lineWidth: focusedField == .search ? 1.5 : 1)
+                )
+
+                if !trimmedSearchQuery.isEmpty && filteredCatalogUnits.isEmpty {
+                    HStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.caption)
+                            .foregroundStyle(palette.fgMuted)
+                        Text("No units match \"\(searchQuery.trimmingCharacters(in: .whitespacesAndNewlines))\". Try symbols like fpm, degC, psi, or kWh.")
+                            .font(.caption)
+                            .foregroundStyle(palette.fgMuted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(12)
                     .background(
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .fill(palette.bgSurface)
+                            .fill(palette.bgSurface.opacity(0.6))
                     )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(focusedField == .search ? palette.accent : palette.borderSubtle, lineWidth: 1)
-                    )
-
-                if !filteredCatalogUnits.isEmpty {
+                } else if !filteredCatalogUnits.isEmpty {
                     VStack(spacing: 6) {
                         ForEach(filteredCatalogUnits.prefix(12)) { unit in
-                            HStack {
+                            let token = unit.snippet.isEmpty ? unit.id : unit.snippet
+                            let isFrom = fromUnit == token
+                            let isTo = toUnit == token
+
+                            HStack(spacing: 8) {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(unit.symbol ?? unit.id)
                                         .scalkMonoFont(preferences.fontChoice, size: 14, weight: .bold, relativeTo: .callout)
@@ -558,26 +641,47 @@ public struct UnitConverterSheet: View {
                                     Text(unit.name)
                                         .font(.caption)
                                         .foregroundStyle(palette.fgMuted)
+                                        .lineLimit(1)
                                 }
-                                Spacer()
-                                Button("From") {
-                                    haptics.selectionChanged()
-                                    fromUnit = unit.snippet.isEmpty ? unit.id : unit.snippet
-                                }
-                                .font(.caption.weight(.semibold))
-                                .buttonStyle(.bordered)
-                                .tint(palette.accent)
+                                Spacer(minLength: 6)
 
-                                Button("To") {
+                                Button {
                                     haptics.selectionChanged()
-                                    toUnit = unit.snippet.isEmpty ? unit.id : unit.snippet
+                                    fromUnit = token
+                                    focusedField = nil
+                                } label: {
+                                    Text("From")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(isFrom ? (palette.isDark ? palette.bgCanvas : Color.white) : palette.accent)
+                                        .padding(.horizontal, 12)
+                                        .frame(minHeight: 36)
+                                        .background(
+                                            Capsule().fill(isFrom ? palette.accent : palette.accent.opacity(0.14))
+                                        )
+                                        .contentShape(Capsule())
                                 }
-                                .font(.caption.weight(.semibold))
-                                .buttonStyle(.bordered)
-                                .tint(palette.ok)
+                                .buttonStyle(ConverterTapButtonStyle())
+
+                                Button {
+                                    haptics.selectionChanged()
+                                    toUnit = token
+                                    focusedField = nil
+                                } label: {
+                                    Text("To")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(isTo ? (palette.isDark ? palette.bgCanvas : Color.white) : palette.ok)
+                                        .padding(.horizontal, 12)
+                                        .frame(minHeight: 36)
+                                        .background(
+                                            Capsule().fill(isTo ? palette.ok : palette.ok.opacity(0.14))
+                                        )
+                                        .contentShape(Capsule())
+                                }
+                                .buttonStyle(ConverterTapButtonStyle())
                             }
                             .padding(.horizontal, 12)
                             .padding(.vertical, 8)
+                            .frame(minHeight: 52)
                             .background(
                                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                                     .fill(palette.bgSurface.opacity(0.75))
@@ -596,7 +700,8 @@ public struct UnitConverterSheet: View {
             HStack(spacing: 12) {
                 Button {
                     haptics.utilityTap()
-                    store.appendToken(commandString)
+                    let needsSpace = store.inputText.last.map { !$0.isWhitespace && $0 != "(" } ?? false
+                    store.appendToken(needsSpace ? " \(commandString)" : commandString)
                     dismiss()
                 } label: {
                     Text("Insert")
@@ -645,14 +750,43 @@ public struct UnitConverterSheet: View {
     // MARK: - Helpers
 
     private func toggleSign() {
-        let trimmed = valueText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.hasPrefix("-") {
-            valueText = String(trimmed.dropFirst())
-        } else if trimmed.isEmpty {
+        var cleaned = valueText
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "−", with: "-")
+        if cleaned.hasPrefix("+") {
+            cleaned.removeFirst()
+        }
+        if cleaned.hasPrefix("-") {
+            while cleaned.hasPrefix("-") {
+                cleaned.removeFirst()
+            }
+            valueText = cleaned
+        } else if cleaned.isEmpty {
             valueText = "-"
         } else {
-            valueText = "-" + trimmed
+            valueText = "-" + cleaned
         }
+    }
+
+    private func triggerCopyFeedback() {
+        didCopyPreview = true
+        copyFeedbackTask?.cancel()
+        copyFeedbackTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(1400))
+            guard !Task.isCancelled else { return }
+            didCopyPreview = false
+        }
+    }
+
+    private static func isRadixLiteral(_ raw: String) -> Bool {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if s.hasPrefix("=") || s.hasPrefix("≈") {
+            s = String(s.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if s.hasPrefix("-") || s.hasPrefix("+") {
+            s.removeFirst()
+        }
+        return s.hasPrefix("0x") || s.hasPrefix("0b") || s.hasPrefix("0o")
     }
 
     private func refreshLivePreview() {

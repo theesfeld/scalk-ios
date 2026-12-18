@@ -20,6 +20,18 @@ public struct NotebookSidebarView: View {
 
     @State private var renamingNotebook: ScalkNotebook?
     @State private var renameDraft: String = ""
+    @State private var deletingNotebook: ScalkNotebook?
+
+    // Sync feedback state
+    @State private var syncFeedback: SyncFeedback = .idle
+    @State private var syncFeedbackTask: Task<Void, Never>?
+    @State private var syncErrorMessage: String?
+
+    private enum SyncFeedback: Equatable {
+        case idle
+        case synced
+        case failed
+    }
 
     // Built-in exporter fallback when parent doesn't supply `onExportFormat`
     @State private var showLocalExporter = false
@@ -99,7 +111,7 @@ public struct NotebookSidebarView: View {
                             Image(systemName: "square.and.arrow.down")
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(palette.fgMuted)
-                                .frame(width: 34, height: 34)
+                                .frame(width: 44, height: 44)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(SidebarTapButtonStyle())
@@ -112,7 +124,7 @@ public struct NotebookSidebarView: View {
                             Image(systemName: "plus.circle.fill")
                                 .font(.title3)
                                 .foregroundStyle(palette.accent)
-                                .frame(width: 34, height: 34)
+                                .frame(width: 44, height: 44)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(SidebarTapButtonStyle())
@@ -144,13 +156,50 @@ public struct NotebookSidebarView: View {
             Button("Save") {
                 if let nb = renamingNotebook {
                     let trimmed = renameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !trimmed.isEmpty {
+                    if !trimmed.isEmpty, trimmed != nb.title {
                         haptics.selectionChanged()
                         store.renameNotebook(nb.id, to: trimmed)
                     }
                 }
                 renamingNotebook = nil
             }
+            .disabled(renameDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        } message: {
+            Text("Enter a non-empty name for this notebook.")
+        }
+        .alert(
+            "Delete \"\(deletingNotebook?.title ?? "Notebook")\"?",
+            isPresented: Binding(
+                get: { deletingNotebook != nil },
+                set: { if !$0 { deletingNotebook = nil } }
+            )
+        ) {
+            Button("Cancel", role: .cancel) {
+                deletingNotebook = nil
+            }
+            Button("Delete", role: .destructive) {
+                if let nb = deletingNotebook {
+                    haptics.destructiveTap()
+                    store.deleteNotebook(nb.id)
+                }
+                deletingNotebook = nil
+            }
+        } message: {
+            Text("This permanently removes all calculations in this notebook.")
+        }
+        .alert(
+            "Sync Error",
+            isPresented: Binding(
+                get: { syncErrorMessage != nil },
+                set: { if !$0 { syncErrorMessage = nil } }
+            )
+        ) {
+            Button("OK", role: .cancel) { syncErrorMessage = nil }
+        } message: {
+            Text(syncErrorMessage ?? "")
+        }
+        .onDisappear {
+            syncFeedbackTask?.cancel()
         }
         .fileExporter(
             isPresented: $showLocalExporter,
@@ -208,23 +257,34 @@ public struct NotebookSidebarView: View {
                 Spacer(minLength: 6)
 
                 Button {
-                    haptics.utilityTap()
-                    store.syncLinkedFolder()
+                    triggerSyncNow()
                 } label: {
+                    let isFailed = syncFeedback == .failed
+                    let tint = isFailed ? palette.err : palette.ok
+                    let iconName = switch syncFeedback {
+                    case .idle: "arrow.triangle.2.circlepath"
+                    case .synced: "checkmark.circle.fill"
+                    case .failed: "exclamationmark.triangle.fill"
+                    }
+                    let labelText = switch syncFeedback {
+                    case .idle: "Sync"
+                    case .synced: "Synced"
+                    case .failed: "Failed"
+                    }
                     HStack(spacing: 4) {
-                        Image(systemName: "arrow.triangle.2.circlepath")
+                        Image(systemName: iconName)
                             .font(.caption2.weight(.bold))
-                        Text("Sync")
+                        Text(labelText)
                             .font(.caption2.weight(.semibold))
                     }
-                    .foregroundStyle(palette.ok)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
+                    .foregroundStyle(tint)
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 36)
                     .background(
-                        Capsule().fill(palette.ok.opacity(0.16))
+                        Capsule().fill(tint.opacity(0.16))
                     )
                     .overlay(
-                        Capsule().strokeBorder(palette.ok.opacity(0.36), lineWidth: 1)
+                        Capsule().strokeBorder(tint.opacity(0.36), lineWidth: 1)
                     )
                     .contentShape(Capsule())
                 }
@@ -262,7 +322,7 @@ public struct NotebookSidebarView: View {
             Image(systemName: "square.and.arrow.up")
                 .font(isSheetPresentation ? .body : .subheadline.weight(.semibold))
                 .foregroundStyle(isSheetPresentation ? palette.accent : palette.fgMuted)
-                .frame(width: isSheetPresentation ? nil : 34, height: isSheetPresentation ? nil : 34)
+                .frame(width: isSheetPresentation ? nil : 44, height: isSheetPresentation ? nil : 44)
                 .contentShape(Rectangle())
         }
         .accessibilityLabel("Export Active Notebook")
@@ -270,103 +330,148 @@ public struct NotebookSidebarView: View {
 
     // MARK: - Notebook List
 
+    @ViewBuilder
     private var notebookListContent: some View {
-        List {
-            ForEach(store.notebooks) { notebook in
-                let isActive = notebook.id == store.activeNotebookID
+        if store.notebooks.isEmpty {
+            VStack(spacing: 12) {
+                Image(systemName: "books.vertical")
+                    .font(.largeTitle)
+                    .foregroundStyle(palette.fgMuted)
+                Text("No Notebooks Yet")
+                    .font(.headline)
+                    .foregroundStyle(palette.fgPrimary)
+                Text("Create a scratchpad notebook to keep separate calculations, functions, and unit conversions organized.")
+                    .font(.caption)
+                    .foregroundStyle(palette.fgMuted)
+                    .multilineTextAlignment(.center)
                 Button {
-                    haptics.selectionChanged()
-                    store.selectNotebook(notebook.id)
-                    if isSheetPresentation {
-                        dismiss()
-                    }
+                    haptics.utilityTap()
+                    store.createNotebook(title: nil)
                 } label: {
-                    HStack(spacing: 10) {
-                        RoundedRectangle(cornerRadius: 3)
-                            .fill(isActive ? palette.accent : Color.clear)
-                            .frame(width: 4, height: 32)
-
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(notebook.title)
-                                .font(.subheadline.weight(isActive ? .bold : .medium))
-                                .foregroundStyle(isActive ? palette.fgPrimary : palette.fgPrimary.opacity(0.85))
-                                .lineLimit(1)
-
-                            Text(previewLine(for: notebook))
-                                .scalkMonoFont(preferences.fontChoice, size: 11, relativeTo: .caption2)
-                                .foregroundStyle(palette.fgMuted)
-                                .lineLimit(1)
-                        }
-
-                        Spacer(minLength: 6)
-
-                        Text(notebook.updatedAt, style: .relative)
-                            .font(.caption2)
-                            .foregroundStyle(palette.fgMuted.opacity(0.8))
-                    }
-                    .padding(.vertical, 4)
-                    .contentShape(Rectangle())
+                    Label("New Notebook", systemImage: "plus")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(palette.accent)
+                        .padding(.horizontal, 16)
+                        .frame(minHeight: 44)
+                        .background(Capsule().fill(palette.accent.opacity(0.16)))
+                        .contentShape(Capsule())
                 }
-                .buttonStyle(.plain)
-                .listRowBackground(
-                    isActive ? palette.bgActiveLine.opacity(0.65) : Color.clear
-                )
-                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                    if store.notebooks.count > 1 {
-                        Button(role: .destructive) {
-                            haptics.destructiveTap()
-                            store.deleteNotebook(notebook.id)
-                        } label: {
-                            Label("Delete", systemImage: "trash")
+                .buttonStyle(SidebarTapButtonStyle())
+            }
+            .padding(24)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(isSheetPresentation ? palette.bgCanvas : palette.bgChrome)
+        } else {
+            List {
+                ForEach(store.notebooks) { notebook in
+                    let isActive = notebook.id == store.activeNotebookID
+                    Button {
+                        haptics.selectionChanged()
+                        store.selectNotebook(notebook.id)
+                        if isSheetPresentation {
+                            dismiss()
                         }
-                    }
-
-                    Button {
-                        renameDraft = notebook.title
-                        renamingNotebook = notebook
                     } label: {
-                        Label("Rename", systemImage: "pencil")
-                    }
-                    .tint(palette.accent)
-                }
-                .contextMenu {
-                    Button {
-                        renameDraft = notebook.title
-                        renamingNotebook = notebook
-                    } label: {
-                        Label("Rename", systemImage: "pencil")
-                    }
+                        HStack(spacing: 10) {
+                            RoundedRectangle(cornerRadius: 3)
+                                .fill(isActive ? palette.accent : Color.clear)
+                                .frame(width: 4, height: 32)
 
-                    Menu {
-                        ForEach(ScalkExportFormat.allCases) { format in
-                            Button {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(notebook.title)
+                                    .font(.subheadline.weight(isActive ? .bold : .medium))
+                                    .foregroundStyle(isActive ? palette.fgPrimary : palette.fgPrimary.opacity(0.85))
+                                    .lineLimit(1)
+
+                                Text(previewLine(for: notebook))
+                                    .scalkMonoFont(preferences.fontChoice, size: 11, relativeTo: .caption2)
+                                    .foregroundStyle(palette.fgMuted)
+                                    .lineLimit(1)
+                            }
+
+                            Spacer(minLength: 6)
+
+                            Text(notebook.updatedAt, style: .relative)
+                                .font(.caption2)
+                                .foregroundStyle(palette.fgMuted.opacity(0.8))
+                        }
+                        .padding(.vertical, 4)
+                        .frame(minHeight: 48)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .listRowBackground(
+                        isActive ? palette.bgActiveLine.opacity(0.65) : Color.clear
+                    )
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                        if store.notebooks.count > 1 {
+                            Button(role: .destructive) {
                                 haptics.utilityTap()
-                                if !isActive {
-                                    store.selectNotebook(notebook.id)
-                                }
-                                triggerExport(format: format)
+                                deletingNotebook = notebook
                             } label: {
-                                Label(format.displayName, systemImage: "square.and.arrow.up")
+                                Label("Delete", systemImage: "trash")
                             }
                         }
-                    } label: {
-                        Label("Export", systemImage: "square.and.arrow.up")
-                    }
 
-                    if store.notebooks.count > 1 {
-                        Button(role: .destructive) {
-                            haptics.destructiveTap()
-                            store.deleteNotebook(notebook.id)
+                        Button {
+                            renameDraft = notebook.title
+                            renamingNotebook = notebook
                         } label: {
-                            Label("Delete Notebook", systemImage: "trash")
+                            Label("Rename", systemImage: "pencil")
+                        }
+                        .tint(palette.accent)
+                    }
+                    .contextMenu {
+                        Button {
+                            renameDraft = notebook.title
+                            renamingNotebook = notebook
+                        } label: {
+                            Label("Rename", systemImage: "pencil")
+                        }
+
+                        Menu {
+                            ForEach(ScalkExportFormat.allCases) { format in
+                                Button {
+                                    haptics.utilityTap()
+                                    if !isActive {
+                                        store.selectNotebook(notebook.id)
+                                    }
+                                    triggerExport(format: format)
+                                } label: {
+                                    Label(format.displayName, systemImage: "square.and.arrow.up")
+                                }
+                            }
+                        } label: {
+                            Label("Export", systemImage: "square.and.arrow.up")
+                        }
+
+                        if store.notebooks.count > 1 {
+                            Button(role: .destructive) {
+                                haptics.utilityTap()
+                                deletingNotebook = notebook
+                            } label: {
+                                Label("Delete Notebook", systemImage: "trash")
+                            }
                         }
                     }
                 }
+
+                Text(
+                    store.notebooks.count > 1
+                        ? "Swipe left on a notebook to rename or delete."
+                        : "Tap + to create another notebook. Swipe left to rename."
+                )
+                .font(.caption2)
+                .foregroundStyle(palette.fgMuted.opacity(0.75))
+                .frame(maxWidth: .infinity, alignment: .center)
+                .padding(.vertical, 8)
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
             }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .background(isSheetPresentation ? palette.bgCanvas : palette.bgChrome)
         }
-        .listStyle(.plain)
-        .scrollContentBackground(.hidden)
-        .background(isSheetPresentation ? palette.bgCanvas : palette.bgChrome)
     }
 
     // MARK: - Actions
@@ -399,11 +504,31 @@ public struct NotebookSidebarView: View {
         }
     }
 
+    private func triggerSyncNow() {
+        let ok = store.syncLinkedFolder()
+        if ok {
+            haptics.evalSuccess()
+            syncFeedback = .synced
+        } else {
+            haptics.evalError()
+            syncFeedback = .failed
+            if let err = store.lastError, !err.isEmpty {
+                syncErrorMessage = err
+            }
+        }
+        syncFeedbackTask?.cancel()
+        syncFeedbackTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(1800))
+            guard !Task.isCancelled else { return }
+            syncFeedback = .idle
+        }
+    }
+
     private func previewLine(for notebook: ScalkNotebook) -> String {
         let firstNonEmpty = notebook.bufferText
-            .split(separator: "\n", omittingEmptySubsequences: true)
-            .first
-            .map(String.init)
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .first(where: { !$0.isEmpty })
         return firstNonEmpty ?? "; empty scratchpad"
     }
 }

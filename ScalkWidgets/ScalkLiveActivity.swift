@@ -84,7 +84,7 @@ struct ScalkLiveActivity: Widget {
                                 Image(systemName: "pin.slash")
                                     .font(.system(size: 11, weight: .semibold))
                                     .foregroundStyle(.secondary)
-                                    .frame(width: 24, height: 24)
+                                    .frame(width: 28, height: 28)
                                     .background(Color.white.opacity(0.12), in: Circle())
                             }
                             .buttonStyle(.plain)
@@ -156,7 +156,7 @@ struct ScalkLiveActivity: Widget {
                     Image(systemName: "pin.slash")
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(fg.opacity(0.7))
-                        .frame(width: 22, height: 22)
+                        .frame(width: 26, height: 26)
                         .background(fg.opacity(0.12), in: Circle())
                 }
                 .buttonStyle(.plain)

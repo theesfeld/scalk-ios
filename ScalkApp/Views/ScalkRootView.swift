@@ -34,7 +34,6 @@ public struct ScalkRootView: View {
     @State private var exportFormat: ScalkExportFormat = .scalk
     @State private var exportFilename: String = "Scratchpad.scalk"
     @State private var ioErrorMessage: String?
-    @State private var exportToast: String?
 
     public init(
         store: ScalkSessionStore,
@@ -69,25 +68,6 @@ public struct ScalkRootView: View {
                 } else {
                     iPhonePortraitLayout(size: geo.size)
                 }
-
-                if let toast = exportToast {
-                    VStack {
-                        Spacer()
-                        HStack(spacing: 6) {
-                            Image(systemName: "checkmark.circle.fill")
-                                .foregroundStyle(palette.ok)
-                            Text(toast)
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(palette.fgPrimary)
-                        }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .scalkGlassPill(palette: palette, tint: palette.ok.opacity(0.22), isActive: false, interactive: false)
-                        .padding(.bottom, 22)
-                    }
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-                    .allowsHitTesting(false)
-                }
             }
         }
         .preferredColorScheme(preferences.theme.preferredColorScheme)
@@ -107,6 +87,24 @@ public struct ScalkRootView: View {
             store.syncWidgetAndLiveActivity(preferences: preferences, palette: palette)
         }
         .onChange(of: store.lastResult) { _, _ in
+            store.syncWidgetAndLiveActivity(preferences: preferences, palette: palette)
+        }
+        .onChange(of: preferences.exactMode) { _, _ in
+            store.syncWidgetAndLiveActivity(preferences: preferences, palette: palette)
+        }
+        .onChange(of: preferences.angleDeg) { _, _ in
+            store.syncWidgetAndLiveActivity(preferences: preferences, palette: palette)
+        }
+        .onChange(of: preferences.showDecimalPreview) { _, _ in
+            store.syncWidgetAndLiveActivity(preferences: preferences, palette: palette)
+        }
+        .onChange(of: preferences.showHexPreview) { _, _ in
+            store.syncWidgetAndLiveActivity(preferences: preferences, palette: palette)
+        }
+        .onChange(of: preferences.showOctalPreview) { _, _ in
+            store.syncWidgetAndLiveActivity(preferences: preferences, palette: palette)
+        }
+        .onChange(of: preferences.showBinaryPreview) { _, _ in
             store.syncWidgetAndLiveActivity(preferences: preferences, palette: palette)
         }
         // MARK: Sheets
@@ -138,8 +136,8 @@ public struct ScalkRootView: View {
                 preferences: preferences,
                 haptics: haptics,
                 palette: palette,
-                onImportFile: { showFileImporter = true },
-                onExportFormat: triggerExport(format:)
+                onImportFile: { triggerImportSafely() },
+                onExportFormat: { format in triggerExportSafely(format: format) }
             )
             .presentationDetents([.large])
             .presentationDragIndicator(.visible)
@@ -152,7 +150,8 @@ public struct ScalkRootView: View {
                 haptics: haptics,
                 palette: palette,
                 isSheetPresentation: true,
-                onImportFile: { showFileImporter = true }
+                onImportFile: { showFileImporter = true },
+                onExportFormat: triggerExport(format:)
             )
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
@@ -200,17 +199,7 @@ public struct ScalkRootView: View {
             case .success:
                 haptics.evalSuccess()
                 let name = exportFilename
-                withAnimation(.easeOut(duration: 0.2)) {
-                    exportToast = "Exported \(name)"
-                }
-                Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(1800))
-                    withAnimation(.easeIn(duration: 0.2)) {
-                        if exportToast == "Exported \(name)" {
-                            exportToast = nil
-                        }
-                    }
-                }
+                store.showStatus("Exported \(name)")
             case .failure(let error):
                 haptics.evalError()
                 ioErrorMessage = error.localizedDescription
@@ -288,6 +277,7 @@ public struct ScalkRootView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .padding(.top, 6)
                 .background { keypadAmbientBackdrop }
+                .transition(.move(edge: .trailing).combined(with: .opacity))
             }
         }
     }
@@ -303,7 +293,8 @@ public struct ScalkRootView: View {
                     haptics: haptics,
                     palette: palette,
                     isSheetPresentation: false,
-                    onImportFile: { showFileImporter = true }
+                    onImportFile: { showFileImporter = true },
+                    onExportFormat: triggerExport(format:)
                 )
                 .frame(width: min(260, size.width * 0.28))
                 .transition(.move(edge: .leading).combined(with: .opacity))
@@ -333,7 +324,7 @@ public struct ScalkRootView: View {
                             }
                         }
                     )
-                    .frame(maxHeight: 480)
+                    .frame(maxHeight: 520)
                 }
                 .frame(width: size.width >= 900 ? min(500, size.width * 0.46) : min(360, size.width * 0.44))
                 .padding(.vertical, 12)
@@ -401,5 +392,29 @@ public struct ScalkRootView: View {
         let title = store.activeNotebook.title
         exportFilename = format.suggestedFilename(notebookTitle: title)
         showFileExporter = true
+    }
+
+    private func triggerImportSafely() {
+        if showAppearanceSheet {
+            showAppearanceSheet = false
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(300))
+                showFileImporter = true
+            }
+        } else {
+            showFileImporter = true
+        }
+    }
+
+    private func triggerExportSafely(format: ScalkExportFormat) {
+        if showAppearanceSheet {
+            showAppearanceSheet = false
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(300))
+                triggerExport(format: format)
+            }
+        } else {
+            triggerExport(format: format)
+        }
     }
 }

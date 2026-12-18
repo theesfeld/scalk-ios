@@ -886,13 +886,35 @@ public enum ScalkFonts: Sendable {
                 base = raw
             }
         case .menlo:
-            let psName = italic ? "Menlo-Italic" : (weight == .bold || weight == .semibold ? "Menlo-Bold" : "Menlo-Regular")
+            let isBold = weight == .bold || weight == .semibold || weight == .heavy || weight == .black
+            let psName: String
+            if italic && isBold {
+                psName = "Menlo-BoldItalic"
+            } else if italic {
+                psName = "Menlo-Italic"
+            } else if isBold {
+                psName = "Menlo-Bold"
+            } else {
+                psName = "Menlo-Regular"
+            }
             base = UIFont(name: psName, size: size)
                 ?? UIFont.monospacedSystemFont(ofSize: size, weight: mapUIWeight(weight))
         case .custom(let name):
-            let psName = name.caseInsensitiveCompare("Courier New") == .orderedSame
-                ? (weight == .bold || weight == .semibold ? "CourierNewPS-BoldMT" : "CourierNewPSMT")
-                : name
+            let isBold = weight == .bold || weight == .semibold || weight == .heavy || weight == .black
+            let psName: String
+            if name.caseInsensitiveCompare("Courier New") == .orderedSame {
+                if italic && isBold {
+                    psName = "CourierNewPS-BoldItalicMT"
+                } else if italic {
+                    psName = "CourierNewPS-ItalicMT"
+                } else if isBold {
+                    psName = "CourierNewPS-BoldMT"
+                } else {
+                    psName = "CourierNewPSMT"
+                }
+            } else {
+                psName = name
+            }
             base = UIFont(name: psName, size: size)
                 ?? UIFont.monospacedSystemFont(ofSize: size, weight: mapUIWeight(weight))
         }

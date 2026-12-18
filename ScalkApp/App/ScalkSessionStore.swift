@@ -36,14 +36,14 @@ public struct TapeEntry: Identifiable, Sendable, Hashable {
     }
 }
 
-private struct AppliedEngineConfig: Equatable {
+private struct AppliedEngineConfig: Equatable, Sendable {
     let exactMode: Bool
     let angleDeg: Bool
     let displayDigits: Int
     let formatMode: Int
 }
 
-private struct TapeUndoSnapshot {
+private struct TapeUndoSnapshot: Sendable {
     let notebookID: UUID
     let bufferText: String
     let inputText: String
@@ -59,10 +59,13 @@ private struct TapeUndoSnapshot {
 @Observable
 @MainActor
 public final class ScalkSessionStore {
+    public static let undoAutoDismissDuration: Duration = .milliseconds(4500)
+
     @ObservationIgnored private let bridge: ScalkBridge
     @ObservationIgnored private let documentIO: ScalkDocumentIO
     @ObservationIgnored private let liveActivity: LiveActivityManager
     @ObservationIgnored private var statusDismissTask: Task<Void, Never>?
+    @ObservationIgnored private var undoDismissTask: Task<Void, Never>?
     @ObservationIgnored private var widgetSyncTask: Task<Void, Never>?
     @ObservationIgnored private var previewTask: Task<Void, Never>?
     @ObservationIgnored private var catalogLoadTask: Task<Void, Never>?
@@ -188,13 +191,58 @@ public final class ScalkSessionStore {
 
     // MARK: - Keypad Input Helpers
 
+    /// Appends a keypad digit, symbol, or tapped snippet with smart spacing so distinct tokens
+    /// (e.g. `ans` + `5`, `5` + `30`, `5` + `pi`, `(+ 1 2)` + `5`) never glue together while
+    /// multi-digit numbers (`56`), decimals (`5.2`), fractions (`5/2`), and exponents (`10^3`) stay seamless.
     public func appendToken(_ token: String) {
-        inputText.append(token)
-        lastError = nil
+        guard !token.isEmpty else { return }
+        dismissUndo()
+
+        if token == " " {
+            if !inputText.isEmpty, inputText.last?.isWhitespace == false {
+                inputText.append(" ")
+            }
+            if lastError != nil { lastError = nil }
+            return
+        }
+
+        var toAppend = token
+        if let first = toAppend.first, first.isWhitespace {
+            if inputText.isEmpty || inputText.last?.isWhitespace == true {
+                toAppend = String(toAppend.drop(while: { $0.isWhitespace }))
+            }
+            guard !toAppend.isEmpty else {
+                if lastError != nil { lastError = nil }
+                return
+            }
+        } else if shouldInsertSpaceBeforeToken(toAppend) {
+            inputText.append(" ")
+        }
+
+        inputText.append(toAppend)
+        if lastError != nil {
+            lastError = nil
+        }
+    }
+
+    /// Inserts a standalone value or expression snippet (such as a tapped tape result), always
+    /// separating it from preceding operands with a space so tokens never glue together.
+    public func insertSnippet(_ snippet: String) {
+        let trimmedLeading = String(snippet.drop(while: { $0.isWhitespace }))
+        guard !trimmedLeading.isEmpty else { return }
+        dismissUndo()
+        if let last = inputText.last, !last.isWhitespace, last != "(", last != "[", last != "{" {
+            inputText.append(" ")
+        }
+        inputText.append(trimmedLeading)
+        if lastError != nil {
+            lastError = nil
+        }
     }
 
     /// Inserts a prefix operator with automatic trailing space so `* 5 6` flows naturally.
     public func appendOperator(_ op: String) {
+        dismissUndo()
         let normalized: String
         switch op {
         case "×", "*": normalized = "*"
@@ -205,52 +253,84 @@ public final class ScalkSessionStore {
         default: normalized = op.trimmingCharacters(in: .whitespaces)
         }
 
-        if let last = inputText.last, !last.isWhitespace, last != "(" {
+        if let last = inputText.last, !last.isWhitespace, last != "(", last != "[" {
             inputText.append(" ")
         }
         inputText.append(normalized)
         inputText.append(" ")
-        lastError = nil
+        if lastError != nil {
+            lastError = nil
+        }
     }
 
     public func insertSmartParens() {
+        dismissUndo()
         let openCount = inputText.filter { $0 == "(" }.count
         let closeCount = inputText.filter { $0 == ")" }.count
         if openCount > closeCount, let last = inputText.last, last != "(", !last.isWhitespace {
             inputText.append(")")
         } else {
-            if let last = inputText.last, !last.isWhitespace, last != "(" {
+            if let last = inputText.last, !last.isWhitespace, last != "(", last != "[" {
                 inputText.append(" ")
             }
             inputText.append("(")
         }
-        lastError = nil
+        if lastError != nil {
+            lastError = nil
+        }
     }
 
     public func insertAns() {
-        if let last = inputText.last, !last.isWhitespace, last != "(" {
+        dismissUndo()
+        if let last = inputText.last, !last.isWhitespace, last != "(", last != "[" {
             inputText.append(" ")
         }
         inputText.append("ans")
-        lastError = nil
+        if lastError != nil {
+            lastError = nil
+        }
     }
 
     public func insertSpace() {
+        dismissUndo()
         if inputText.isEmpty || inputText.last == " " {
             return
         }
         inputText.append(" ")
     }
 
+    /// Deletes one logical unit from `inputText`: if the input ends with a prefix operator plus its
+    /// auto-inserted trailing space (e.g. `"+ "`, `"(+ "`, `"5 + "`), removes both in a single tap.
     public func backspace() {
         guard !inputText.isEmpty else { return }
+        if inputText.hasSuffix(" ") {
+            let withoutTrailingSpace = inputText.dropLast()
+            if let opChar = withoutTrailingSpace.last, Self.isAutoSpacedOperator(opChar) {
+                let beforeOp = withoutTrailingSpace.dropLast()
+                let isStandaloneOperator = beforeOp.isEmpty
+                    || beforeOp.last?.isWhitespace == true
+                    || beforeOp.last == "("
+                    || beforeOp.last == "["
+                if isStandaloneOperator {
+                    inputText.removeLast(2)
+                    if lastError != nil {
+                        lastError = nil
+                    }
+                    return
+                }
+            }
+        }
         inputText.removeLast()
-        lastError = nil
+        if lastError != nil {
+            lastError = nil
+        }
     }
 
     public func clearInput() {
         inputText = ""
-        lastError = nil
+        if lastError != nil {
+            lastError = nil
+        }
         clearPreview()
     }
 
@@ -262,15 +342,13 @@ public final class ScalkSessionStore {
         if bufferText.isEmpty && entries.isEmpty && inputText.isEmpty {
             return
         }
-        undoSnapshot = TapeUndoSnapshot(
+        let snapshot = TapeUndoSnapshot(
             notebookID: activeNotebookID,
             bufferText: bufferText,
             inputText: inputText,
             entries: entries,
             label: "Tape cleared"
         )
-        canUndoClear = true
-        lastUndoLabel = "Tape cleared"
 
         inputText = ""
         clearPreview()
@@ -282,7 +360,8 @@ public final class ScalkSessionStore {
         setBufferTextInternal("")
         hasEvaluatedCurrentBuffer = true
         persistActiveNotebook()
-        showStatus("Tape cleared")
+        armUndoBanner(snapshot: snapshot)
+        syncWidgetIfConfigured()
     }
 
     public func undoLastClear() {
@@ -293,9 +372,7 @@ public final class ScalkSessionStore {
             return
         }
 
-        undoSnapshot = nil
-        canUndoClear = false
-        lastUndoLabel = nil
+        dismissUndo()
 
         entries = snapshot.entries
         inputText = snapshot.inputText
@@ -308,6 +385,7 @@ public final class ScalkSessionStore {
             userBindings = []
             bridge.reset()
             hasEvaluatedCurrentBuffer = true
+            syncWidgetIfConfigured()
         } else {
             evaluateBuffer()
         }
@@ -316,9 +394,15 @@ public final class ScalkSessionStore {
     }
 
     public func dismissUndo() {
+        undoDismissTask?.cancel()
+        undoDismissTask = nil
         undoSnapshot = nil
-        canUndoClear = false
-        lastUndoLabel = nil
+        if canUndoClear {
+            canUndoClear = false
+        }
+        if lastUndoLabel != nil {
+            lastUndoLabel = nil
+        }
     }
 
     // MARK: - Live Preview & Plot Sampling
@@ -334,7 +418,9 @@ public final class ScalkSessionStore {
         previewTask?.cancel()
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !Self.isCommentLine(trimmed) else {
-            previewResult = nil
+            if previewResult != nil {
+                previewResult = nil
+            }
             return
         }
 
@@ -390,8 +476,18 @@ public final class ScalkSessionStore {
 
     @discardableResult
     public func evaluateCurrentInput() -> ScalkEvalResult? {
+        dismissUndo()
         let expr = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !expr.isEmpty else { return nil }
+        guard !expr.isEmpty else {
+            if !inputText.isEmpty {
+                inputText = ""
+                clearPreview()
+            }
+            if lastError != nil {
+                lastError = nil
+            }
+            return nil
+        }
         let res = evaluateExpression(expr)
         if res.ok {
             inputText = ""
@@ -406,8 +502,17 @@ public final class ScalkSessionStore {
         guard !trimmed.isEmpty else {
             return .failure("Empty expression", kind: "syntax")
         }
+        dismissUndo()
 
-        let nextLineNumber = bufferText.isEmpty ? 1 : bufferText.components(separatedBy: "\n").count + 1
+        let nextLineNumber: Int
+        if bufferText.isEmpty {
+            nextLineNumber = 1
+        } else if bufferText.hasSuffix("\n") {
+            nextLineNumber = bufferText.components(separatedBy: "\n").count
+        } else {
+            nextLineNumber = bufferText.components(separatedBy: "\n").count + 1
+        }
+
         let comment = Self.isCommentLine(trimmed)
         if comment {
             let entry = TapeEntry(
@@ -423,6 +528,21 @@ public final class ScalkSessionStore {
         }
 
         let result = bridge.eval(trimmed)
+
+        // Pressing `=` repeatedly on the same failing expression updates the trailing error row
+        // in place instead of spamming duplicate error rows onto the tape.
+        if !result.ok,
+           let lastIdx = entries.indices.last,
+           !entries[lastIdx].isComment,
+           entries[lastIdx].expression == trimmed,
+           entries[lastIdx].result?.ok == false {
+            entries[lastIdx].result = result
+            entries[lastIdx].timestamp = Date()
+            lastError = result.error ?? "Evaluation error"
+            syncWidgetIfConfigured()
+            return result
+        }
+
         let entry = TapeEntry(
             expression: trimmed,
             isComment: false,
@@ -442,9 +562,7 @@ public final class ScalkSessionStore {
             lastError = result.error ?? "Evaluation error"
         }
 
-        if let prefs = lastPreferences, let palette = lastPalette {
-            syncWidgetAndLiveActivity(preferences: prefs, palette: palette)
-        }
+        syncWidgetIfConfigured()
         return result
     }
 
@@ -479,16 +597,12 @@ public final class ScalkSessionStore {
         if let ans = response.ans, ans.ok {
             lastResult = ans
             lastError = nil
-        } else if let lastErr = mapped.reversed().compactMap(\.result).first(where: { !$0.ok }) {
-            lastError = lastErr.error
         } else {
-            lastResult = nil
-            lastError = nil
+            lastResult = mapped.reversed().compactMap(\.result).first(where: { $0.ok })
+            lastError = mapped.reversed().compactMap(\.result).first(where: { !$0.ok })?.error
         }
 
-        if let prefs = lastPreferences, let palette = lastPalette {
-            syncWidgetAndLiveActivity(preferences: prefs, palette: palette)
-        }
+        syncWidgetIfConfigured()
     }
 
     /// Updates a single tape entry's expression in-place, recalculates the full tape reactively,
@@ -499,8 +613,9 @@ public final class ScalkSessionStore {
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleaned.isEmpty else { return }
+        guard !cleaned.isEmpty, cleaned != entries[idx].expression else { return }
 
+        dismissUndo()
         let updatedBuffer = replaceBufferLines(forEntryAt: idx, with: cleaned)
         entries[idx].expression = cleaned
         setBufferTextInternal(updatedBuffer)
@@ -508,36 +623,36 @@ public final class ScalkSessionStore {
         schedulePersistActiveNotebook()
     }
 
-    /// Deletes a single tape entry with Undo support, preserving IDs of all remaining entries.
+    /// Deletes a single tape entry with auto-dismissing Undo support, preserving IDs of remaining entries.
     public func deleteEntry(id: UUID) {
         guard let idx = entries.firstIndex(where: { $0.id == id }) else { return }
 
-        undoSnapshot = TapeUndoSnapshot(
+        let snapshot = TapeUndoSnapshot(
             notebookID: activeNotebookID,
             bufferText: bufferText,
             inputText: inputText,
             entries: entries,
             label: "Entry deleted"
         )
-        canUndoClear = true
-        lastUndoLabel = "Entry deleted"
 
         let updatedBuffer = replaceBufferLines(forEntryAt: idx, with: nil)
         entries.remove(at: idx)
-        setBufferTextInternal(updatedBuffer)
 
         if updatedBuffer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            setBufferTextInternal("")
             entries = []
             lastResult = nil
             lastError = nil
             userBindings = []
             bridge.reset()
             hasEvaluatedCurrentBuffer = true
+            syncWidgetIfConfigured()
         } else {
+            setBufferTextInternal(updatedBuffer)
             evaluateBuffer()
         }
         persistActiveNotebook()
-        showStatus("Entry deleted")
+        armUndoBanner(snapshot: snapshot)
     }
 
     public func toggleCommentInBuffer(selection: NSRange? = nil) {
@@ -608,12 +723,13 @@ public final class ScalkSessionStore {
         showStatus("Created \(resolvedTitle)")
     }
 
-    public func selectNotebook(_ id: UUID) {
+    public func selectNotebook(_ id: UUID, forceReload: Bool = false) {
         guard let target = notebooks.first(where: { $0.id == id }) else { return }
-        flushPersistence()
-        if undoSnapshot?.notebookID != target.id {
-            dismissUndo()
+        dismissUndo()
+        if !forceReload, id == activeNotebookID, target.bufferText == bufferText {
+            return
         }
+        flushPersistence()
         activeNotebookID = target.id
         inputText = ""
         clearPreview()
@@ -625,6 +741,7 @@ public final class ScalkSessionStore {
         setBufferTextInternal(target.bufferText)
         if target.bufferText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             hasEvaluatedCurrentBuffer = true
+            syncWidgetIfConfigured()
         } else {
             evaluateBuffer()
         }
@@ -642,11 +759,16 @@ public final class ScalkSessionStore {
 
     public func deleteNotebook(_ id: UUID) {
         guard let idx = notebooks.firstIndex(where: { $0.id == id }) else { return }
+        if undoSnapshot?.notebookID == id {
+            dismissUndo()
+        }
         notebooks.remove(at: idx)
         if notebooks.isEmpty {
+            dismissUndo()
             let fresh = ScalkNotebook(title: "Scratchpad", bufferText: "")
             notebooks = [fresh]
             activeNotebookID = fresh.id
+            inputText = ""
             setBufferTextInternal("")
             entries = []
             lastResult = nil
@@ -655,6 +777,7 @@ public final class ScalkSessionStore {
             clearPreview()
             bridge.reset()
             hasEvaluatedCurrentBuffer = true
+            syncWidgetIfConfigured()
         } else if activeNotebookID == id {
             selectNotebook(notebooks[0].id)
         }
@@ -672,8 +795,8 @@ public final class ScalkSessionStore {
         flushPersistence()
         try documentIO.linkSyncFolder(url: url)
         linkedSyncFolderName = documentIO.syncFolderName
-        syncLinkedFolder()
-        if let name = linkedSyncFolderName {
+        let synced = syncLinkedFolder()
+        if synced, let name = linkedSyncFolderName {
             showStatus("Linked \(name)")
         }
     }
@@ -684,8 +807,9 @@ public final class ScalkSessionStore {
         showStatus("Folder unlinked")
     }
 
-    public func syncLinkedFolder() {
-        guard documentIO.syncFolderName != nil else { return }
+    @discardableResult
+    public func syncLinkedFolder() -> Bool {
+        guard documentIO.syncFolderName != nil else { return false }
         flushPersistence()
         do {
             let merged = try documentIO.syncWithLinkedFolder(localNotebooks: notebooks)
@@ -693,6 +817,7 @@ public final class ScalkSessionStore {
             lastSyncDate = Date()
             if let current = notebooks.first(where: { $0.id == activeNotebookID }) {
                 if current.bufferText != bufferText {
+                    dismissUndo()
                     setBufferTextInternal(current.bufferText)
                     if current.bufferText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         entries = []
@@ -700,6 +825,8 @@ public final class ScalkSessionStore {
                         lastError = nil
                         userBindings = []
                         bridge.reset()
+                        hasEvaluatedCurrentBuffer = true
+                        syncWidgetIfConfigured()
                     } else {
                         evaluateBuffer()
                     }
@@ -708,9 +835,11 @@ public final class ScalkSessionStore {
                 selectNotebook(first.id)
             }
             showStatus("Synced with \(linkedSyncFolderName ?? "iCloud Drive")")
+            return true
         } catch {
             lastError = error.localizedDescription
             showStatus("Sync failed")
+            return false
         }
     }
 
@@ -816,7 +945,7 @@ public final class ScalkSessionStore {
             preferences.pinDynamicIsland = false
             showStatus("Dynamic Island unpinned")
         } else {
-            let state = buildActivityState(palette: palette)
+            let state = buildActivityState(preferences: preferences, palette: palette)
             liveActivity.startOrUpdate(notebookName: activeNotebook.title, state: state)
             preferences.pinDynamicIsland = liveActivity.isActive
             showStatus(liveActivity.isActive ? "Pinned to Dynamic Island" : "Live Activities unavailable")
@@ -835,19 +964,59 @@ public final class ScalkSessionStore {
         }
     }
 
+    /// Formats a widget / Dynamic Island secondary preview strictly respecting the user's 4
+    /// individual preview toggles (`showDecimalPreview`, `showHexPreview`, `showOctalPreview`,
+    /// `showBinaryPreview`) so radix literals like `0x1e` never leak when disabled and rational
+    /// previews like `= 2.5` / `≈ 1.5708` are never double-prefixed.
+    public static func formattedWidgetSecondaryPreview(
+        for result: ScalkEvalResult?,
+        preferences: AppPreferences
+    ) -> String? {
+        guard let res = result, res.ok else { return nil }
+
+        let rawSec = res.secondary?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let rawTer = res.tertiary?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        if !rawSec.isEmpty {
+            let cleanedSec = stripPreviewPrefix(rawSec)
+            if isRadixLiteral(cleanedSec) {
+                return formattedRadixWidgetPreview(
+                    primaryRadix: cleanedSec,
+                    tertiaryRadix: rawTer.isEmpty ? nil : stripPreviewPrefix(rawTer),
+                    preferences: preferences
+                )
+            }
+
+            guard preferences.showDecimalPreview else { return nil }
+            if rawSec.hasPrefix("≈") || rawSec.hasPrefix("=") || rawSec.hasPrefix("~") || rawSec.contains("∠") {
+                return rawSec
+            }
+            let prefix = res.secondaryIsExact ? "= " : "≈ "
+            return "\(prefix)\(rawSec)"
+        }
+
+        if !rawTer.isEmpty {
+            let cleanedTer = stripPreviewPrefix(rawTer)
+            if isRadixLiteral(cleanedTer) {
+                return formattedRadixWidgetPreview(
+                    primaryRadix: cleanedTer,
+                    tertiaryRadix: nil,
+                    preferences: preferences
+                )
+            }
+            return preferences.showDecimalPreview ? rawTer : nil
+        }
+
+        return nil
+    }
+
     private func performWidgetAndLiveActivitySync(preferences: AppPreferences, palette: ScalkPalette) {
         let latestEntry = entries.last(where: { !$0.isComment })
-        let expr = latestEntry?.expression ?? "* 5 6"
+        let expr = latestEntry?.expression ?? "; ready"
         let res = latestEntry?.result
         let isErr = (res?.ok == false)
         let primary = isErr ? (res?.error ?? "Error") : (res?.primary ?? "0")
-        let secondary: String?
-        if let sec = res?.secondary, !sec.isEmpty {
-            let prefix = (res?.secondaryIsExact == true) ? "= " : "≈ "
-            secondary = "\(prefix)\(sec)"
-        } else {
-            secondary = nil
-        }
+        let secondary = Self.formattedWidgetSecondaryPreview(for: res, preferences: preferences)
 
         // Sync AppPreferences shared App Group state + ScalkWidgetSnapshot.
         preferences.updateSharedState(
@@ -875,7 +1044,7 @@ public final class ScalkSessionStore {
         WidgetCenter.shared.reloadTimelines(ofKind: ScalkAppConstants.widgetKindQuick)
 
         if liveActivity.isActive || preferences.pinDynamicIsland {
-            let state = buildActivityState(palette: palette)
+            let state = buildActivityState(preferences: preferences, palette: palette)
             if liveActivity.isActive {
                 liveActivity.updateIfActive(state: state)
             } else if preferences.pinDynamicIsland {
@@ -892,7 +1061,10 @@ public final class ScalkSessionStore {
     }
 
     public func showStatus(_ message: String) {
-        statusMessage = message
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        dismissUndo()
+        statusMessage = trimmed
         statusDismissTask?.cancel()
         statusDismissTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(1600))
@@ -925,10 +1097,181 @@ public final class ScalkSessionStore {
 
     // MARK: - Internal Helpers
 
+    private func armUndoBanner(snapshot: TapeUndoSnapshot) {
+        clearStatus()
+        undoSnapshot = snapshot
+        canUndoClear = true
+        lastUndoLabel = snapshot.label
+        undoDismissTask?.cancel()
+        undoDismissTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: Self.undoAutoDismissDuration)
+            guard !Task.isCancelled else { return }
+            self?.dismissUndo()
+        }
+    }
+
+    private func clearStatus() {
+        statusDismissTask?.cancel()
+        statusDismissTask = nil
+        if statusMessage != nil {
+            statusMessage = nil
+        }
+    }
+
+    private func syncWidgetIfConfigured() {
+        if let prefs = lastPreferences, let palette = lastPalette {
+            syncWidgetAndLiveActivity(preferences: prefs, palette: palette)
+        }
+    }
+
     private func clearPreview() {
         previewTask?.cancel()
         previewTask = nil
-        previewResult = nil
+        if previewResult != nil {
+            previewResult = nil
+        }
+    }
+
+    private func shouldInsertSpaceBeforeToken(_ token: String) -> Bool {
+        guard let last = inputText.last, let first = token.first else { return false }
+        if last.isWhitespace || first.isWhitespace { return false }
+        if last == "(" || last == "[" || last == "{" || last == "'" || last == "\"" { return false }
+        if first == ")" || first == "]" || first == "}" || first == "," || first == ";" { return false }
+
+        if token.count == 1 {
+            if first == "." || first == "/" || first == "^" {
+                return false
+            }
+            if first.isNumber {
+                if last == ")" || last == "]" || last == "}" {
+                    return true
+                }
+                if Self.endsWithIdentifierWord(inputText) && !Self.endsWithScientificExponentPrefix(inputText) {
+                    return true
+                }
+                return false
+            }
+            if first.isLetter {
+                return last.isNumber || last.isLetter || last == ")" || last == "]"
+            }
+            return false
+        }
+
+        if last == "-" || last == "+" || last == "*" || last == "/" || last == "^" {
+            return false
+        }
+        return true
+    }
+
+    private static func endsWithIdentifierWord(_ text: String) -> Bool {
+        guard let last = text.last else { return false }
+        return last.isLetter || last == "_"
+    }
+
+    private static func endsWithScientificExponentPrefix(_ text: String) -> Bool {
+        guard text.count >= 2,
+              let last = text.last,
+              last == "e" || last == "E"
+        else {
+            return false
+        }
+        let prev = text[text.index(before: text.index(before: text.endIndex))]
+        return prev.isNumber
+    }
+
+    private static func isAutoSpacedOperator(_ ch: Character) -> Bool {
+        switch ch {
+        case "+", "-", "*", "/", "^", "×", "÷", "−":
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func stripPreviewPrefix(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        for prefix in ["≈ ", "= ", "~= ", "~ "] {
+            if s.hasPrefix(prefix) {
+                s = String(s.dropFirst(prefix.count))
+                break
+            }
+        }
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func isRadixLiteral(_ value: String) -> Bool {
+        let lower = value.lowercased()
+        let unsigned = lower.hasPrefix("-") || lower.hasPrefix("+")
+            ? String(lower.dropFirst())
+            : lower
+        return unsigned.hasPrefix("0x") || unsigned.hasPrefix("0o") || unsigned.hasPrefix("0b")
+    }
+
+    private static func parseRadixLiteral(_ value: String) -> (isNegative: Bool, magnitude: UInt64)? {
+        let lower = value.lowercased()
+        let isNegative = lower.hasPrefix("-")
+        let body = (isNegative || lower.hasPrefix("+")) ? String(lower.dropFirst()) : lower
+        if body.hasPrefix("0x"), let mag = UInt64(body.dropFirst(2), radix: 16) {
+            return (isNegative, mag)
+        }
+        if body.hasPrefix("0o"), let mag = UInt64(body.dropFirst(2), radix: 8) {
+            return (isNegative, mag)
+        }
+        if body.hasPrefix("0b"), let mag = UInt64(body.dropFirst(2), radix: 2) {
+            return (isNegative, mag)
+        }
+        return nil
+    }
+
+    private static func formattedRadixWidgetPreview(
+        primaryRadix: String,
+        tertiaryRadix: String?,
+        preferences: AppPreferences
+    ) -> String? {
+        var parts: [String] = []
+        let parsed = parseRadixLiteral(primaryRadix)
+
+        if preferences.showHexPreview {
+            let lower = primaryRadix.lowercased()
+            let unsigned = (lower.hasPrefix("-") || lower.hasPrefix("+")) ? String(lower.dropFirst()) : lower
+            if unsigned.hasPrefix("0x") {
+                parts.append(primaryRadix)
+            } else if let parsed {
+                parts.append((parsed.isNegative ? "-0x" : "0x") + String(parsed.magnitude, radix: 16))
+            }
+        }
+
+        if preferences.showOctalPreview {
+            let lower = primaryRadix.lowercased()
+            let unsigned = (lower.hasPrefix("-") || lower.hasPrefix("+")) ? String(lower.dropFirst()) : lower
+            if unsigned.hasPrefix("0o") {
+                parts.append(primaryRadix)
+            } else if let parsed {
+                parts.append((parsed.isNegative ? "-0o" : "0o") + String(parsed.magnitude, radix: 8))
+            }
+        }
+
+        if preferences.showBinaryPreview {
+            let lower = primaryRadix.lowercased()
+            let unsigned = (lower.hasPrefix("-") || lower.hasPrefix("+")) ? String(lower.dropFirst()) : lower
+            if unsigned.hasPrefix("0b") {
+                parts.append(primaryRadix)
+            } else if let tertiaryRadix {
+                let terLower = tertiaryRadix.lowercased()
+                let terUnsigned = (terLower.hasPrefix("-") || terLower.hasPrefix("+"))
+                    ? String(terLower.dropFirst())
+                    : terLower
+                if terUnsigned.hasPrefix("0b") {
+                    parts.append(tertiaryRadix)
+                } else if let parsed, parsed.magnitude <= 65_535 {
+                    parts.append((parsed.isNegative ? "-0b" : "0b") + String(parsed.magnitude, radix: 2))
+                }
+            } else if let parsed, parsed.magnitude <= 65_535 {
+                parts.append((parsed.isNegative ? "-0b" : "0b") + String(parsed.magnitude, radix: 2))
+            }
+        }
+
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     private func refreshUserBindings() {
@@ -976,19 +1319,16 @@ public final class ScalkSessionStore {
         return rebuilt.joined(separator: "\n")
     }
 
-    private func buildActivityState(palette: ScalkPalette) -> ScalkActivityAttributes.ContentState {
+    private func buildActivityState(
+        preferences: AppPreferences,
+        palette: ScalkPalette
+    ) -> ScalkActivityAttributes.ContentState {
         let latestEntry = entries.last(where: { !$0.isComment })
-        let expr = latestEntry?.expression ?? "* 5 6"
+        let expr = latestEntry?.expression ?? "; ready"
         let res = latestEntry?.result
         let isErr = (res?.ok == false)
         let primary = isErr ? (res?.error ?? "Error") : (res?.primary ?? "0")
-        let secondary: String?
-        if let sec = res?.secondary, !sec.isEmpty {
-            let prefix = (res?.secondaryIsExact == true) ? "= " : "≈ "
-            secondary = "\(prefix)\(sec)"
-        } else {
-            secondary = nil
-        }
+        let secondary = Self.formattedWidgetSecondaryPreview(for: res, preferences: preferences)
 
         return ScalkActivityAttributes.ContentState(
             expression: expr,

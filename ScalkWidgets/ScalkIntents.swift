@@ -103,9 +103,15 @@ private enum ScalkHeadlessCore: Sendable {
         }
 
         let secondaryPreview: String?
-        if let sec = decoded.secondary, !sec.isEmpty {
-            let prefix = (decoded.secondaryIsExact == true) ? "= " : "≈ "
-            secondaryPreview = "\(prefix)\(sec)"
+        if let rawSec = decoded.secondary?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawSec.isEmpty,
+           !isRadixLiteral(rawSec) {
+            if rawSec.hasPrefix("=") || rawSec.hasPrefix("≈") || rawSec.hasPrefix("~") || rawSec.contains("∠") {
+                secondaryPreview = rawSec
+            } else {
+                let prefix = (decoded.secondaryIsExact == true) ? "= " : "≈ "
+                secondaryPreview = "\(prefix)\(rawSec)"
+            }
         } else {
             secondaryPreview = nil
         }
@@ -139,6 +145,17 @@ private enum ScalkHeadlessCore: Sendable {
         )
         updated.saveToAppGroup()
         WidgetCenter.shared.reloadTimelines(ofKind: ScalkAppConstants.widgetKindQuick)
+    }
+
+    static func isRadixLiteral(_ raw: String) -> Bool {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if s.hasPrefix("=") || s.hasPrefix("≈") || s.hasPrefix("~") {
+            s = String(s.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if s.hasPrefix("-") || s.hasPrefix("+") {
+            s.removeFirst()
+        }
+        return s.hasPrefix("0x") || s.hasPrefix("0b") || s.hasPrefix("0o")
     }
 
     static func formatScalar(_ value: Double) -> String {

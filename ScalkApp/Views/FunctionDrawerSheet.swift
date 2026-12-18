@@ -8,7 +8,7 @@ import SwiftUI
 /// and CODATA Constants / 118 IUPAC Elements.
 public struct FunctionDrawerSheet: View {
     @Bindable var store: ScalkSessionStore
-    let preferences: AppPreferences
+    @Bindable var preferences: AppPreferences
     let haptics: HapticsEngine
     let palette: ScalkPalette
 
@@ -16,10 +16,37 @@ public struct FunctionDrawerSheet: View {
 
     @State private var searchText: String = ""
     @State private var selectedTab: DrawerTab = .all
+    @State private var selectedTemplateCategory: TemplateCategory = .all
+    @State private var collapsedCategories: Set<TemplateCategory> = []
     @State private var cachedItems: [DrawerItem] = []
+
+    // Custom Template Composer Sheet
+    @State private var showCustomComposer = false
+    @State private var editingCustomTemplateID: UUID?
+    @State private var customTitleDraft: String = ""
+    @State private var customBodyDraft: String = ""
+    @FocusState private var composerField: ComposerField?
+
+    private enum ComposerField: Hashable {
+        case title
+        case body
+    }
+
+    public init(
+        store: ScalkSessionStore,
+        preferences: AppPreferences,
+        haptics: HapticsEngine,
+        palette: ScalkPalette
+    ) {
+        self._store = Bindable(wrappedValue: store)
+        self._preferences = Bindable(wrappedValue: preferences)
+        self.haptics = haptics
+        self.palette = palette
+    }
 
     private enum DrawerTab: String, CaseIterable, Identifiable, Sendable {
         case all = "All"
+        case templates = "Templates"
         case math = "Math"
         case symStats = "Sym/Stats"
         case eng = "Eng"
@@ -27,6 +54,58 @@ public struct FunctionDrawerSheet: View {
         case constElem = "Const/Elem"
 
         var id: String { rawValue }
+    }
+
+    private enum TemplateCategory: String, CaseIterable, Identifiable, Sendable {
+        case all = "All"
+        case custom = "Custom"
+        case calculus = "Calculus"
+        case stats = "Statistics"
+        case finance = "Finance"
+        case units = "Conversions"
+        case engSci = "Engineering & Science"
+
+        var id: String { rawValue }
+
+        var shortChipLabel: String {
+            switch self {
+            case .all: "All"
+            case .custom: "Custom"
+            case .calculus: "Calculus"
+            case .stats: "Statistics"
+            case .finance: "Finance"
+            case .units: "Conversions"
+            case .engSci: "Eng & Sci"
+            }
+        }
+
+        var sectionTitle: String {
+            switch self {
+            case .all: "All Templates"
+            case .custom: "Custom"
+            case .calculus: "Calculus & Algebra"
+            case .stats: "Statistics & Probability"
+            case .finance: "Finance"
+            case .units: "Conversions"
+            case .engSci: "Engineering & Science"
+            }
+        }
+
+        var icon: String {
+            switch self {
+            case .all: "square.grid.2x2"
+            case .custom: "star.square.on.square"
+            case .calculus: "function"
+            case .stats: "chart.bar.xaxis"
+            case .finance: "dollarsign.circle"
+            case .units: "arrow.left.arrow.right"
+            case .engSci: "cpu"
+            }
+        }
+
+        static let builtInCategories: [TemplateCategory] = [
+            .calculus, .stats, .finance, .units, .engSci,
+        ]
     }
 
     private struct DrawerItem: Identifiable, Hashable, Sendable {
@@ -42,6 +121,8 @@ public struct FunctionDrawerSheet: View {
 
     private struct ReactiveTemplate: Identifiable, Hashable, Sendable {
         let id: String
+        let category: TemplateCategory
+        let isFeatured: Bool
         let title: String
         let subtitle: String
         let icon: String
@@ -51,24 +132,179 @@ public struct FunctionDrawerSheet: View {
     }
 
     private static let reactiveTemplates: [ReactiveTemplate] = [
+        // MARK: Calculus & Algebra
         ReactiveTemplate(
-            id: "tpl-tip-split",
-            title: "Tip & Split",
-            subtitle: "Bill, tip %, per-person split",
-            icon: "dollarsign.circle",
-            previewCode: "bill = 84.50 · tip = 0.20",
+            id: "tpl-derivatives",
+            category: .calculus,
+            isFeatured: true,
+            title: "Derivatives",
+            subtitle: "Symbolic f′(x), numerical slope & plot",
+            icon: "chart.xyaxis.line",
+            previewCode: "sym-deriv & deriv f x0",
             block: """
-            ; Tip & Split
-            bill = 84.50
-            tip = 0.20
-            people = 3
-            * bill (+ 1 tip)
-            / ans people
+            ; Derivatives (Symbolic & Numerical)
+            f(x) = x^3 - 3*x + 2
+            x0 = 2
+            (sym-deriv '(+ (- (expt x 3) (* 3 x)) 2) 'x)
+            (deriv f x0)
             """,
-            searchHaystack: "tip split bill restaurant people percent dinner"
+            searchHaystack: "calculus algebra derivative symbolic numerical slope diff sym-deriv deriv plot curve"
+        ),
+        ReactiveTemplate(
+            id: "tpl-integrals",
+            category: .calculus,
+            isFeatured: false,
+            title: "Integrals",
+            subtitle: "Antiderivative & definite integral",
+            icon: "sum",
+            previewCode: "sym-integrate & integrate",
+            block: """
+            ; Definite & Symbolic Integrals
+            f(x) = x^2 + 1
+            a = 0
+            b = 3
+            (sym-integrate '(+ (expt x 2) 1) 'x)
+            (integrate f a b)
+            """,
+            searchHaystack: "calculus algebra definite symbolic integral antiderivative area under curve integrate"
+        ),
+        ReactiveTemplate(
+            id: "tpl-taylor",
+            category: .calculus,
+            isFeatured: false,
+            title: "Taylor Series",
+            subtitle: "Polynomial expansion for sin & exp",
+            icon: "waveform.path",
+            previewCode: "(taylor '(sin x) 'x 0 n)",
+            block: """
+            ; Taylor Series Expansion
+            n = 5
+            (taylor '(sin x) 'x 0 n)
+            (taylor '(exp x) 'x 0 n)
+            """,
+            searchHaystack: "calculus taylor maclaurin series polynomial expansion sin exp approximation"
+        ),
+        ReactiveTemplate(
+            id: "tpl-quadratic",
+            category: .calculus,
+            isFeatured: false,
+            title: "Quadratic Roots",
+            subtitle: "Parabola f(x) & exact/complex roots",
+            icon: "x.squareroot",
+            previewCode: "(solve-quad a b c)",
+            block: """
+            ; Quadratic Roots & Vertex
+            a = 1
+            b = -5
+            c = 6
+            f(x) = a*x^2 + b*x + c
+            (solve-quad a b c)
+            """,
+            searchHaystack: "algebra quadratic equation roots vertex parabola solve-quad polynomial"
+        ),
+
+        // MARK: Statistics & Probability
+        ReactiveTemplate(
+            id: "tpl-desc-stats",
+            category: .stats,
+            isFeatured: true,
+            title: "Descriptive Stats",
+            subtitle: "Mean, median, stdev, variance & P90",
+            icon: "chart.bar.xaxis",
+            previewCode: "(mean xs) · (stdev xs)",
+            block: """
+            ; Descriptive Statistics
+            xs = [12 15 18 22 25 31]
+            (mean xs)
+            (median xs)
+            (stdev xs)
+            (variance xs)
+            (percentile xs 90)
+            """,
+            searchHaystack: "statistics descriptive mean average median stdev standard deviation variance percentile quantile data"
+        ),
+        ReactiveTemplate(
+            id: "tpl-linreg",
+            category: .stats,
+            isFeatured: false,
+            title: "Linear Regression",
+            subtitle: "Pearson r, OLS slope, intercept & R²",
+            icon: "chart.dots.scatter",
+            previewCode: "(corr xs ys) · (linreg)",
+            block: """
+            ; Linear Regression & Correlation
+            xs = [1 2 3 4 5]
+            ys = [2.1 3.9 6.2 8.1 9.8]
+            (corr xs ys)
+            (linreg xs ys)
+            """,
+            searchHaystack: "statistics linear regression ols correlation pearson slope intercept r2 trendline fit"
+        ),
+        ReactiveTemplate(
+            id: "tpl-normal-dist",
+            category: .stats,
+            isFeatured: false,
+            title: "Normal & Z-Score",
+            subtitle: "Z-score, PDF, CDF & 95th quantile",
+            icon: "bell.and.waves.left.and.right",
+            previewCode: "(norm-cdf x mu sigma)",
+            block: """
+            ; Normal Distribution & Z-Score
+            mu = 100
+            sigma = 15
+            x = 120
+            z = / (- x mu) sigma
+            (norm-pdf x mu sigma)
+            (norm-cdf x mu sigma)
+            (norm-icdf 0.95 mu sigma)
+            """,
+            searchHaystack: "statistics probability normal gaussian distribution z-score zscore pdf cdf icdf quantile bell curve"
+        ),
+        ReactiveTemplate(
+            id: "tpl-combinatorics",
+            category: .stats,
+            isFeatured: false,
+            title: "Binomial & nCr",
+            subtitle: "Combinations, permutations & PMF/CDF",
+            icon: "die.face.5",
+            previewCode: "(ncr n k) · (binom-pmf)",
+            block: """
+            ; Combinatorics & Binomial Probability
+            n = 10
+            k = 3
+            p = 0.25
+            (ncr n k)
+            (npr n k)
+            (binom-pmf k n p)
+            (binom-cdf k n p)
+            """,
+            searchHaystack: "statistics probability combinatorics binomial ncr npr choose permutations combinations pmf cdf"
+        ),
+
+        // MARK: Finance
+        ReactiveTemplate(
+            id: "tpl-compound",
+            category: .finance,
+            isFeatured: true,
+            title: "Compound Interest",
+            subtitle: "Growth & total gain over time",
+            icon: "chart.line.uptrend.xyaxis",
+            previewCode: "principal = 10000 · 7%",
+            block: """
+            ; Compound Interest
+            principal = 10000
+            rate = 0.07
+            compounds = 12
+            years = 10
+            total = * principal (^ (+ 1 (/ rate compounds)) (* compounds years))
+            gain = - total principal
+            """,
+            searchHaystack: "finance compound interest investment growth principal rate apr years yield"
         ),
         ReactiveTemplate(
             id: "tpl-loan-pmt",
+            category: .finance,
+            isFeatured: false,
             title: "Loan Payment",
             subtitle: "Monthly amortizing payment",
             icon: "banknote",
@@ -81,12 +317,53 @@ public struct FunctionDrawerSheet: View {
             r = / apr 12
             pmt r months principal
             """,
-            searchHaystack: "loan payment mortgage finance pmt apr interest principal months"
+            searchHaystack: "finance loan payment mortgage auto pmt apr interest principal months amortization"
         ),
         ReactiveTemplate(
+            id: "tpl-tip-split",
+            category: .finance,
+            isFeatured: false,
+            title: "Tip & Split",
+            subtitle: "Bill, tip %, per-person split",
+            icon: "dollarsign.circle",
+            previewCode: "bill = 84.50 · tip = 0.20",
+            block: """
+            ; Tip & Split
+            bill = 84.50
+            tip = 0.20
+            people = 3
+            total = * bill (+ 1 tip)
+            each = / total people
+            """,
+            searchHaystack: "finance tip split bill restaurant people percent dinner check"
+        ),
+        ReactiveTemplate(
+            id: "tpl-savings-fv",
+            category: .finance,
+            isFeatured: false,
+            title: "Savings Goal (FV)",
+            subtitle: "Monthly deposits + starting balance",
+            icon: "building.columns",
+            previewCode: "(fv r n monthly -5000)",
+            block: """
+            ; Savings Goal & Future Value
+            monthly = -500
+            apr = 0.06
+            years = 10
+            r = / apr 12
+            n = * years 12
+            (fv r n monthly -5000)
+            """,
+            searchHaystack: "finance savings goal future value fv retirement tvm monthly deposit contribution"
+        ),
+
+        // MARK: Unit Conversions
+        ReactiveTemplate(
             id: "tpl-hvac",
-            title: "HVAC Airflow & Cooling",
-            subtitle: "Duct fpm → m/s & BTU/h → kW",
+            category: .units,
+            isFeatured: true,
+            title: "HVAC & Static",
+            subtitle: "fpm → m/s, BTU/h → kW, inH₂O → Pa",
             icon: "wind",
             previewCode: "cv duct_fpm fpm m/s",
             block: """
@@ -95,11 +372,73 @@ public struct FunctionDrawerSheet: View {
             cv duct_fpm fpm m/s
             btuh = 24000
             cv btuh BTU/h kW
+            static_in = 0.5
+            cv static_in inH2O Pa
             """,
-            searchHaystack: "hvac airflow cooling duct fpm btuh btu kw velocity engineering"
+            searchHaystack: "units hvac airflow cooling duct fpm btuh btu kw static pressure inh2o pa velocity"
         ),
         ReactiveTemplate(
+            id: "tpl-temp-pressure",
+            category: .units,
+            isFeatured: false,
+            title: "Temp & Pressure",
+            subtitle: "°F → °C and psi → kPa & bar",
+            icon: "thermometer.medium",
+            previewCode: "cv temp_f degF degC",
+            block: """
+            ; Temperature & Pressure
+            temp_f = 72
+            cv temp_f degF degC
+            psi_val = 35
+            cv psi_val psi kPa
+            cv psi_val psi bar
+            """,
+            searchHaystack: "units temperature fahrenheit celsius degf degc pressure psi kpa bar tire"
+        ),
+        ReactiveTemplate(
+            id: "tpl-speed-fuel",
+            category: .units,
+            isFeatured: false,
+            title: "Speed & Fuel",
+            subtitle: "mph → km/h, mi → km, mpg → L/100km",
+            icon: "gauge.with.dots.needle.67percent",
+            previewCode: "cv car_mpg mpg L/100km",
+            block: """
+            ; Speed, Distance & Fuel Economy
+            speed_mph = 65
+            cv speed_mph mph km/h
+            dist_mi = 26.2
+            cv dist_mi mi km
+            car_mpg = 32
+            cv car_mpg mpg L/100km
+            """,
+            searchHaystack: "units speed velocity mph kmh distance miles kilometers marathon fuel economy mpg l/100km"
+        ),
+        ReactiveTemplate(
+            id: "tpl-torque-rf",
+            category: .units,
+            isFeatured: false,
+            title: "Torque, Energy & RF",
+            subtitle: "N·m → ft·lbf, kWh → MJ, dBm → mW",
+            icon: "antenna.radiowaves.left.and.right",
+            previewCode: "cv rf_dbm dBm mW",
+            block: """
+            ; Torque, Energy & RF Power
+            torque_nm = 120
+            cv torque_nm Nm ft*lbf
+            energy_kwh = 15
+            cv energy_kwh kWh MJ
+            rf_dbm = 20
+            cv rf_dbm dBm mW
+            """,
+            searchHaystack: "units torque nm ftlbf energy kwh mj megajoule rf power dbm mw wireless"
+        ),
+
+        // MARK: Engineering & Science
+        ReactiveTemplate(
             id: "tpl-ohms-law",
+            category: .engSci,
+            isFeatured: false,
             title: "Ohm's Law & Power",
             subtitle: "Volts & amps → watts & ohms",
             icon: "bolt.fill",
@@ -111,7 +450,57 @@ public struct FunctionDrawerSheet: View {
             watts = * volts amps
             ohms = / volts amps
             """,
-            searchHaystack: "ohms law power volts amps watts resistance electrical circuit"
+            searchHaystack: "engineering electrical ohms law power volts amps watts resistance circuit"
+        ),
+        ReactiveTemplate(
+            id: "tpl-rc-filter",
+            category: .engSci,
+            isFeatured: false,
+            title: "RC Filter Cutoff",
+            subtitle: "Time constant τ & −3 dB frequency",
+            icon: "waveform.path.ecg",
+            previewCode: "fc_hz = / 1 (* 2 pi tau)",
+            block: """
+            ; RC Filter & Cutoff Freq
+            res_ohm = 10000
+            cap_f = 1e-7
+            tau = * res_ohm cap_f
+            fc_hz = / 1 (* 2 pi tau)
+            """,
+            searchHaystack: "engineering electronics rc filter lowpass highpass cutoff frequency tau time constant hertz"
+        ),
+        ReactiveTemplate(
+            id: "tpl-chemistry",
+            category: .engSci,
+            isFeatured: false,
+            title: "Chemistry & IUPAC",
+            subtitle: "Molar mass (H₂SO₄, glucose) & Fe",
+            icon: "atom",
+            previewCode: "(molar-mass \"H2SO4\")",
+            block: """
+            ; Chemistry Molar Mass
+            (molar-mass "H2SO4")
+            (molar-mass "C6H12O6")
+            (element "Fe")
+            """,
+            searchHaystack: "science chemistry molar mass formula h2so4 glucose element iron periodic table iupac"
+        ),
+        ReactiveTemplate(
+            id: "tpl-matrix",
+            category: .engSci,
+            isFeatured: false,
+            title: "Matrix & Solve",
+            subtitle: "2×2 determinant & linear system Ax = b",
+            icon: "square.grid.3x3",
+            previewCode: "(det A) · (solve A b)",
+            block: """
+            ; Matrix & Linear Systems
+            A = [[3 1] [1 2]]
+            b = [9 8]
+            (det A)
+            (solve A b)
+            """,
+            searchHaystack: "engineering linear algebra matrix determinant det solve system equations vector"
         ),
     ]
 
@@ -145,15 +534,54 @@ public struct FunctionDrawerSheet: View {
         }
     }
 
+    private var filteredCustomTemplates: [ScalkCustomTemplate] {
+        let q = trimmedQuery
+        let all = preferences.customTemplates
+        guard !q.isEmpty else { return all }
+        return all.filter { tpl in
+            tpl.title.lowercased().contains(q)
+                || tpl.body.lowercased().contains(q)
+                || "custom".contains(q)
+        }
+    }
+
     private var filteredTemplates: [ReactiveTemplate] {
         let q = trimmedQuery
+        let matchingSearch: [ReactiveTemplate]
         if q.isEmpty {
-            return selectedTab == .all ? Self.reactiveTemplates : []
+            matchingSearch = Self.reactiveTemplates
+        } else {
+            matchingSearch = Self.reactiveTemplates.filter { tpl in
+                tpl.searchHaystack.contains(q)
+                    || tpl.title.lowercased().contains(q)
+                    || tpl.subtitle.lowercased().contains(q)
+                    || tpl.previewCode.lowercased().contains(q)
+                    || tpl.category.rawValue.lowercased().contains(q)
+                    || tpl.category.sectionTitle.lowercased().contains(q)
+            }
         }
-        return Self.reactiveTemplates.filter { $0.searchHaystack.contains(q) }
+
+        switch selectedTab {
+        case .templates:
+            if selectedTemplateCategory == .custom {
+                return []
+            }
+            if selectedTemplateCategory == .all {
+                return matchingSearch
+            }
+            return matchingSearch.filter { $0.category == selectedTemplateCategory }
+        case .all:
+            if q.isEmpty {
+                return matchingSearch.filter(\.isFeatured)
+            }
+            return matchingSearch
+        default:
+            return q.isEmpty ? [] : matchingSearch
+        }
     }
 
     private var filteredItems: [DrawerItem] {
+        guard selectedTab != .templates else { return [] }
         let q = trimmedQuery
         return cachedItems.filter { item in
             let matchesTab = (selectedTab == .all) || (item.tab == selectedTab)
@@ -163,6 +591,19 @@ public struct FunctionDrawerSheet: View {
         }
     }
 
+    private var hasAnyVisibleResult: Bool {
+        if selectedTab == .templates {
+            if selectedTemplateCategory == .custom {
+                return true
+            }
+            return !filteredTemplates.isEmpty || !filteredCustomTemplates.isEmpty || !filteredUserBindings.isEmpty
+        }
+        return !filteredUserBindings.isEmpty
+            || !filteredCustomTemplates.isEmpty
+            || !filteredTemplates.isEmpty
+            || !filteredItems.isEmpty
+    }
+
     public var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
@@ -170,15 +611,28 @@ public struct FunctionDrawerSheet: View {
 
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 18) {
-                        if !filteredUserBindings.isEmpty {
-                            userBindingsSection
-                        }
+                        if selectedTab == .templates {
+                            templateCategoryStrip
+                            groupedTemplatesContent
+                        } else {
+                            if !filteredUserBindings.isEmpty {
+                                userBindingsSection
+                            }
 
-                        if !filteredTemplates.isEmpty {
-                            templatesSection
-                        }
+                            if !filteredCustomTemplates.isEmpty && (selectedTab == .all || !trimmedQuery.isEmpty) {
+                                savedCustomTemplatesPreviewSection
+                            }
 
-                        catalogSection
+                            if !filteredTemplates.isEmpty {
+                                templatesSection
+                            }
+
+                            if !filteredItems.isEmpty {
+                                catalogSection
+                            } else if !hasAnyVisibleResult {
+                                emptySearchCard
+                            }
+                        }
                     }
                     .padding(.horizontal, 16)
                     .padding(.top, 6)
@@ -194,6 +648,12 @@ public struct FunctionDrawerSheet: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Close") { dismiss() }
                 }
+            }
+            .sheet(isPresented: $showCustomComposer) {
+                customTemplateComposerSheet
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+                    .presentationBackground(palette.bgCanvas)
             }
         }
         .onAppear {
@@ -221,7 +681,7 @@ public struct FunctionDrawerSheet: View {
                             .foregroundStyle(active ? palette.accent : palette.fgPrimary)
                             .padding(.horizontal, 13)
                             .padding(.vertical, 8)
-                            .frame(minHeight: 34)
+                            .frame(minHeight: 40)
                             .background(
                                 Capsule()
                                     .fill(active ? palette.accent.opacity(0.20) : palette.bgSurface)
@@ -250,12 +710,12 @@ public struct FunctionDrawerSheet: View {
                 ForEach(filteredUserBindings) { binding in
                     let isFunction = binding.isFunction
                     let displaySignature = binding.signature.isEmpty ? binding.name : binding.signature
-                    let insertSnippet = isFunction ? "\(binding.name) " : binding.name
+                    let insertSnippet = isFunction ? "\(binding.name)(" : binding.name
                     let badgeColor = isFunction ? palette.accent : palette.ok
 
                     Button {
                         haptics.utilityTap()
-                        store.appendToken(insertSnippet)
+                        insertTokenCleanly(insertSnippet)
                         dismiss()
                     } label: {
                         HStack(alignment: .center, spacing: 10) {
@@ -289,6 +749,7 @@ public struct FunctionDrawerSheet: View {
                         }
                         .padding(.horizontal, 12)
                         .padding(.vertical, 10)
+                        .frame(minHeight: 48)
                         .background(
                             RoundedRectangle(cornerRadius: 14, style: .continuous)
                                 .fill(palette.bgSurface)
@@ -303,19 +764,31 @@ public struct FunctionDrawerSheet: View {
                     .contextMenu {
                         Button {
                             haptics.utilityTap()
-                            store.appendToken(insertSnippet)
+                            insertTokenCleanly(insertSnippet)
                             dismiss()
                         } label: {
-                            Label("Insert into Input", systemImage: "plus.circle")
+                            Label(
+                                isFunction ? "Insert \(binding.name)(…)" : "Insert into Input",
+                                systemImage: "plus.circle"
+                            )
                         }
                         if isFunction {
                             Button {
                                 haptics.utilityTap()
-                                store.appendToken("\(binding.name)(")
+                                insertTokenCleanly("(\(binding.name) ")
                                 dismiss()
                             } label: {
-                                Label("Insert as \(binding.name)(…)", systemImage: "parentheses")
+                                Label("Insert Prefix (\(binding.name) …)", systemImage: "parentheses")
                             }
+                        }
+                        Button {
+                            haptics.utilityTap()
+                            openComposer(
+                                title: binding.name,
+                                body: templateSource(for: binding)
+                            )
+                        } label: {
+                            Label("Save as Template", systemImage: "star.badge.plus")
                         }
                         Button {
                             haptics.evalSuccess()
@@ -329,75 +802,612 @@ public struct FunctionDrawerSheet: View {
         }
     }
 
-    // MARK: - Second Section: Quick Reactive Templates
+    // MARK: - Second Section: Quick Reactive Templates & Custom Group
 
-    private var templatesSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            sectionHeader("QUICK REACTIVE TEMPLATES", count: filteredTemplates.count)
+    private var templateCategoryStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(TemplateCategory.allCases) { category in
+                    let active = selectedTemplateCategory == category
+                    let count = templateCount(for: category)
+                    Button {
+                        haptics.selectionChanged()
+                        selectedTemplateCategory = category
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: category.icon)
+                                .font(.caption2.weight(.semibold))
+                            Text(count > 0 ? "\(category.shortChipLabel) (\(count))" : category.shortChipLabel)
+                                .font(.caption2.weight(.semibold))
+                        }
+                        .foregroundStyle(active ? palette.ok : palette.fgPrimary)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 7)
+                        .frame(minHeight: 38)
+                        .background(
+                            Capsule()
+                                .fill(active ? palette.ok.opacity(0.18) : palette.bgSurface)
+                        )
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(active ? palette.ok : palette.borderSubtle, lineWidth: active ? 1.5 : 1)
+                        )
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(PaletteTapButtonStyle())
+                }
+            }
+        }
+    }
 
-            LazyVGrid(columns: templateColumns, spacing: 10) {
-                ForEach(filteredTemplates) { template in
+    private func templateCount(for category: TemplateCategory) -> Int {
+        switch category {
+        case .all:
+            return Self.reactiveTemplates.count + preferences.customTemplates.count
+        case .custom:
+            return preferences.customTemplates.count + store.userBindings.count
+        default:
+            return Self.reactiveTemplates.filter { $0.category == category }.count
+        }
+    }
+
+    @ViewBuilder
+    private var groupedTemplatesContent: some View {
+        let showCustom = (selectedTemplateCategory == .all || selectedTemplateCategory == .custom)
+            && (trimmedQuery.isEmpty || !filteredCustomTemplates.isEmpty || !filteredUserBindings.isEmpty || selectedTemplateCategory == .custom)
+
+        if showCustom {
+            customTemplatesGroupSection
+        }
+
+        if selectedTemplateCategory == .all {
+            let matchingGroups = TemplateCategory.builtInCategories.compactMap { category -> (TemplateCategory, [ReactiveTemplate])? in
+                let items = filteredTemplates.filter { $0.category == category }
+                return items.isEmpty ? nil : (category, items)
+            }
+
+            if matchingGroups.isEmpty && !showCustom {
+                emptySearchCard
+            } else {
+                ForEach(matchingGroups, id: \.0.id) { category, items in
+                    collapsibleTemplateGroup(category: category, templates: items)
+                }
+            }
+        } else if selectedTemplateCategory != .custom {
+            if filteredTemplates.isEmpty {
+                emptySearchCard
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
+                    sectionHeader(selectedTemplateCategory.sectionTitle.uppercased(), count: filteredTemplates.count)
+                    templateGrid(filteredTemplates)
+                }
+            }
+        }
+    }
+
+    private var customTemplatesGroupSection: some View {
+        let isExpanded = trimmedQuery.isEmpty
+            ? !collapsedCategories.contains(.custom)
+            : true
+        let totalCount = filteredCustomTemplates.count + filteredUserBindings.count
+
+        return VStack(alignment: .leading, spacing: 10) {
+            collapsibleGroupHeader(
+                category: .custom,
+                count: totalCount,
+                isExpanded: isExpanded
+            )
+
+            if isExpanded {
+                HStack(spacing: 8) {
                     Button {
                         haptics.utilityTap()
+                        openComposer(title: "", body: "")
+                    } label: {
+                        Label("New Template", systemImage: "plus.circle.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(palette.accent)
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .background(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .fill(palette.accent.opacity(0.14))
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .strokeBorder(palette.accent.opacity(0.35), lineWidth: 1)
+                            )
+                            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    .buttonStyle(PaletteTapButtonStyle())
+
+                    if !store.bufferText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Button {
+                            haptics.utilityTap()
+                            openComposer(
+                                title: store.activeNotebook.title,
+                                body: store.bufferText.trimmingCharacters(in: .whitespacesAndNewlines)
+                            )
+                        } label: {
+                            Label("Save Current Tape", systemImage: "square.and.arrow.down")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(palette.ok)
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .fill(palette.ok.opacity(0.14))
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .strokeBorder(palette.ok.opacity(0.35), lineWidth: 1)
+                                )
+                                .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                        .buttonStyle(PaletteTapButtonStyle())
+                    }
+                }
+
+                if !filteredCustomTemplates.isEmpty {
+                    LazyVGrid(columns: templateColumns, spacing: 10) {
+                        ForEach(filteredCustomTemplates) { custom in
+                            customTemplateCard(custom)
+                        }
+                    }
+                }
+
+                if !filteredUserBindings.isEmpty {
+                    userBindingsSection
+                } else if filteredCustomTemplates.isEmpty {
+                    Text("Save your own custom functions, constants, or multi-line workflows here for 1-tap reuse across sessions.")
+                        .font(.caption)
+                        .foregroundStyle(palette.fgMuted)
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .fill(palette.bgSurface.opacity(0.65))
+                        )
+                }
+            }
+        }
+    }
+
+    private var savedCustomTemplatesPreviewSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            sectionHeader("SAVED CUSTOM TEMPLATES", count: filteredCustomTemplates.count)
+
+            LazyVGrid(columns: templateColumns, spacing: 10) {
+                ForEach(filteredCustomTemplates) { custom in
+                    customTemplateCard(custom)
+                }
+            }
+        }
+    }
+
+    private func customTemplateCard(_ custom: ScalkCustomTemplate) -> some View {
+        let previewLine = custom.body
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .first(where: { !$0.isEmpty && !$0.hasPrefix(";") })
+            ?? custom.body.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        return Button {
+            insertCustomBlock(title: custom.title, block: custom.body)
+            dismiss()
+        } label: {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Image(systemName: "star.fill")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(palette.accent)
+                    Text(custom.title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(palette.fgPrimary)
+                        .lineLimit(1)
+                }
+
+                Text(previewLine)
+                    .scalkMonoFont(preferences.fontChoice, size: 11, weight: .medium, relativeTo: .caption2)
+                    .foregroundStyle(palette.fgMuted)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+
+                Text("Custom · Tap to run")
+                    .font(.caption2)
+                    .foregroundStyle(palette.accent)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, minHeight: 86, alignment: .topLeading)
+            .padding(12)
+            .background(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(palette.bgSurface)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(palette.accent.opacity(0.32), lineWidth: 1)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        }
+        .buttonStyle(PaletteTapButtonStyle())
+        .contextMenu {
+            Button {
+                insertCustomBlock(title: custom.title, block: custom.body)
+                dismiss()
+            } label: {
+                Label("Insert & Evaluate", systemImage: "play.fill")
+            }
+            Button {
+                haptics.utilityTap()
+                openComposer(id: custom.id, title: custom.title, body: custom.body)
+            } label: {
+                Label("Edit Template", systemImage: "pencil")
+            }
+            Button {
+                haptics.evalSuccess()
+                store.copyText(custom.body, label: "Copied \(custom.title)")
+            } label: {
+                Label("Copy Template", systemImage: "doc.on.doc")
+            }
+            Button(role: .destructive) {
+                haptics.destructiveTap()
+                preferences.removeCustomTemplate(id: custom.id)
+            } label: {
+                Label("Delete Template", systemImage: "trash")
+            }
+        }
+    }
+
+    private func collapsibleTemplateGroup(category: TemplateCategory, templates: [ReactiveTemplate]) -> some View {
+        let isExpanded = trimmedQuery.isEmpty
+            ? !collapsedCategories.contains(category)
+            : true
+
+        return VStack(alignment: .leading, spacing: 8) {
+            collapsibleGroupHeader(
+                category: category,
+                count: templates.count,
+                isExpanded: isExpanded
+            )
+
+            if isExpanded {
+                templateGrid(templates)
+            }
+        }
+    }
+
+    private func collapsibleGroupHeader(category: TemplateCategory, count: Int, isExpanded: Bool) -> some View {
+        Button {
+            haptics.selectionChanged()
+            withAnimation(.easeInOut(duration: 0.18)) {
+                if collapsedCategories.contains(category) {
+                    collapsedCategories.remove(category)
+                } else {
+                    collapsedCategories.insert(category)
+                }
+            }
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: category.icon)
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(category == .custom ? palette.accent : palette.ok)
+                    .frame(width: 18)
+                Text(category.sectionTitle)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(palette.fgPrimary)
+                Text("\(count)")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(palette.fgMuted)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(palette.bgActiveLine.opacity(0.75)))
+                Spacer()
+                Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(palette.fgMuted)
+            }
+            .padding(.horizontal, 12)
+            .frame(minHeight: 44)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(palette.bgSurface.opacity(0.75))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(palette.borderSubtle, lineWidth: 1)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .buttonStyle(PaletteTapButtonStyle())
+    }
+
+    private var templatesSection: some View {
+        let totalTemplatesCount = Self.reactiveTemplates.count + preferences.customTemplates.count
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(trimmedQuery.isEmpty ? "FEATURED TEMPLATES" : "MATCHING TEMPLATES")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(palette.fgMuted)
+
+                Spacer()
+
+                if selectedTab == .all && trimmedQuery.isEmpty {
+                    Button {
+                        haptics.selectionChanged()
+                        selectedTemplateCategory = .all
+                        selectedTab = .templates
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text("Browse Templates (\(totalTemplatesCount))")
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 9, weight: .bold))
+                        }
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(palette.accent)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(PaletteTapButtonStyle())
+                } else {
+                    Text("\(filteredTemplates.count)")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(palette.fgMuted.opacity(0.8))
+                }
+            }
+            .padding(.horizontal, 2)
+
+            templateGrid(filteredTemplates)
+        }
+    }
+
+    private func templateGrid(_ templates: [ReactiveTemplate]) -> some View {
+        LazyVGrid(columns: templateColumns, spacing: 10) {
+            ForEach(templates) { template in
+                Button {
+                    insertReactiveTemplate(template)
+                    dismiss()
+                } label: {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 6) {
+                            Image(systemName: template.icon)
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(palette.ok)
+                            Text(template.title)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(palette.fgPrimary)
+                                .lineLimit(1)
+                        }
+
+                        Text(template.subtitle)
+                            .font(.caption2)
+                            .foregroundStyle(palette.fgMuted)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        Text(template.previewCode)
+                            .scalkMonoFont(preferences.fontChoice, size: 11, weight: .medium, relativeTo: .caption2)
+                            .foregroundStyle(palette.accent)
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 86, alignment: .topLeading)
+                    .padding(12)
+                    .background(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .fill(palette.bgSurface)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(palette.borderSubtle, lineWidth: 1)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
+                .buttonStyle(PaletteTapButtonStyle())
+                .contextMenu {
+                    Button {
                         insertReactiveTemplate(template)
                         dismiss()
                     } label: {
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack(spacing: 6) {
-                                Image(systemName: template.icon)
-                                    .font(.caption.weight(.bold))
-                                    .foregroundStyle(palette.ok)
-                                Text(template.title)
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(palette.fgPrimary)
-                                    .lineLimit(1)
-                            }
-
-                            Text(template.subtitle)
-                                .font(.caption2)
-                                .foregroundStyle(palette.fgMuted)
-                                .lineLimit(2)
-                                .fixedSize(horizontal: false, vertical: true)
-
-                            Text(template.previewCode)
-                                .scalkMonoFont(preferences.fontChoice, size: 11, weight: .medium, relativeTo: .caption2)
-                                .foregroundStyle(palette.accent)
-                                .lineLimit(1)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(12)
-                        .background(
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .fill(palette.bgSurface)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .strokeBorder(palette.borderSubtle, lineWidth: 1)
-                        )
-                        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        Label("Insert & Evaluate Block", systemImage: "play.fill")
                     }
-                    .buttonStyle(PaletteTapButtonStyle())
-                    .contextMenu {
-                        Button {
-                            haptics.utilityTap()
-                            insertReactiveTemplate(template)
-                            dismiss()
-                        } label: {
-                            Label("Insert & Evaluate Block", systemImage: "play.fill")
-                        }
-                        Button {
-                            haptics.evalSuccess()
-                            store.copyText(template.block, label: "Copied \(template.title)")
-                        } label: {
-                            Label("Copy Template", systemImage: "doc.on.doc")
-                        }
+                    Button {
+                        haptics.evalSuccess()
+                        store.copyText(template.block, label: "Copied \(template.title)")
+                    } label: {
+                        Label("Copy Template", systemImage: "doc.on.doc")
                     }
                 }
             }
         }
     }
 
-    // MARK: - Searchable Catalog Results
+    // MARK: - Custom Template Composer Sheet
+
+    private var customTemplateComposerSheet: some View {
+        let trimmedTitle = customTitleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedBody = customBodyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let canSave = !trimmedTitle.isEmpty && !trimmedBody.isEmpty
+
+        return NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("TEMPLATE NAME")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(palette.fgMuted)
+                        TextField("e.g. Beam Deflection or My Functions", text: $customTitleDraft)
+                            .focused($composerField, equals: .title)
+                            .submitLabel(.next)
+                            .onSubmit { composerField = .body }
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(palette.fgPrimary)
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 44)
+                            .background(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .fill(palette.bgSurface)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .strokeBorder(composerField == .title ? palette.accent : palette.borderSubtle, lineWidth: 1)
+                            )
+                    }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("EXPRESSIONS & FUNCTIONS")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(palette.fgMuted)
+                        TextEditor(text: $customBodyDraft)
+                            .focused($composerField, equals: .body)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                            .scalkMonoFont(preferences.fontChoice, size: 14, relativeTo: .callout)
+                            .foregroundStyle(palette.fgPrimary)
+                            .scrollContentBackground(.hidden)
+                            .padding(10)
+                            .frame(minHeight: 160)
+                            .background(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .fill(palette.bgSurface)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .strokeBorder(composerField == .body ? palette.accent : palette.borderSubtle, lineWidth: 1)
+                            )
+                        Text("Write any variables, f(x) = ... definitions, or multi-line prefix/PEMDAS workflow.")
+                            .font(.caption2)
+                            .foregroundStyle(palette.fgMuted)
+                    }
+                }
+                .padding(16)
+            }
+            .background(palette.bgCanvas.ignoresSafeArea())
+            .scrollDismissesKeyboard(.interactively)
+            .navigationTitle(editingCustomTemplateID == nil ? "Save Custom Template" : "Edit Custom Template")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") {
+                        composerField = nil
+                        editingCustomTemplateID = nil
+                        showCustomComposer = false
+                    }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        composerField = nil
+                        if let existingID = editingCustomTemplateID {
+                            preferences.updateCustomTemplate(id: existingID, title: trimmedTitle, body: trimmedBody)
+                            store.showStatus("Updated \"\(trimmedTitle)\"")
+                        } else {
+                            preferences.addCustomTemplate(title: trimmedTitle, body: trimmedBody)
+                            store.showStatus("Saved \"\(trimmedTitle)\"")
+                        }
+                        haptics.evalSuccess()
+                        editingCustomTemplateID = nil
+                        showCustomComposer = false
+                    }
+                    .fontWeight(.semibold)
+                    .disabled(!canSave)
+                }
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("Done") {
+                        composerField = nil
+                    }
+                    .fontWeight(.semibold)
+                }
+            }
+        }
+    }
+
+    // MARK: - Searchable Catalog Results & Empty State
+
+    private var emptySearchCard: some View {
+        VStack(spacing: 10) {
+            Image(systemName: "magnifyingglass")
+                .font(.title3)
+                .foregroundStyle(palette.fgMuted)
+
+            if trimmedQuery.isEmpty {
+                Text("No items in this category")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(palette.fgPrimary)
+            } else {
+                Text("No matches for \"\(searchText.trimmingCharacters(in: .whitespacesAndNewlines))\"")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(palette.fgPrimary)
+            }
+
+            Text(
+                selectedTab == .templates
+                    ? "Try switching to All template categories or searching by math, stats, finance, or unit name."
+                    : "Try switching to the All tab or searching by symbol, template, unit, constant, or element."
+            )
+            .font(.caption)
+            .foregroundStyle(palette.fgMuted)
+            .multilineTextAlignment(.center)
+
+            HStack(spacing: 10) {
+                if selectedTab == .templates && selectedTemplateCategory != .all {
+                    Button {
+                        haptics.selectionChanged()
+                        selectedTemplateCategory = .all
+                    } label: {
+                        Text("All Categories")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(palette.accent)
+                            .padding(.horizontal, 14)
+                            .frame(minHeight: 40)
+                            .background(Capsule().fill(palette.accent.opacity(0.16)))
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(PaletteTapButtonStyle())
+                } else if selectedTab != .all {
+                    Button {
+                        haptics.selectionChanged()
+                        selectedTab = .all
+                    } label: {
+                        Text("Search in All")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(palette.accent)
+                            .padding(.horizontal, 14)
+                            .frame(minHeight: 40)
+                            .background(Capsule().fill(palette.accent.opacity(0.16)))
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(PaletteTapButtonStyle())
+                }
+
+                if !searchText.isEmpty {
+                    Button {
+                        haptics.utilityTap()
+                        searchText = ""
+                    } label: {
+                        Text("Clear Search")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(palette.fgPrimary)
+                            .padding(.horizontal, 14)
+                            .frame(minHeight: 40)
+                            .background(Capsule().fill(palette.bgActiveLine.opacity(0.75)))
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(PaletteTapButtonStyle())
+                }
+            }
+            .padding(.top, 2)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(22)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(palette.bgSurface.opacity(0.7))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(palette.borderSubtle, lineWidth: 1)
+        )
+    }
 
     private var catalogSection: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -406,30 +1416,9 @@ public struct FunctionDrawerSheet: View {
                 count: filteredItems.count
             )
 
-            if filteredItems.isEmpty {
-                VStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.title3)
-                        .foregroundStyle(palette.fgMuted)
-                    Text("No matches for \"\(searchText)\"")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(palette.fgPrimary)
-                    Text("Try switching to the All tab or searching by symbol, unit, or element name.")
-                        .font(.caption)
-                        .foregroundStyle(palette.fgMuted)
-                        .multilineTextAlignment(.center)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(22)
-                .background(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .fill(palette.bgSurface.opacity(0.7))
-                )
-            } else {
-                LazyVStack(spacing: 8) {
-                    ForEach(filteredItems) { item in
-                        catalogRow(item)
-                    }
+            LazyVStack(spacing: 8) {
+                ForEach(filteredItems) { item in
+                    catalogRow(item)
                 }
             }
         }
@@ -438,7 +1427,7 @@ public struct FunctionDrawerSheet: View {
     private func catalogRow(_ item: DrawerItem) -> some View {
         Button {
             haptics.utilityTap()
-            store.appendToken(item.snippet)
+            insertTokenCleanly(item.snippet)
             dismiss()
         } label: {
             HStack(alignment: .top, spacing: 10) {
@@ -468,6 +1457,7 @@ public struct FunctionDrawerSheet: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
+            .frame(minHeight: 48)
             .background(
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
                     .fill(palette.bgSurface.opacity(0.82))
@@ -482,7 +1472,7 @@ public struct FunctionDrawerSheet: View {
         .contextMenu {
             Button {
                 haptics.utilityTap()
-                store.appendToken(item.snippet)
+                insertTokenCleanly(item.snippet)
                 dismiss()
             } label: {
                 Label("Insert into Input", systemImage: "plus.circle")
@@ -511,15 +1501,44 @@ public struct FunctionDrawerSheet: View {
 
     // MARK: - Actions & Cached Classification
 
+    private func insertTokenCleanly(_ snippet: String) {
+        let needsSpace = store.inputText.last.map { !$0.isWhitespace && $0 != "(" && $0 != "[" } ?? false
+        let token = (needsSpace && !snippet.hasPrefix(" ")) ? " \(snippet)" : snippet
+        store.appendToken(token)
+    }
+
+    private func openComposer(id: UUID? = nil, title: String, body: String) {
+        editingCustomTemplateID = id
+        customTitleDraft = title
+        customBodyDraft = body
+        showCustomComposer = true
+    }
+
+    private func templateSource(for binding: ScalkUserBinding) -> String {
+        if !binding.signature.isEmpty, binding.signature.contains("=") || binding.signature.hasPrefix("(") {
+            return binding.signature
+        }
+        if !binding.preview.isEmpty {
+            return "\(binding.name) = \(binding.preview)"
+        }
+        return binding.signature.isEmpty ? binding.name : binding.signature
+    }
+
     private func insertReactiveTemplate(_ template: ReactiveTemplate) {
+        insertCustomBlock(title: template.title, block: template.block)
+    }
+
+    private func insertCustomBlock(title: String, block: String) {
         let trimmedExisting = store.bufferText.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmedExisting.isEmpty {
-            store.bufferText = template.block
+            store.bufferText = block
         } else {
             let separator = store.bufferText.hasSuffix("\n") ? "\n" : "\n\n"
-            store.bufferText = store.bufferText + separator + template.block
+            store.bufferText = store.bufferText + separator + block
         }
         store.evaluateBuffer()
+        haptics.evalSuccess()
+        store.showStatus("Inserted \(title)")
     }
 
     private func rebuildCatalogCache() {

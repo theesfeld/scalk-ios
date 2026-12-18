@@ -36,18 +36,18 @@ public struct HelpReferenceSheet: View {
         GuideCard(
             id: "guide-basics",
             icon: "plus.forwardslash.minus",
-            title: "Prefix Math, Live Preview & Gestures",
-            summary: "Put the operator first, separate numbers with ␣, and watch the live ghost answer update inside the λ input bar before you tap =.",
+            title: "Prefix Math, Same-Line Tape & Gestures",
+            summary: "Put the operator first, separate numbers with the wide ␣ spacebar, and watch the live ghost answer update inside the λ input bar before you tap =.",
             tips: [
-                "Operators (+, −, ×, ÷, ^) insert spaces automatically; unbalanced parentheses auto-close when you tap =.",
-                "Tap the faint ghost preview inside the λ input bar to copy the answer without cluttering your tape.",
-                "Swipe left anywhere on the λ input bar to backspace one-handed.",
-                "Tap AC to clear your current line, or press & hold AC to clear the whole tape (with instant Undo).",
-                "Tap ⌨ (or pull down the keypad handle) to open the full multi-line Scratchpad Editor."
+                "Each tape row puts your expression on the left and ; => answer on the same line, with optional decimal (= 2.5 / ≈ 1.57) and base chips right-aligned underneath.",
+                "Operators (+, −, ×, ÷, ^) insert spaces automatically, and unbalanced parentheses auto-close when you tap =.",
+                "Tap ⌫ to backspace one character (or hold ⌫ to clear the current line), or swipe left anywhere on the λ input bar.",
+                "Tap AC to clear your current line, or press & hold AC to clear the whole tape—an Undo banner appears and auto-dismisses after 4.5 seconds or once you start typing.",
+                "Tap the faint ghost preview inside the λ input bar to copy the answer without adding a tape row, or tap ⌨ (or pull down the keypad handle) for the full multi-line Scratchpad Editor."
             ],
             examples: [
                 GuideExample(id: "ex-mul", code: "* 5 6", resultHint: "30", note: "Prefix operator first"),
-                GuideExample(id: "ex-frac", code: "+ 1/3 1/6", resultHint: "1/2", note: "Exact fractions, zero rounding"),
+                GuideExample(id: "ex-frac", code: "/ 5 2", resultHint: "5/2 (= 2.5)", note: "Exact rational + decimal chip"),
                 GuideExample(id: "ex-nest", code: "* (+ 2 3) 4", resultHint: "20", note: "Nest expressions with ( )"),
                 GuideExample(id: "ex-pemdas", code: "(2 + 3) * 4 + 2^10", resultHint: "1044", note: "Standard PEMDAS also works")
             ]
@@ -56,9 +56,9 @@ public struct HelpReferenceSheet: View {
             id: "guide-macros",
             icon: "hand.tap",
             title: "Long-Press Alternates & Custom Macros",
-            summary: "Every key on the 4×5 grid hides a quiet scientific or Lisp alternate on press-and-hold—keeping the surface calm.",
+            summary: "Keys on the keypad hide quiet scientific and Lisp alternates on press-and-hold—keeping the surface calm.",
             tips: [
-                "Built-in holds: . → /, ^ → sqrt, × → pi, − → +-, ÷ → mod, ( ) → [ ], and 0 → 10^.",
+                "Built-in holds: . → /, ^ → sqrt, × → pi, − → +-, ÷ → mod, ( ) → [ ], 0 → 10^, and ⌫ → clear line.",
                 "Press & hold ans to open a quick picker of your defined variables and functions.",
                 "Customize what holding ^, ×, −, ÷, ( ), or 0 inserts in λ scalk ▾ → Appearance & Settings → Long-Press Key Macros."
             ],
@@ -76,8 +76,8 @@ public struct HelpReferenceSheet: View {
             tips: [
                 "Tap any earlier expression on the tape to edit it—every downstream calculation updates automatically.",
                 "Press and drag horizontally on numeric variable lines (like rate = 0.0725) to scrub values with haptic ticks.",
-                "Swipe left on any tape row to delete it, tap a result to copy, or drag results into iPad Split View apps.",
-                "Define a 1-argument function like f(x) = sin(x) * x and tap the chart button on its tape row for an interactive pinch-to-zoom 2D graph."
+                "Swipe left on any tape row to delete it (with an auto-dismissing Undo banner), tap any result to copy, or drag results into iPad Split View apps.",
+                "Define a 1-argument function like f(x) = sin(x) * x and tap the chart icon on its tape row for an interactive pinch-to-zoom 2D graph."
             ],
             examples: [
                 GuideExample(id: "ex-plot", code: "f(x) = sin(x) * x", resultHint: "plottable", note: "Tap chart icon to plot inline"),
@@ -89,11 +89,11 @@ public struct HelpReferenceSheet: View {
             id: "guide-fx",
             icon: "function",
             title: "Unified fx Command Palette & Templates",
-            summary: "Tap fx above the keypad for one fast searchable palette covering your own definitions, reactive templates, math, CAS, units, constants, and elements.",
+            summary: "Tap fx above the keypad for one fast searchable palette covering your Custom templates & functions, categorized starter templates, math, CAS, statistics, units, constants, and elements.",
             tips: [
-                "Your saved functions and variables appear at the top of fx for instant 1-tap insertion.",
-                "Insert 1-tap Quick Reactive Templates for Tip & Split, Monthly Loan Payment, HVAC Airflow & Cooling, and Ohm's Law & Power.",
-                "Filter across Math, Sym/Stats, Eng, Units, and Const/Elem (CODATA physical constants & all 118 IUPAC elements)."
+                "Tap any of your saved functions in fx to insert f( ready for an argument, or save your own multi-line workflows in Templates → Custom.",
+                "Browse the Templates tab by category: Custom, Calculus, Statistics, Finance, Conversions, and Engineering & Science.",
+                "Filter the catalog across Math, Sym/Stats, Eng, Units, and Const/Elem (CODATA physical constants & all 118 IUPAC elements)."
             ],
             examples: [
                 GuideExample(id: "ex-diff", code: "(sym-deriv '(^ x 3) 'x)", resultHint: "3 * x^2", note: "Symbolic derivative"),
@@ -107,8 +107,8 @@ public struct HelpReferenceSheet: View {
             title: "Live cv Unit Converter",
             summary: "Tap cv above the keypad to see converted answers live as you type or switch units across Velocity, Flow, Temp, Pressure, Power, Energy, and Electrical.",
             tips: [
-                "Use the ± button above the number pad for negative values like -40 degF, and tap Done or drag down to dismiss.",
-                "Inline syntax accepts cv, conv, or convert with compound units like fpm, m/s, BTU/h, psi, and kWh.",
+                "Use the ± button in the input box or keyboard toolbar for negative values like -40 degF, and tap ⇄ anytime to swap From and To units.",
+                "Inline syntax accepts cv, conv, or convert with compound units like fpm, m/s, BTU/h, psi, inH2O, and kWh.",
                 "Tap Insert to add to your input bar or Convert & Eval to commit straight to the tape."
             ],
             examples: [
@@ -119,13 +119,14 @@ public struct HelpReferenceSheet: View {
         ),
         GuideCard(
             id: "guide-workspace",
-            icon: "icloud",
-            title: "λ Menu, Notebooks, iCloud Drive & Siri",
-            summary: "Everything stays tucked cleanly inside the λ scalk ▾ menu so the calculator screen stays focused.",
+            icon: "slider.horizontal.3",
+            title: "Settings, Result Previews, Notebooks & Siri",
+            summary: "The top bar stays whisper-clean—everything lives inside the λ scalk ▾ menu so your calculations take center stage.",
             tips: [
-                "Tap λ scalk ▾ in the top bar for Appearance & Settings, Notebooks, Help, Import/Export (.scalk, .md, .json, .csv), and Pin to Dynamic Island.",
-                "Tap Exact or Rad independently in the top bar to switch exact rationals vs floats or Radians vs Degrees.",
-                "Link an iCloud Drive folder in Appearance & Settings to sync plain-text .scalk notebooks across iPhone, iPad, and desktop (plus Handoff).",
+                "Tap λ scalk ▾ in the top bar for Appearance & Settings, Notebooks, Quick Guide, Import/Export (.scalk, .md, .json, .csv), and Pin to Dynamic Island.",
+                "Toggle Exact Rational vs Float mode, Degrees vs Radians, number format, and display digits inside Appearance & Settings.",
+                "Enable or disable Decimal (= 2.5 / ≈ 1.57), Hexadecimal (0x), Octal (0o), and Binary (0b) preview chips independently in Appearance & Settings → Result Previews.",
+                "Link an iCloud Drive folder in Appearance & Settings to sync plain-text .scalk notebooks across your devices (plus Handoff).",
                 "Ask Siri, Spotlight, Shortcuts, or the Action Button to evaluate expressions or convert units without even opening the app."
             ],
             examples: [
@@ -187,6 +188,20 @@ public struct HelpReferenceSheet: View {
                                 .font(.caption)
                                 .foregroundStyle(palette.fgMuted)
                                 .multilineTextAlignment(.center)
+                            Button {
+                                haptics.utilityTap()
+                                searchText = ""
+                            } label: {
+                                Text("Clear Search")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(palette.accent)
+                                    .padding(.horizontal, 14)
+                                    .frame(minHeight: 40)
+                                    .background(Capsule().fill(palette.accent.opacity(0.16)))
+                                    .contentShape(Capsule())
+                            }
+                            .buttonStyle(GuideTapButtonStyle())
+                            .padding(.top, 2)
                         }
                         .frame(maxWidth: .infinity)
                         .padding(24)
@@ -259,7 +274,8 @@ public struct HelpReferenceSheet: View {
                     ForEach(card.examples) { example in
                         Button {
                             haptics.utilityTap()
-                            store.appendToken(example.code)
+                            let needsSpace = store.inputText.last.map { !$0.isWhitespace && $0 != "(" } ?? false
+                            store.appendToken(needsSpace ? " \(example.code)" : example.code)
                             dismiss()
                         } label: {
                             HStack(spacing: 8) {
@@ -284,6 +300,7 @@ public struct HelpReferenceSheet: View {
                             }
                             .padding(.horizontal, 11)
                             .padding(.vertical, 9)
+                            .frame(minHeight: 44)
                             .background(
                                 RoundedRectangle(cornerRadius: 11, style: .continuous)
                                     .fill(palette.bgActiveLine.opacity(0.6))

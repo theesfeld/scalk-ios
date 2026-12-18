@@ -217,6 +217,7 @@ public struct InlinePlotCardView: View {
     // Gesture baselines
     @State private var zoomStartDomain: (Double, Double)?
     @State private var panStartDomain: (Double, Double)?
+    @State private var isMagnifying: Bool = false
 
     public init(
         store: ScalkSessionStore,
@@ -269,13 +270,26 @@ public struct InlinePlotCardView: View {
     // MARK: - Header (Live Crosshair Readout + Compact Controls)
 
     private var plotHeader: some View {
-        HStack(spacing: 6) {
+        let controlFill = palette.bgChrome.opacity(palette.isDark ? 0.85 : 0.96)
+        let controlBorder = palette.isHighContrast ? palette.borderControl : palette.borderSubtle
+
+        return HStack(spacing: 6) {
             if let pt = selectedPoint {
-                Text("\(info.varName)=\(formatCompact(pt.x))  \(info.functionName)=\(formatCompact(pt.y))")
-                    .scalkMonoFont(preferences.fontChoice, size: 11, weight: .semibold, relativeTo: .caption2)
-                    .foregroundStyle(palette.ok)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
+                Button {
+                    haptics.evalSuccess()
+                    let val = formatCompact(pt.y)
+                    store.copyText(val, label: "Copied \(info.functionName)(\(formatCompact(pt.x))) = \(val)")
+                } label: {
+                    Text("\(info.varName)=\(formatCompact(pt.x))  \(info.functionName)=\(formatCompact(pt.y))")
+                        .scalkMonoFont(preferences.fontChoice, size: 11, weight: .semibold, relativeTo: .caption2)
+                        .foregroundStyle(palette.ok)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .padding(.vertical, 4)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Copy traced value \(formatCompact(pt.y))")
             } else {
                 Text("\(info.functionName)(\(info.varName))")
                     .scalkMonoFont(preferences.fontChoice, size: 12, weight: .semibold, relativeTo: .caption)
@@ -289,19 +303,24 @@ public struct InlinePlotCardView: View {
             Button {
                 haptics.selectionChanged()
                 isPanMode.toggle()
+                panStartDomain = nil
                 if isPanMode {
                     selectedPoint = nil
                 }
             } label: {
                 Image(systemName: isPanMode ? "hand.draw.fill" : "scope")
                     .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(isPanMode ? palette.accent : palette.fgMuted)
-                    .frame(width: 30, height: 28)
+                    .foregroundStyle(isPanMode ? palette.accent : palette.fgPrimary.opacity(0.85))
+                    .frame(width: 34, height: 30)
                     .background(
                         Capsule()
-                            .fill(isPanMode ? palette.accent.opacity(0.16) : palette.bgCanvas.opacity(0.65))
+                            .fill(isPanMode ? palette.accent.opacity(palette.isDark ? 0.2 : 0.14) : controlFill)
                     )
-                    .contentShape(Capsule())
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(isPanMode ? palette.accent.opacity(0.55) : controlBorder, lineWidth: 1)
+                    )
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel(isPanMode ? "Switch to Crosshair Scrub Mode" : "Switch to Drag-to-Pan Mode")
@@ -313,14 +332,18 @@ public struct InlinePlotCardView: View {
                     xMax = Self.defaultMaxX
                     selectedPoint = nil
                     lastCrosshairIndex = nil
+                    panStartDomain = nil
+                    zoomStartDomain = nil
+                    isMagnifying = false
                     resample()
                 } label: {
                     Image(systemName: "arrow.counterclockwise")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(palette.fgPrimary)
-                        .frame(width: 30, height: 28)
-                        .background(Capsule().fill(palette.bgCanvas.opacity(0.65)))
-                        .contentShape(Capsule())
+                        .frame(width: 34, height: 30)
+                        .background(Capsule().fill(controlFill))
+                        .overlay(Capsule().strokeBorder(controlBorder, lineWidth: 1))
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Reset Plot Zoom")
@@ -332,10 +355,11 @@ public struct InlinePlotCardView: View {
             } label: {
                 Image(systemName: "chevron.up")
                     .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(palette.fgMuted)
-                    .frame(width: 30, height: 28)
-                    .background(Capsule().fill(palette.bgCanvas.opacity(0.65)))
-                    .contentShape(Capsule())
+                    .foregroundStyle(palette.fgPrimary.opacity(0.85))
+                    .frame(width: 34, height: 30)
+                    .background(Capsule().fill(controlFill))
+                    .overlay(Capsule().strokeBorder(controlBorder, lineWidth: 1))
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Collapse Plot")
@@ -345,139 +369,172 @@ public struct InlinePlotCardView: View {
     // MARK: - Swift Charts Canvas
 
     private var chartCanvas: some View {
-        Chart {
-            // Subtle origin axes when visible
-            if xMin <= 0 && xMax >= 0 {
-                RuleMark(x: .value("x-axis", 0.0))
-                    .foregroundStyle(palette.borderControl.opacity(0.45))
-                    .lineStyle(StrokeStyle(lineWidth: 1))
-            }
-            if yMin <= 0 && yMax >= 0 {
-                RuleMark(y: .value("y-axis", 0.0))
-                    .foregroundStyle(palette.borderControl.opacity(0.45))
-                    .lineStyle(StrokeStyle(lineWidth: 1))
-            }
+        let axisOpacity: Double = palette.isHighContrast ? 0.9 : (palette.isDark ? 0.55 : 0.68)
+        let gridOpacity: Double = palette.isHighContrast ? 0.85 : (palette.isDark ? 0.55 : 0.78)
+        let plotFill: Color = palette.isDark ? palette.bgCanvas.opacity(0.65) : palette.bgChrome.opacity(0.55)
 
-            // Function curve broken cleanly at asymptotes / domain gaps
-            ForEach(Array(segments.enumerated()), id: \.offset) { segIdx, segment in
-                ForEach(segment) { point in
-                    LineMark(
-                        x: .value("x", point.x),
-                        y: .value("y", point.y),
-                        series: .value("Segment", "s\(segIdx)")
+        return ZStack {
+            Chart {
+                // Subtle origin axes when visible
+                if xMin <= 0 && xMax >= 0 {
+                    RuleMark(x: .value("x-axis", 0.0))
+                        .foregroundStyle(palette.borderControl.opacity(axisOpacity))
+                        .lineStyle(StrokeStyle(lineWidth: 1))
+                }
+                if yMin <= 0 && yMax >= 0 {
+                    RuleMark(y: .value("y-axis", 0.0))
+                        .foregroundStyle(palette.borderControl.opacity(axisOpacity))
+                        .lineStyle(StrokeStyle(lineWidth: 1))
+                }
+
+                // Function curve broken cleanly at asymptotes / domain gaps
+                ForEach(Array(segments.enumerated()), id: \.offset) { segIdx, segment in
+                    ForEach(segment) { point in
+                        LineMark(
+                            x: .value("x", point.x),
+                            y: .value("y", point.y),
+                            series: .value("Segment", "s\(segIdx)")
+                        )
+                        .foregroundStyle(palette.accent)
+                        .lineStyle(StrokeStyle(lineWidth: 2.2, lineCap: .round, lineJoin: .round))
+                        .interpolationMethod(.linear)
+                    }
+                }
+
+                // Live crosshair & active sample highlight
+                if let pt = selectedPoint {
+                    RuleMark(x: .value("Selected X", pt.x))
+                        .foregroundStyle(palette.fgMuted.opacity(palette.isDark ? 0.6 : 0.75))
+                        .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
+
+                    RuleMark(y: .value("Selected Y", pt.y))
+                        .foregroundStyle(palette.fgMuted.opacity(palette.isDark ? 0.4 : 0.55))
+                        .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
+
+                    PointMark(
+                        x: .value("Selected X", pt.x),
+                        y: .value("Selected Y", pt.y)
                     )
-                    .foregroundStyle(palette.accent)
-                    .lineStyle(StrokeStyle(lineWidth: 2.2, lineCap: .round, lineJoin: .round))
-                    .interpolationMethod(.linear)
+                    .foregroundStyle(palette.bgSurface)
+                    .symbolSize(92)
+
+                    PointMark(
+                        x: .value("Selected X", pt.x),
+                        y: .value("Selected Y", pt.y)
+                    )
+                    .foregroundStyle(palette.ok)
+                    .symbolSize(48)
                 }
             }
-
-            // Live crosshair & active sample highlight
-            if let pt = selectedPoint {
-                RuleMark(x: .value("Selected X", pt.x))
-                    .foregroundStyle(palette.fgMuted.opacity(0.55))
-                    .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
-
-                RuleMark(y: .value("Selected Y", pt.y))
-                    .foregroundStyle(palette.fgMuted.opacity(0.35))
-                    .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
-
-                PointMark(
-                    x: .value("Selected X", pt.x),
-                    y: .value("Selected Y", pt.y)
-                )
-                .foregroundStyle(palette.ok)
-                .symbolSize(52)
-            }
-        }
-        .chartXScale(domain: xMin...xMax)
-        .chartYScale(domain: yMin...yMax)
-        .chartXAxis {
-            AxisMarks(values: .automatic(desiredCount: 5)) { value in
-                AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
-                    .foregroundStyle(palette.borderSubtle.opacity(0.6))
-                AxisValueLabel {
-                    if let d = value.as(Double.self) {
-                        Text(formatAxisTick(d))
-                            .font(.system(size: 9, design: .monospaced))
-                            .foregroundStyle(palette.fgMuted)
+            .chartXScale(domain: xMin...xMax)
+            .chartYScale(domain: yMin...yMax)
+            .chartXAxis {
+                AxisMarks(values: .automatic(desiredCount: 5)) { value in
+                    AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
+                        .foregroundStyle(palette.borderSubtle.opacity(gridOpacity))
+                    AxisValueLabel {
+                        if let d = value.as(Double.self) {
+                            Text(formatAxisTick(d))
+                                .font(.system(size: 9, design: .monospaced))
+                                .foregroundStyle(palette.fgMuted)
+                        }
                     }
                 }
             }
-        }
-        .chartYAxis {
-            AxisMarks(values: .automatic(desiredCount: 4)) { value in
-                AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
-                    .foregroundStyle(palette.borderSubtle.opacity(0.6))
-                AxisValueLabel {
-                    if let d = value.as(Double.self) {
-                        Text(formatAxisTick(d))
-                            .font(.system(size: 9, design: .monospaced))
-                            .foregroundStyle(palette.fgMuted)
+            .chartYAxis {
+                AxisMarks(values: .automatic(desiredCount: 4)) { value in
+                    AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
+                        .foregroundStyle(palette.borderSubtle.opacity(gridOpacity))
+                    AxisValueLabel {
+                        if let d = value.as(Double.self) {
+                            Text(formatAxisTick(d))
+                                .font(.system(size: 9, design: .monospaced))
+                                .foregroundStyle(palette.fgMuted)
+                        }
                     }
                 }
             }
-        }
-        .chartPlotStyle { plotArea in
-            plotArea
-                .background(palette.bgCanvas.opacity(0.55))
-                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-        }
-        .chartOverlay { proxy in
-            GeometryReader { geo in
-                Rectangle()
-                    .fill(Color.clear)
-                    .contentShape(Rectangle())
-                    .gesture(
-                        DragGesture(minimumDistance: 0)
-                            .onChanged { value in
-                                guard let plotFrame = proxy.plotFrame else { return }
-                                let frame = geo[plotFrame]
-                                let plotWidth = max(1, frame.width)
+            .chartPlotStyle { plotArea in
+                plotArea
+                    .background(plotFill)
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(
+                                palette.borderSubtle.opacity(palette.isHighContrast ? 0.9 : 0.6),
+                                lineWidth: 1
+                            )
+                    )
+            }
+            .chartOverlay { proxy in
+                GeometryReader { geo in
+                    Rectangle()
+                        .fill(Color.clear)
+                        .contentShape(Rectangle())
+                        .highPriorityGesture(
+                            DragGesture(minimumDistance: 0)
+                                .onChanged { value in
+                                    guard !isMagnifying, let plotFrame = proxy.plotFrame else { return }
+                                    let frame = geo[plotFrame]
+                                    let plotWidth = max(1, frame.width)
 
-                                if isPanMode {
-                                    if panStartDomain == nil {
-                                        panStartDomain = (xMin, xMax)
+                                    if isPanMode {
+                                        if panStartDomain == nil {
+                                            panStartDomain = (xMin, xMax)
+                                        }
+                                        if let base = panStartDomain {
+                                            let span = base.1 - base.0
+                                            let dx = -Double(value.translation.width / plotWidth) * span
+                                            xMin = base.0 + dx
+                                            xMax = base.1 + dx
+                                            resample()
+                                        }
+                                    } else {
+                                        let localX = min(max(0, value.location.x - frame.origin.x), frame.width)
+                                        guard let targetX: Double = proxy.value(atX: localX) else { return }
+                                        updateCrosshair(near: targetX)
                                     }
-                                    if let base = panStartDomain {
-                                        let span = base.1 - base.0
-                                        let dx = -Double(value.translation.width / plotWidth) * span
-                                        xMin = base.0 + dx
-                                        xMax = base.1 + dx
-                                        resample()
+                                }
+                                .onEnded { _ in
+                                    panStartDomain = nil
+                                }
+                        )
+                        .simultaneousGesture(
+                            MagnifyGesture()
+                                .onChanged { value in
+                                    if !isMagnifying {
+                                        isMagnifying = true
+                                        panStartDomain = nil
                                     }
-                                } else {
-                                    let localX = value.location.x - frame.origin.x
-                                    guard localX >= 0, localX <= frame.width,
-                                          let targetX: Double = proxy.value(atX: localX)
-                                    else { return }
-                                    updateCrosshair(near: targetX)
+                                    if zoomStartDomain == nil {
+                                        zoomStartDomain = (xMin, xMax)
+                                    }
+                                    guard let base = zoomStartDomain else { return }
+                                    let center = (base.0 + base.1) * 0.5
+                                    let baseHalf = (base.1 - base.0) * 0.5
+                                    let scale = max(0.05, min(20.0, Double(value.magnification)))
+                                    let newHalf = max(1e-4, min(1e6, baseHalf / scale))
+                                    xMin = center - newHalf
+                                    xMax = center + newHalf
+                                    selectedPoint = nil
+                                    resample()
                                 }
-                            }
-                            .onEnded { _ in
-                                panStartDomain = nil
-                            }
-                    )
-                    .simultaneousGesture(
-                        MagnifyGesture()
-                            .onChanged { value in
-                                if zoomStartDomain == nil {
-                                    zoomStartDomain = (xMin, xMax)
+                                .onEnded { _ in
+                                    zoomStartDomain = nil
+                                    isMagnifying = false
                                 }
-                                guard let base = zoomStartDomain else { return }
-                                let center = (base.0 + base.1) * 0.5
-                                let baseHalf = (base.1 - base.0) * 0.5
-                                let scale = max(0.05, min(20.0, Double(value.magnification)))
-                                let newHalf = max(1e-4, min(1e6, baseHalf / scale))
-                                xMin = center - newHalf
-                                xMax = center + newHalf
-                                selectedPoint = nil
-                                resample()
-                            }
-                            .onEnded { _ in
-                                zoomStartDomain = nil
-                            }
-                    )
+                        )
+                }
+            }
+
+            if allFinitePoints.isEmpty {
+                Text("No real values in range")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(palette.fgMuted)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Capsule().fill(palette.bgChrome.opacity(0.9)))
+                    .allowsHitTesting(false)
             }
         }
         .frame(height: 168)
@@ -490,13 +547,13 @@ public struct InlinePlotCardView: View {
         HStack {
             Text("[\(formatAxisTick(xMin)), \(formatAxisTick(xMax))]")
                 .font(.system(size: 10, design: .monospaced))
-                .foregroundStyle(palette.fgMuted.opacity(0.8))
+                .foregroundStyle(palette.fgMuted)
 
             Spacer()
 
             Text(isPanMode ? "Drag to pan · Pinch to zoom" : "Drag to trace · Pinch to zoom")
                 .font(.system(size: 10, weight: .medium))
-                .foregroundStyle(palette.fgMuted.opacity(0.75))
+                .foregroundStyle(palette.fgMuted.opacity(palette.isHighContrast ? 1.0 : 0.85))
         }
     }
 

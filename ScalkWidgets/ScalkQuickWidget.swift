@@ -45,6 +45,28 @@ struct ScalkQuickWidgetView: View {
             : Color.scalkHex(entry.snapshot.outputAccentHex, fallback: .green)
     }
 
+    /// Suppresses legacy `"= 0x..."` / `"≈ 0b..."` prefixed radix leaks from stale snapshots
+    /// while preserving decimal previews and intentionally enabled base chips from the main app.
+    private var visibleSecondaryPreview: String? {
+        guard !entry.snapshot.isError,
+              let raw = entry.snapshot.secondaryPreview?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty
+        else {
+            return nil
+        }
+        let lower = raw.lowercased()
+        if lower.hasPrefix("=") || lower.hasPrefix("≈") {
+            var body = String(lower.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+            if body.hasPrefix("-") || body.hasPrefix("+") {
+                body.removeFirst()
+            }
+            if body.hasPrefix("0x") || body.hasPrefix("0b") || body.hasPrefix("0o") {
+                return nil
+            }
+        }
+        return raw
+    }
+
     var body: some View {
         switch family {
         case .systemSmall:
@@ -70,7 +92,7 @@ struct ScalkQuickWidgetView: View {
                     .font(.system(.caption, design: .monospaced).weight(.semibold))
                     .foregroundStyle(fgColor.opacity(0.8))
                 Spacer(minLength: 0)
-                Text(entry.snapshot.exactMode ? "EXACT" : "DEC")
+                Text(entry.snapshot.exactMode ? "EXACT" : "FLOAT")
                     .font(.system(size: 9, weight: .semibold, design: .monospaced))
                     .foregroundStyle(fgColor.opacity(0.6))
             }
@@ -88,7 +110,7 @@ struct ScalkQuickWidgetView: View {
                 .lineLimit(2)
                 .minimumScaleFactor(0.65)
 
-            if let secondary = entry.snapshot.secondaryPreview, !secondary.isEmpty {
+            if let secondary = visibleSecondaryPreview {
                 Text(secondary)
                     .font(.system(.caption2, design: .monospaced))
                     .foregroundStyle(fgColor.opacity(0.65))
@@ -118,7 +140,7 @@ struct ScalkQuickWidgetView: View {
                     .foregroundStyle(fgColor.opacity(0.65))
                     .lineLimit(1)
                 Spacer(minLength: 4)
-                Text(entry.snapshot.exactMode ? "Exact" : "Decimal")
+                Text(entry.snapshot.exactMode ? "Exact" : "Float")
                     .font(.system(.caption2, design: .monospaced).weight(.medium))
                     .foregroundStyle(accentColor)
                     .padding(.horizontal, 7)
@@ -155,7 +177,7 @@ struct ScalkQuickWidgetView: View {
                 .invalidatableContent()
             }
 
-            if let secondary = entry.snapshot.secondaryPreview, !secondary.isEmpty {
+            if let secondary = visibleSecondaryPreview {
                 Text(secondary)
                     .font(.system(.caption, design: .monospaced))
                     .foregroundStyle(fgColor.opacity(0.68))
@@ -185,7 +207,7 @@ struct ScalkQuickWidgetView: View {
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
 
-            if let secondary = entry.snapshot.secondaryPreview, !secondary.isEmpty {
+            if let secondary = visibleSecondaryPreview {
                 Text(secondary)
                     .font(.system(.caption2, design: .monospaced))
                     .foregroundStyle(.secondary)

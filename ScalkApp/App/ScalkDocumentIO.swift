@@ -461,7 +461,10 @@ public final class ScalkDocumentIO: @unchecked Sendable {
                 url.stopAccessingSecurityScopedResource()
             }
         }
+        try persistBookmark(for: url)
+    }
 
+    private func persistBookmark(for url: URL) throws {
         let bookmarkData: Data
         #if os(macOS)
         bookmarkData = try url.bookmarkData(
@@ -545,7 +548,7 @@ public final class ScalkDocumentIO: @unchecked Sendable {
         }
 
         if isStale {
-            try? linkSyncFolder(url: folderURL)
+            try? persistBookmark(for: folderURL)
         }
 
         let coordinator = NSFileCoordinator(filePresenter: nil)

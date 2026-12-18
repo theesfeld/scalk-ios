@@ -15,9 +15,23 @@ public struct AppearanceSheet: View {
     let onExportFormat: (@MainActor (ScalkExportFormat) -> Void)?
 
     @Environment(\.dismiss) private var dismiss
+    @FocusState private var focusedField: FocusField?
     @State private var customHexDraft: String = ""
     @State private var showSyncFolderPicker = false
     @State private var syncErrorMessage: String?
+    @State private var syncFeedback: SyncFeedback = .idle
+    @State private var syncFeedbackTask: Task<Void, Never>?
+
+    private enum FocusField: Hashable {
+        case customHex
+        case macro(String)
+    }
+
+    private enum SyncFeedback: Equatable {
+        case idle
+        case synced
+        case failed
+    }
 
     public init(
         store: ScalkSessionStore,
@@ -73,6 +87,7 @@ public struct AppearanceSheet: View {
                     themesSection
                     outputColorSection
                     typographySection
+                    resultPreviewsSection
                     engineAndHapticsSection
                     longPressMacrosSection
                     iCloudSyncSection
@@ -86,7 +101,17 @@ public struct AppearanceSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
+                    Button("Done") {
+                        focusedField = nil
+                        dismiss()
+                    }
+                }
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("Done") {
+                        focusedField = nil
+                    }
+                    .fontWeight(.semibold)
                 }
             }
             .fileImporter(
@@ -124,30 +149,89 @@ public struct AppearanceSheet: View {
         .onAppear {
             customHexDraft = preferences.customOutputHex
         }
+        .onDisappear {
+            syncFeedbackTask?.cancel()
+        }
     }
 
     // MARK: - Live Preview
 
+    private var previewChipSignature: [Bool] {
+        [
+            preferences.exactMode,
+            preferences.showDecimalPreview,
+            preferences.showHexPreview,
+            preferences.showOctalPreview,
+            preferences.showBinaryPreview,
+        ]
+    }
+
     private var livePreviewCard: some View {
         let previewFontSize = CGFloat(preferences.fontSize)
-        return VStack(alignment: .leading, spacing: 6) {
+        let chipFontSize = max(11, previewFontSize - 4)
+        let hasBaseChips = preferences.showHexPreview || preferences.showOctalPreview || preferences.showBinaryPreview
+
+        return VStack(alignment: .leading, spacing: 8) {
             Text("; live syntax & output preview")
                 .scalkMonoFont(preferences.fontChoice, size: max(11, previewFontSize - 3), italic: true, relativeTo: .caption)
                 .foregroundStyle(palette.tokComment)
 
-            HStack(alignment: .firstTextBaseline) {
-                Text(
-                    ScalkSyntaxHighlighter.highlight(
-                        "cv 100 fpm m/s",
-                        palette: palette,
-                        fontChoice: preferences.fontChoice,
-                        fontSize: previewFontSize
+            VStack(alignment: .trailing, spacing: 4) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(
+                        ScalkSyntaxHighlighter.highlight(
+                            "/ 5 2",
+                            palette: palette,
+                            fontChoice: preferences.fontChoice,
+                            fontSize: previewFontSize
+                        )
                     )
-                )
-                Spacer()
-                Text("; => 0.508 m/s")
-                    .scalkMonoFont(preferences.fontChoice, size: previewFontSize, weight: .bold, relativeTo: .body)
-                    .foregroundStyle(palette.ok)
+                    Spacer(minLength: 8)
+                    Text(preferences.exactMode ? "; => 5/2" : "; => 2.5")
+                        .scalkMonoFont(preferences.fontChoice, size: previewFontSize, weight: .bold, relativeTo: .body)
+                        .foregroundStyle(palette.ok)
+                        .lineLimit(1)
+                }
+
+                if preferences.exactMode && preferences.showDecimalPreview {
+                    previewChip("= 2.5", size: chipFontSize, accent: false)
+                        .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .trailing)))
+                }
+            }
+
+            Divider().overlay(palette.borderSubtle.opacity(0.65))
+
+            VStack(alignment: .trailing, spacing: 4) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(
+                        ScalkSyntaxHighlighter.highlight(
+                            "* 5 6",
+                            palette: palette,
+                            fontChoice: preferences.fontChoice,
+                            fontSize: previewFontSize
+                        )
+                    )
+                    Spacer(minLength: 8)
+                    Text("; => 30")
+                        .scalkMonoFont(preferences.fontChoice, size: previewFontSize, weight: .bold, relativeTo: .body)
+                        .foregroundStyle(palette.ok)
+                        .lineLimit(1)
+                }
+
+                if hasBaseChips {
+                    HStack(spacing: 6) {
+                        if preferences.showHexPreview {
+                            previewChip("0x1e", size: chipFontSize, accent: true)
+                        }
+                        if preferences.showOctalPreview {
+                            previewChip("0o36", size: chipFontSize, accent: true)
+                        }
+                        if preferences.showBinaryPreview {
+                            previewChip("0b11110", size: chipFontSize, accent: true)
+                        }
+                    }
+                    .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .trailing)))
+                }
             }
         }
         .padding(14)
@@ -159,6 +243,23 @@ public struct AppearanceSheet: View {
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .strokeBorder(palette.borderSubtle, lineWidth: 1)
         )
+        .animation(.easeInOut(duration: 0.16), value: previewChipSignature)
+    }
+
+    private func previewChip(_ text: String, size: CGFloat, accent: Bool) -> some View {
+        Text(text)
+            .scalkMonoFont(preferences.fontChoice, size: size, weight: .semibold, relativeTo: .caption2)
+            .foregroundStyle(accent ? palette.accent : palette.fgMuted)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(
+                Capsule()
+                    .fill(accent ? palette.accent.opacity(0.14) : palette.bgActiveLine.opacity(0.8))
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(accent ? palette.accent.opacity(0.32) : palette.borderSubtle, lineWidth: 1)
+            )
     }
 
     // MARK: - 10 WCAG Themes
@@ -283,44 +384,66 @@ public struct AppearanceSheet: View {
                 .padding(.vertical, 4)
             }
 
-            HStack(spacing: 10) {
-                TextField("Custom #RRGGBB (e.g. #8CE6A8)", text: $customHexDraft)
-                    .autocorrectionDisabled()
-                    .textInputAutocapitalization(.characters)
-                    .scalkMonoFont(preferences.fontChoice, size: 14, relativeTo: .callout)
-                    .foregroundStyle(palette.fgPrimary)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
-                    .background(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .fill(palette.bgSurface)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(
-                                customHexDraft.isEmpty || ScalkPalette.isValidHex(customHexDraft.trimmingCharacters(in: .whitespaces))
-                                    ? palette.borderSubtle
-                                    : palette.err,
-                                lineWidth: 1
-                            )
-                    )
-                    .onChange(of: customHexDraft) { _, newValue in
-                        let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if trimmed.isEmpty {
-                            preferences.customOutputHex = ""
-                        } else if ScalkPalette.isValidHex(trimmed) {
-                            preferences.customOutputHex = trimmed.uppercased()
-                        }
-                    }
+            let trimmedHex = customHexDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+            let isHexInvalid = !trimmedHex.isEmpty && normalizedCustomHex(trimmedHex) == nil
 
-                if !customHexDraft.isEmpty {
-                    Button("Clear") {
-                        haptics.utilityTap()
-                        customHexDraft = ""
-                        preferences.customOutputHex = ""
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 4) {
+                    TextField("Custom #RRGGBB (e.g. #8CE6A8)", text: $customHexDraft)
+                        .focused($focusedField, equals: .customHex)
+                        .submitLabel(.done)
+                        .onSubmit { focusedField = nil }
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.characters)
+                        .scalkMonoFont(preferences.fontChoice, size: 14, relativeTo: .callout)
+                        .foregroundStyle(palette.fgPrimary)
+                        .padding(.leading, 12)
+                        .padding(.trailing, customHexDraft.isEmpty ? 12 : 0)
+                        .frame(minHeight: 44)
+                        .onChange(of: customHexDraft) { _, newValue in
+                            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if trimmed.isEmpty {
+                                preferences.customOutputHex = ""
+                            } else if let normalized = normalizedCustomHex(trimmed) {
+                                preferences.customOutputHex = normalized
+                            }
+                        }
+
+                    if !customHexDraft.isEmpty {
+                        Button {
+                            haptics.utilityTap()
+                            customHexDraft = ""
+                            preferences.customOutputHex = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundStyle(palette.fgMuted)
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(SettingsTapButtonStyle())
+                        .accessibilityLabel("Clear custom hex color")
                     }
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(palette.warn)
+                }
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(palette.bgSurface)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(
+                            isHexInvalid
+                                ? palette.err
+                                : (focusedField == .customHex ? palette.accent : palette.borderSubtle),
+                            lineWidth: (isHexInvalid || focusedField == .customHex) ? 1.5 : 1
+                        )
+                )
+
+                if isHexInvalid {
+                    Text("Enter 6 hex digits (e.g. #8CE6A8)")
+                        .font(.caption2)
+                        .foregroundStyle(palette.err)
+                        .padding(.horizontal, 4)
                 }
             }
         }
@@ -346,7 +469,7 @@ public struct AppearanceSheet: View {
                                     .foregroundStyle(selected ? palette.accent : palette.fgPrimary)
                                     .padding(.horizontal, 14)
                                     .padding(.vertical, 10)
-                                    .frame(minHeight: 40)
+                                    .frame(minHeight: 44)
                                     .background(
                                         Capsule()
                                             .fill(selected ? palette.accent.opacity(0.20) : palette.bgActiveLine.opacity(0.6))
@@ -383,6 +506,89 @@ public struct AppearanceSheet: View {
                 RoundedRectangle(cornerRadius: 16, style: .continuous)
                     .fill(palette.bgSurface.opacity(0.6))
             )
+        }
+    }
+
+    // MARK: - Result Previews (4 Independent Toggles)
+
+    private var resultPreviewsSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            sectionHeader("RESULT PREVIEWS")
+
+            VStack(spacing: 0) {
+                Toggle(isOn: $preferences.showDecimalPreview) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Decimal Preview (= 2.5 / ≈ 1.57)")
+                        Text("Show decimal value under exact fractions")
+                            .font(.caption2)
+                            .foregroundStyle(palette.fgMuted)
+                    }
+                }
+                .tint(palette.accent)
+                .frame(minHeight: 44)
+                .padding(.vertical, 8)
+
+                Divider().overlay(palette.borderSubtle)
+
+                Toggle(isOn: $preferences.showHexPreview) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Hexadecimal (0x)")
+                        Text("Show base-16 chip under integer results")
+                            .font(.caption2)
+                            .foregroundStyle(palette.fgMuted)
+                    }
+                }
+                .tint(palette.accent)
+                .frame(minHeight: 44)
+                .padding(.vertical, 8)
+
+                Divider().overlay(palette.borderSubtle)
+
+                Toggle(isOn: $preferences.showOctalPreview) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Octal (0o)")
+                        Text("Show base-8 chip under integer results")
+                            .font(.caption2)
+                            .foregroundStyle(palette.fgMuted)
+                    }
+                }
+                .tint(palette.accent)
+                .frame(minHeight: 44)
+                .padding(.vertical, 8)
+
+                Divider().overlay(palette.borderSubtle)
+
+                Toggle(isOn: $preferences.showBinaryPreview) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Binary (0b)")
+                        Text("Show base-2 chip under integer results")
+                            .font(.caption2)
+                            .foregroundStyle(palette.fgMuted)
+                    }
+                }
+                .tint(palette.accent)
+                .frame(minHeight: 44)
+                .padding(.vertical, 8)
+            }
+            .font(.subheadline)
+            .foregroundStyle(palette.fgPrimary)
+            .padding(.horizontal, 14)
+            .background(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(palette.bgSurface.opacity(0.6))
+            )
+            .onChange(of: preferences.showDecimalPreview) { _, _ in
+                store.syncWidgetAndLiveActivity(preferences: preferences, palette: palette)
+            }
+            .onChange(of: preferences.showHexPreview) { _, _ in
+                store.syncWidgetAndLiveActivity(preferences: preferences, palette: palette)
+            }
+            .onChange(of: preferences.showOctalPreview) { _, _ in
+                store.syncWidgetAndLiveActivity(preferences: preferences, palette: palette)
+            }
+            .onChange(of: preferences.showBinaryPreview) { _, _ in
+                store.syncWidgetAndLiveActivity(preferences: preferences, palette: palette)
+            }
         }
     }
 
@@ -443,19 +649,6 @@ public struct AppearanceSheet: View {
 
                 Divider().overlay(palette.borderSubtle)
 
-                Toggle(isOn: $preferences.showBaseConversions) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Hex / Octal / Binary Previews")
-                        Text("Show 0x, 0o, and 0b chips under integer results")
-                            .font(.caption2)
-                            .foregroundStyle(palette.fgMuted)
-                    }
-                }
-                .tint(palette.accent)
-                .padding(.vertical, 10)
-
-                Divider().overlay(palette.borderSubtle)
-
                 Toggle("Tactile Key Haptics", isOn: $preferences.hapticsEnabled)
                     .tint(palette.accent)
                     .padding(.vertical, 10)
@@ -482,12 +675,19 @@ public struct AppearanceSheet: View {
                 sectionHeader("LONG-PRESS KEY MACROS")
                 Spacer()
                 if hasAnyCustomMacro {
-                    Button("Reset All") {
+                    Button {
                         haptics.utilityTap()
+                        focusedField = nil
                         preferences.resetKeyMacros()
+                    } label: {
+                        Text("Reset All")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(palette.warn)
+                            .padding(.horizontal, 10)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
                     }
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(palette.warn)
+                    .buttonStyle(SettingsTapButtonStyle())
                 }
             }
 
@@ -495,12 +695,13 @@ public struct AppearanceSheet: View {
                 ForEach(Array(Self.macroSpecs.enumerated()), id: \.element.id) { idx, spec in
                     let currentValue = preferences.macro(for: spec.id) ?? ""
                     let hasOverride = !currentValue.isEmpty
+                    let isFieldFocused = focusedField == .macro(spec.id)
 
                     HStack(spacing: 10) {
                         Text(spec.keyLabel)
                             .scalkMonoFont(preferences.fontChoice, size: 14, weight: .bold, relativeTo: .callout)
                             .foregroundStyle(hasOverride ? palette.accent : palette.fgPrimary)
-                            .frame(width: 36, height: 32)
+                            .frame(width: 38, height: 36)
                             .background(
                                 RoundedRectangle(cornerRadius: 9, style: .continuous)
                                     .fill(hasOverride ? palette.accent.opacity(0.18) : palette.bgActiveLine.opacity(0.7))
@@ -510,51 +711,56 @@ public struct AppearanceSheet: View {
                                     .strokeBorder(hasOverride ? palette.accent.opacity(0.5) : palette.borderSubtle, lineWidth: 1)
                             )
 
-                        TextField(
-                            "Default: \(spec.defaultSnippet)",
-                            text: Binding(
-                                get: { preferences.macro(for: spec.id) ?? "" },
-                                set: { newValue in
-                                    preferences.setMacro(newValue.isEmpty ? nil : newValue, for: spec.id)
-                                }
+                        HStack(spacing: 2) {
+                            TextField(
+                                "Default: \(spec.defaultSnippet)",
+                                text: Binding(
+                                    get: { preferences.macro(for: spec.id) ?? "" },
+                                    set: { newValue in
+                                        preferences.setMacro(newValue.isEmpty ? nil : newValue, for: spec.id)
+                                    }
+                                )
                             )
-                        )
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
-                        .scalkMonoFont(preferences.fontChoice, size: 13.5, relativeTo: .callout)
-                        .foregroundStyle(palette.fgPrimary)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
+                            .focused($focusedField, equals: .macro(spec.id))
+                            .submitLabel(.done)
+                            .onSubmit { focusedField = nil }
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                            .scalkMonoFont(preferences.fontChoice, size: 13.5, relativeTo: .callout)
+                            .foregroundStyle(palette.fgPrimary)
+                            .padding(.leading, 10)
+                            .padding(.trailing, hasOverride ? 0 : 10)
+                            .frame(minHeight: 44)
+                            .accessibilityLabel("\(spec.description) macro")
+
+                            if hasOverride {
+                                Button {
+                                    haptics.utilityTap()
+                                    preferences.setMacro(nil, for: spec.id)
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.system(size: 16, weight: .semibold))
+                                        .foregroundStyle(palette.fgMuted)
+                                        .frame(width: 44, height: 44)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(SettingsTapButtonStyle())
+                                .accessibilityLabel("Clear \(spec.keyLabel) macro")
+                            }
+                        }
                         .background(
                             RoundedRectangle(cornerRadius: 10, style: .continuous)
                                 .fill(palette.bgCanvas.opacity(0.55))
                         )
                         .overlay(
                             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .strokeBorder(palette.borderSubtle.opacity(0.8), lineWidth: 1)
+                                .strokeBorder(
+                                    isFieldFocused ? palette.accent : palette.borderSubtle.opacity(0.8),
+                                    lineWidth: isFieldFocused ? 1.5 : 1
+                                )
                         )
-                        .accessibilityLabel("\(spec.description) macro")
-
-                        if hasOverride {
-                            Button {
-                                haptics.utilityTap()
-                                preferences.setMacro(nil, for: spec.id)
-                            } label: {
-                                Text("Reset")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(palette.warn)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 6)
-                                    .background(
-                                        Capsule().fill(palette.warn.opacity(0.14))
-                                    )
-                                    .contentShape(Capsule())
-                            }
-                            .buttonStyle(SettingsTapButtonStyle())
-                            .accessibilityLabel("Reset \(spec.keyLabel) macro to default")
-                        }
                     }
-                    .padding(.vertical, 9)
+                    .padding(.vertical, 8)
 
                     if idx < Self.macroSpecs.count - 1 {
                         Divider().overlay(palette.borderSubtle)
@@ -618,20 +824,31 @@ public struct AppearanceSheet: View {
                 if store.linkedSyncFolderName != nil {
                     HStack(spacing: 10) {
                         Button {
-                            haptics.utilityTap()
-                            store.syncLinkedFolder()
+                            triggerSyncNow()
                         } label: {
-                            Label("Sync Now", systemImage: "arrow.triangle.2.circlepath")
+                            let isFailed = syncFeedback == .failed
+                            let tint = isFailed ? palette.err : palette.ok
+                            let labelText = switch syncFeedback {
+                            case .idle: "Sync Now"
+                            case .synced: "Synced"
+                            case .failed: "Sync Failed"
+                            }
+                            let iconName = switch syncFeedback {
+                            case .idle: "arrow.triangle.2.circlepath"
+                            case .synced: "checkmark.circle.fill"
+                            case .failed: "exclamationmark.triangle.fill"
+                            }
+                            Label(labelText, systemImage: iconName)
                                 .font(.caption.weight(.semibold))
-                                .foregroundStyle(palette.ok)
-                                .frame(maxWidth: .infinity, minHeight: 40)
+                                .foregroundStyle(tint)
+                                .frame(maxWidth: .infinity, minHeight: 44)
                                 .background(
                                     RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                        .fill(palette.ok.opacity(0.15))
+                                        .fill(tint.opacity(0.15))
                                 )
                                 .overlay(
                                     RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                        .strokeBorder(palette.ok.opacity(0.38), lineWidth: 1)
+                                        .strokeBorder(tint.opacity(0.38), lineWidth: 1)
                                 )
                                 .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                         }
@@ -645,7 +862,7 @@ public struct AppearanceSheet: View {
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(palette.fgPrimary)
                                 .padding(.horizontal, 14)
-                                .frame(minHeight: 40)
+                                .frame(minHeight: 44)
                                 .background(
                                     RoundedRectangle(cornerRadius: 12, style: .continuous)
                                         .fill(palette.bgActiveLine.opacity(0.7))
@@ -660,13 +877,14 @@ public struct AppearanceSheet: View {
 
                         Button(role: .destructive) {
                             haptics.destructiveTap()
+                            syncFeedback = .idle
                             store.unlinkSyncFolder()
                         } label: {
                             Text("Unlink")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(palette.err)
                                 .padding(.horizontal, 14)
-                                .frame(minHeight: 40)
+                                .frame(minHeight: 44)
                                 .background(
                                     RoundedRectangle(cornerRadius: 12, style: .continuous)
                                         .fill(palette.err.opacity(0.14))
@@ -728,12 +946,17 @@ public struct AppearanceSheet: View {
         VStack(spacing: 10) {
             Button(role: .destructive) {
                 haptics.utilityTap()
+                focusedField = nil
                 preferences.resetAppearanceToDefaults()
                 customHexDraft = ""
             } label: {
                 Text("Reset Appearance Defaults")
                     .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 16)
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(SettingsTapButtonStyle())
 
             VStack(spacing: 3) {
                 Text("\(ScalkBranding.glyph) \(ScalkBranding.appName) for iOS & iPadOS")
@@ -756,6 +979,33 @@ public struct AppearanceSheet: View {
         Text(text)
             .font(.caption2.weight(.bold))
             .foregroundStyle(palette.fgMuted)
+    }
+
+    private func normalizedCustomHex(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard !trimmed.isEmpty else { return nil }
+        let candidate = trimmed.hasPrefix("#") ? trimmed : "#\(trimmed)"
+        return ScalkPalette.isValidHex(candidate) ? candidate : nil
+    }
+
+    private func triggerSyncNow() {
+        let ok = store.syncLinkedFolder()
+        if ok {
+            haptics.evalSuccess()
+            syncFeedback = .synced
+        } else {
+            haptics.evalError()
+            syncFeedback = .failed
+            if let err = store.lastError, !err.isEmpty {
+                syncErrorMessage = err
+            }
+        }
+        syncFeedbackTask?.cancel()
+        syncFeedbackTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(1800))
+            guard !Task.isCancelled else { return }
+            syncFeedback = .idle
+        }
     }
 }
 

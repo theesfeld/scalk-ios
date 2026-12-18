@@ -4,9 +4,10 @@
 import SwiftUI
 
 /// Bottom Tactile iOS 26 Liquid Glass Prefix Keypad (`GlassEffectContainer` + `.glassEffect`).
-/// Supports portrait 4×5 flagship layout, dedicated thumb Space (`␣`) key, invisible long-press
-/// alternates (overridable via custom key macros), scoped swipe-down collapse on the handle +
-/// utility strip, and expanded Scientific prefix columns in landscape/iPadOS.
+/// Supports portrait 6-row flagship thumb-spacebar layout (`0` spanning 2 cols, `␣` spanning 3 cols,
+/// `⌫` in the thumb zone), deterministic zero-lag long-press alternates (overridable via custom
+/// key macros), scoped swipe-down collapse on the handle + utility strip, and expanded 6-row
+/// Scientific prefix columns in landscape/iPadOS.
 public struct PrefixKeypadView: View {
     @Bindable var store: ScalkSessionStore
     let preferences: AppPreferences
@@ -25,31 +26,31 @@ public struct PrefixKeypadView: View {
     }
 
     private var gridSpacing: CGFloat {
-        isCompactVertical ? 6 : 10
+        isCompactVertical ? 5 : 8
     }
 
     private var keyCornerRadius: CGFloat {
-        isCompactVertical ? 15 : 20
+        isCompactVertical ? 13 : 18
     }
 
     private var digitFontSize: CGFloat {
-        isCompactVertical ? 20 : 25
+        isCompactVertical ? 19 : 24
     }
 
     private var operatorFontSize: CGFloat {
-        isCompactVertical ? 20 : 26
+        isCompactVertical ? 19 : 25
     }
 
     private var utilityKeyFontSize: CGFloat {
-        isCompactVertical ? 16 : 20
+        isCompactVertical ? 15 : 19
     }
 
     private var equalsFontSize: CGFloat {
-        isCompactVertical ? 22 : 28
+        isCompactVertical ? 21 : 26
     }
 
     private var utilityStripHeight: CGFloat {
-        isCompactVertical ? 34 : 38
+        isCompactVertical ? 32 : 36
     }
 
     private struct ScientificKeyItem: Identifiable, Sendable {
@@ -61,10 +62,11 @@ public struct PrefixKeypadView: View {
 
     private let scientificRows: [[ScientificKeyItem]] = [
         [ScientificKeyItem(label: "sin", token: "sin ", hint: "Sine"), ScientificKeyItem(label: "cos", token: "cos ", hint: "Cosine")],
+        [ScientificKeyItem(label: "tan", token: "tan ", hint: "Tangent"), ScientificKeyItem(label: "exp", token: "exp ", hint: "Exponential e^x")],
         [ScientificKeyItem(label: "sqrt", token: "sqrt ", hint: "Square Root"), ScientificKeyItem(label: "ln", token: "ln ", hint: "Natural Log")],
         [ScientificKeyItem(label: "pi", token: "pi ", hint: "Pi constant"), ScientificKeyItem(label: "i", token: "i", hint: "Imaginary unit")],
         [ScientificKeyItem(label: ",", token: ", ", hint: "Argument separator"), ScientificKeyItem(label: "f(x)=", token: "f(x) = ", hint: "Define function")],
-        [ScientificKeyItem(label: "d/dx", token: "sym-deriv ", hint: "Symbolic derivative"), ScientificKeyItem(label: "⌫", token: "__BACKSPACE__", hint: "Backspace")],
+        [ScientificKeyItem(label: "d/dx", token: "sym-deriv ", hint: "Symbolic derivative"), ScientificKeyItem(label: "∫", token: "integrate ", hint: "Definite integral")],
     ]
 
     public var body: some View {
@@ -93,12 +95,15 @@ public struct PrefixKeypadView: View {
             .simultaneousGesture(
                 DragGesture(minimumDistance: 20)
                     .onChanged { value in
-                        if value.translation.height > 0 && abs(value.translation.height) > abs(value.translation.width) * 1.2 {
+                        if value.translation.height > 0 && abs(value.translation.height) > abs(value.translation.width) * 1.5 {
                             dragOffset = value.translation.height
                         }
                     }
                     .onEnded { value in
-                        let shouldCollapse = value.translation.height > 56 || value.predictedEndTranslation.height > 120
+                        let isVerticalDown = value.translation.height > 0 &&
+                            abs(value.translation.height) > abs(value.translation.width) * 1.5
+                        let shouldCollapse = isVerticalDown &&
+                            (value.translation.height > 56 || value.predictedEndTranslation.height > 120)
                         withAnimation(.spring(duration: 0.28)) {
                             dragOffset = 0
                         }
@@ -224,7 +229,7 @@ public struct PrefixKeypadView: View {
     }
 
     private func insertBinding(_ binding: ScalkUserBinding) {
-        if let last = store.inputText.last, !last.isWhitespace, last != "(", last != "[" {
+        if let last = store.inputText.last, !last.isWhitespace, last != "(", last != "[", last != "^" {
             store.appendToken(" ")
         }
         if binding.isFunction {
@@ -234,12 +239,12 @@ public struct PrefixKeypadView: View {
         }
     }
 
-    // MARK: - 4-Column × 5-Row Main Prefix Grid
+    // MARK: - 4-Column × 6-Row Flagship Thumb-Spacebar Prefix Grid
 
     private var mainPrefixGrid: some View {
-        VStack(spacing: gridSpacing) {
+        Grid(horizontalSpacing: gridSpacing, verticalSpacing: gridSpacing) {
             // Row 1: AC (hold clears tape w/ Undo) · ( ) [hold: [ ]] · ^ [hold: sqrt] · ÷ [hold: mod]
-            HStack(spacing: gridSpacing) {
+            GridRow {
                 acKey
                 smartParenKey
                 operatorKey(
@@ -263,7 +268,7 @@ public struct PrefixKeypadView: View {
             }
 
             // Row 2: 7 · 8 · 9 · × [hold: pi]
-            HStack(spacing: gridSpacing) {
+            GridRow {
                 digitKey("7")
                 digitKey("8")
                 digitKey("9")
@@ -279,7 +284,7 @@ public struct PrefixKeypadView: View {
             }
 
             // Row 3: 4 · 5 · 6 · − [hold: +-]
-            HStack(spacing: gridSpacing) {
+            GridRow {
                 digitKey("4")
                 digitKey("5")
                 digitKey("6")
@@ -295,7 +300,7 @@ public struct PrefixKeypadView: View {
             }
 
             // Row 4: 1 · 2 · 3 · +
-            HStack(spacing: gridSpacing) {
+            GridRow {
                 digitKey("1")
                 digitKey("2")
                 digitKey("3")
@@ -310,40 +315,43 @@ public struct PrefixKeypadView: View {
                 )
             }
 
-            // Row 5: 0 [hold: 10^] · . [hold: /] · ␣ (Thumb Space) · = (Eval)
-            HStack(spacing: gridSpacing) {
+            // Row 5: [   0   ] (2 cols, hold: 10^) · . [hold: /] · ⌫ [hold: clear input]
+            GridRow {
                 zeroKey
+                    .gridCellColumns(2)
                 decimalOrFractionKey
+                backspaceKey
+            }
+
+            // Row 6: [      ␣      ] (3-col thumb spacebar) · = (Eval)
+            GridRow {
                 spaceKey
+                    .gridCellColumns(3)
                 equalsKey
             }
         }
     }
 
-    // MARK: - Scientific Prefix Bank (iPhone Landscape & iPadOS Regular Width)
+    // MARK: - Scientific Prefix Bank (6-Row Aligned for iPhone Landscape & iPadOS)
 
     private var scientificPrefixPad: some View {
-        VStack(spacing: gridSpacing) {
+        Grid(horizontalSpacing: isCompactVertical ? 5 : 8, verticalSpacing: gridSpacing) {
             ForEach(0..<scientificRows.count, id: \.self) { rowIndex in
-                HStack(spacing: isCompactVertical ? 6 : 8) {
+                GridRow {
                     ForEach(scientificRows[rowIndex]) { item in
                         Button {
-                            if item.token == "__BACKSPACE__" {
-                                haptics.digitTap()
-                                store.backspace()
-                            } else {
-                                haptics.utilityTap()
-                                store.appendToken(item.token)
-                            }
+                            haptics.utilityTap()
+                            let needsLeadingSpace = item.token != ", " && item.token != "," && item.token != "i"
+                            insertAlternateSnippet(item.token, leadingSpaceIfNeeded: needsLeadingSpace)
                         } label: {
                             Text(item.label)
                                 .scalkMonoFont(
                                     preferences.fontChoice,
-                                    size: isCompactVertical ? 13 : 15,
+                                    size: isCompactVertical ? 12.5 : 14.5,
                                     weight: .semibold,
                                     relativeTo: .callout
                                 )
-                                .foregroundStyle(item.token == "__BACKSPACE__" ? palette.warn : palette.tokBuiltin)
+                                .foregroundStyle(palette.tokBuiltin)
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.7)
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -351,7 +359,7 @@ public struct PrefixKeypadView: View {
                         .buttonStyle(ScalkPressButtonStyle())
                         .scalkGlassKey(
                             palette: palette,
-                            cornerRadius: isCompactVertical ? 14 : 18,
+                            cornerRadius: isCompactVertical ? 12 : 16,
                             tint: palette.bgSurface.opacity(0.22),
                             interactive: true
                         )
@@ -389,6 +397,7 @@ public struct PrefixKeypadView: View {
             palette: palette,
             tint: nil,
             minimumLongPressDuration: 0.35,
+            longPressActionName: "Insert \(custom ?? "10^")",
             onTap: {
                 haptics.digitTap()
                 store.appendToken("0")
@@ -432,6 +441,7 @@ public struct PrefixKeypadView: View {
                     palette: palette,
                     tint: palette.accent.opacity(0.16),
                     minimumLongPressDuration: 0.35,
+                    longPressActionName: "Insert \(alternate.trimmingCharacters(in: .whitespaces))",
                     onTap: {
                         haptics.operatorTap()
                         store.appendOperator(op)
@@ -481,16 +491,25 @@ public struct PrefixKeypadView: View {
             palette: palette,
             tint: palette.warn.opacity(0.14),
             minimumLongPressDuration: 0.45,
+            longPressActionName: "Clear Tape",
             onTap: {
                 if store.inputText.isEmpty {
-                    haptics.evalWarning()
-                    store.showStatus("Hold AC to clear tape")
+                    if !store.entries.isEmpty {
+                        haptics.evalWarning()
+                        store.showStatus("Hold AC to clear tape")
+                    } else {
+                        haptics.utilityTap()
+                    }
                 } else {
                     haptics.utilityTap()
                     store.clearInput()
                 }
             },
             onLongPress: {
+                guard !store.entries.isEmpty || !store.inputText.isEmpty || !store.bufferText.isEmpty else {
+                    haptics.utilityTap()
+                    return
+                }
                 haptics.destructiveTap()
                 store.clearTapeWithUndo()
             }
@@ -513,6 +532,7 @@ public struct PrefixKeypadView: View {
             palette: palette,
             tint: palette.tokKeyword.opacity(0.12),
             minimumLongPressDuration: 0.35,
+            longPressActionName: "Insert \(custom ?? "square brackets")",
             onTap: {
                 haptics.utilityTap()
                 store.insertSmartParens()
@@ -547,6 +567,7 @@ public struct PrefixKeypadView: View {
             palette: palette,
             tint: nil,
             minimumLongPressDuration: 0.35,
+            longPressActionName: "Insert \(custom ?? "fraction slash")",
             onTap: {
                 haptics.digitTap()
                 store.appendToken(".")
@@ -569,31 +590,65 @@ public struct PrefixKeypadView: View {
         .accessibilityLabel("Decimal point, hold for \(custom ?? "exact fraction slash")")
     }
 
-    /// Dedicated thumb Space key (`␣`) — makes `* 5 ␣ 6 =` effortless!
+    /// Dedicated Backspace key (`⌫`) in the right thumb zone; hold to clear current input.
+    private var backspaceKey: some View {
+        let hasInput = !store.inputText.isEmpty
+        return ScalkDualActionKey(
+            cornerRadius: keyCornerRadius,
+            palette: palette,
+            tint: palette.warn.opacity(0.12),
+            minimumLongPressDuration: 0.38,
+            longPressActionName: "Clear current input",
+            onTap: {
+                guard !store.inputText.isEmpty else {
+                    haptics.utilityTap()
+                    return
+                }
+                haptics.digitTap()
+                store.backspace()
+            },
+            onLongPress: {
+                guard !store.inputText.isEmpty else {
+                    haptics.utilityTap()
+                    return
+                }
+                haptics.utilityTap()
+                store.clearInput()
+            }
+        ) {
+            Image(systemName: "delete.left.fill")
+                .font(.system(size: isCompactVertical ? 17 : 20, weight: .semibold))
+                .foregroundStyle(hasInput ? palette.warn : palette.fgMuted)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .accessibilityLabel("Backspace, hold to clear current input")
+    }
+
+    /// Wide 3-column thumb Spacebar (`␣`) — makes `* 5 ␣ 6 =` zero-hunt and effortless!
     private var spaceKey: some View {
         Button {
             haptics.spaceTap()
             store.insertSpace()
         } label: {
             Text("␣")
-                .font(ScalkFonts.keypadFont(choice: preferences.fontChoice, size: isCompactVertical ? 20 : 25, weight: .semibold))
+                .font(ScalkFonts.keypadFont(choice: preferences.fontChoice, size: isCompactVertical ? 19 : 24, weight: .semibold))
                 .foregroundStyle(palette.fgPrimary)
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .buttonStyle(ScalkPressButtonStyle())
-        .scalkGlassKey(palette: palette, cornerRadius: keyCornerRadius, tint: palette.accent.opacity(0.10), interactive: true)
-        .accessibilityLabel("Space separator")
+        .scalkGlassKey(palette: palette, cornerRadius: keyCornerRadius, tint: palette.accent.opacity(0.12), interactive: true)
+        .accessibilityLabel("Spacebar separator")
     }
 
     private var equalsKey: some View {
         Button {
-            let result = store.evaluateCurrentInput()
-            if result?.ok == false || store.lastError != nil {
-                haptics.evalError()
-            } else if result != nil {
+            guard let result = store.evaluateCurrentInput() else { return }
+            if result.ok {
                 haptics.equalsTap()
+            } else {
+                haptics.evalError()
             }
         } label: {
             Text("=")
@@ -639,7 +694,8 @@ public struct PrefixKeypadView: View {
            let last = store.inputText.last,
            !last.isWhitespace,
            last != "(",
-           last != "[" {
+           last != "[",
+           last != "^" {
             store.appendToken(" " + snippet)
         } else {
             store.appendToken(snippet)
@@ -661,46 +717,99 @@ public struct PrefixKeypadView: View {
     }
 }
 
-// MARK: - Unified Press-State Dual-Action Key (Tap + Long-Press)
+// MARK: - Zero-Lag Deterministic Dual-Action Key (Tap + Long-Press)
 
-/// Tactile keypad key supporting both quick tap and long-press with unified press-down scale
-/// feedback and iOS 26 Liquid Glass interactivity.
+/// Tactile keypad key supporting zero-lag rapid taps and deterministic long-press alternates.
+/// Uses a single-source-of-truth touch tracker + `@MainActor` timer so tap and long-press are
+/// strictly mutually exclusive, rapid taps never drop, and dragging off the key cancels cleanly.
 private struct ScalkDualActionKey<Label: View>: View {
     let cornerRadius: CGFloat
     let palette: ScalkPalette
     let tint: Color?
     let minimumLongPressDuration: Double
-    let onTap: () -> Void
-    let onLongPress: () -> Void
+    let longPressActionName: String
+    let onTap: @MainActor () -> Void
+    let onLongPress: @MainActor () -> Void
     @ViewBuilder let label: () -> Label
 
-    @State private var didTriggerLongPress = false
+    @State private var isPressed = false
+    @State private var isTrackingTouch = false
+    @State private var didFireLongPress = false
+    @State private var longPressTask: Task<Void, Never>?
+    @State private var keySize: CGSize = .zero
+
+    private func isInsideHitBounds(_ location: CGPoint) -> Bool {
+        guard keySize.width > 0, keySize.height > 0 else { return true }
+        let slop: CGFloat = 24
+        return CGRect(origin: .zero, size: keySize).insetBy(dx: -slop, dy: -slop).contains(location)
+    }
 
     var body: some View {
-        Button {
-            if didTriggerLongPress {
-                didTriggerLongPress = false
-                return
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        label()
+            .scaleEffect(isPressed ? 0.94 : 1.0)
+            .animation(.easeOut(duration: 0.08), value: isPressed)
+            .scalkGlassKey(palette: palette, cornerRadius: cornerRadius, tint: tint, interactive: true)
+            .contentShape(shape)
+            .onGeometryChange(for: CGSize.self) { proxy in
+                proxy.size
+            } action: { newSize in
+                keySize = newSize
             }
-            onTap()
-        } label: {
-            label()
-        }
-        .buttonStyle(
-            ScalkPressTrackingButtonStyle { pressed in
-                if pressed {
-                    didTriggerLongPress = false
-                }
+            .gesture(
+                DragGesture(minimumDistance: 0, coordinateSpace: .local)
+                    .onChanged { value in
+                        if !isTrackingTouch {
+                            isTrackingTouch = true
+                            isPressed = true
+                            didFireLongPress = false
+                            longPressTask?.cancel()
+                            let duration = minimumLongPressDuration
+                            longPressTask = Task { @MainActor in
+                                try? await Task.sleep(for: .seconds(duration))
+                                guard !Task.isCancelled, isTrackingTouch, isPressed, !didFireLongPress else {
+                                    return
+                                }
+                                didFireLongPress = true
+                                isPressed = false
+                                onLongPress()
+                            }
+                            return
+                        }
+
+                        if !didFireLongPress, isPressed, !isInsideHitBounds(value.location) {
+                            isPressed = false
+                            longPressTask?.cancel()
+                            longPressTask = nil
+                        }
+                    }
+                    .onEnded { value in
+                        longPressTask?.cancel()
+                        longPressTask = nil
+                        let shouldFireTap = isTrackingTouch && isPressed && !didFireLongPress && isInsideHitBounds(value.location)
+                        isTrackingTouch = false
+                        isPressed = false
+                        didFireLongPress = false
+                        if shouldFireTap {
+                            onTap()
+                        }
+                    }
+            )
+            .onDisappear {
+                longPressTask?.cancel()
+                longPressTask = nil
+                isTrackingTouch = false
+                isPressed = false
+                didFireLongPress = false
             }
-        )
-        .scalkGlassKey(palette: palette, cornerRadius: cornerRadius, tint: tint, interactive: true)
-        .simultaneousGesture(
-            LongPressGesture(minimumDuration: minimumLongPressDuration)
-                .onEnded { _ in
-                    didTriggerLongPress = true
-                    onLongPress()
-                }
-        )
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction {
+                onTap()
+            }
+            .accessibilityAction(named: longPressActionName) {
+                onLongPress()
+            }
     }
 }
 
@@ -708,20 +817,7 @@ private struct ScalkDualActionKey<Label: View>: View {
 private struct ScalkPressButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .scaleEffect(configuration.isPressed ? 0.95 : 1.0)
-            .animation(.easeOut(duration: 0.1), value: configuration.isPressed)
-    }
-}
-
-private struct ScalkPressTrackingButtonStyle: ButtonStyle {
-    let onPressChange: (Bool) -> Void
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .scaleEffect(configuration.isPressed ? 0.95 : 1.0)
-            .animation(.easeOut(duration: 0.1), value: configuration.isPressed)
-            .onChange(of: configuration.isPressed) { _, isPressed in
-                onPressChange(isPressed)
-            }
+            .scaleEffect(configuration.isPressed ? 0.94 : 1.0)
+            .animation(.easeOut(duration: 0.08), value: configuration.isPressed)
     }
 }

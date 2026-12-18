@@ -53,7 +53,7 @@ public struct ScratchpadTapeView: View {
         }
     }
 
-    // MARK: - Whisper-Clean Top Bar (≥44pt Targets, Independent Mode Pills)
+    // MARK: - Whisper-Clean Top Bar (≥44pt Targets, Ultra-Clean λ Menu)
 
     private var topUtilityBar: some View {
         HStack(spacing: 6) {
@@ -180,79 +180,34 @@ public struct ScratchpadTapeView: View {
 
             Spacer(minLength: 4)
 
-            // Independent Exact & Angle pills (≥44pt targets) + Dynamic Island pin pill ONLY when actively pinned
-            ScalkGlassContainer(spacing: 6, palette: palette) {
-                HStack(spacing: 6) {
+            // Dynamic Island pin pill ONLY when actively pinned
+            if store.isLiveActivityPinned {
+                ScalkGlassContainer(spacing: 6, palette: palette) {
                     Button {
-                        preferences.exactMode.toggle()
-                        store.applyPreferences(preferences)
                         haptics.selectionChanged()
+                        store.toggleLiveActivity(preferences: preferences, palette: palette)
                     } label: {
-                        Text(preferences.exactModeLabel)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(preferences.exactMode ? palette.accent : palette.fgMuted)
-                            .padding(.horizontal, 11)
+                        Image(systemName: "pin.fill")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(palette.ok)
+                            .padding(.horizontal, 10)
                             .padding(.vertical, 7)
                             .scalkGlassPill(
                                 palette: palette,
-                                tint: preferences.exactMode ? palette.accent.opacity(0.16) : nil,
-                                isActive: preferences.exactMode,
+                                tint: palette.ok.opacity(0.28),
+                                isActive: true,
                                 interactive: true
                             )
                             .frame(minWidth: 44, minHeight: 44)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("Toggle Exact or Float Mode, currently \(preferences.exactModeLabel)")
-
-                    Button {
-                        preferences.angleDeg.toggle()
-                        store.applyPreferences(preferences)
-                        haptics.selectionChanged()
-                    } label: {
-                        Text(preferences.angleModeLabel)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(preferences.angleDeg ? palette.warn : palette.fgMuted)
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 7)
-                            .scalkGlassPill(
-                                palette: palette,
-                                tint: preferences.angleDeg ? palette.warn.opacity(0.18) : nil,
-                                isActive: preferences.angleDeg,
-                                interactive: true
-                            )
-                            .frame(minWidth: 44, minHeight: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Toggle Radians or Degrees, currently \(preferences.angleModeLabel)")
-
-                    if store.isLiveActivityPinned {
-                        Button {
-                            haptics.selectionChanged()
-                            store.toggleLiveActivity(preferences: preferences, palette: palette)
-                        } label: {
-                            Image(systemName: "pin.fill")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(palette.ok)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 7)
-                                .scalkGlassPill(
-                                    palette: palette,
-                                    tint: palette.ok.opacity(0.28),
-                                    isActive: true,
-                                    interactive: true
-                                )
-                                .frame(minWidth: 44, minHeight: 44)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Unpin Dynamic Island")
-                        .transition(.scale.combined(with: .opacity))
-                    }
+                    .accessibilityLabel("Unpin Dynamic Island")
                 }
+                .transition(.scale.combined(with: .opacity))
             }
         }
+        .animation(.spring(duration: 0.24), value: store.isLiveActivityPinned)
     }
 
     // MARK: - Live Scrollable Scratchpad Tape
@@ -296,7 +251,8 @@ public struct ScratchpadTapeView: View {
                         Color.black
                     }
                 )
-                .onChange(of: store.entries.count) { _, _ in
+                .onChange(of: store.entries.count) { oldCount, newCount in
+                    guard newCount > oldCount else { return }
                     withAnimation(.easeOut(duration: 0.18)) {
                         proxy.scrollTo("tape-bottom-anchor", anchor: .bottom)
                     }
@@ -306,7 +262,7 @@ public struct ScratchpadTapeView: View {
                 }
             }
 
-            // Ephemeral toast / Undo Clear banner
+            // Ephemeral toast / auto-dismissing Undo Clear banner
             statusAndUndoBanner
 
             // Isolated live input child view so per-digit edits never re-render the tape ForEach
@@ -324,73 +280,80 @@ public struct ScratchpadTapeView: View {
         }
     }
 
-    @ViewBuilder
     private var statusAndUndoBanner: some View {
-        if store.canUndoClear {
-            HStack(spacing: 8) {
-                Image(systemName: "arrow.uturn.backward.circle.fill")
-                    .font(.caption)
-                    .foregroundStyle(palette.warn)
-                Text(store.lastUndoLabel ?? store.statusMessage ?? "Tape cleared")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(palette.fgPrimary)
-                Button {
-                    haptics.utilityTap()
-                    withAnimation(.easeOut(duration: 0.2)) {
-                        store.undoLastClear()
+        ZStack {
+            if store.canUndoClear {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.uturn.backward.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(palette.warn)
+                    Text(store.lastUndoLabel ?? "Tape cleared")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(palette.fgPrimary)
+                        .lineLimit(1)
+                    Button {
+                        haptics.utilityTap()
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            store.undoLastClear()
+                        }
+                    } label: {
+                        Text("Undo")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(palette.accent)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 5)
+                            .background(Capsule().fill(palette.accent.opacity(0.16)))
+                            .contentShape(Capsule())
                     }
-                } label: {
-                    Text("Undo")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(palette.accent)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
-                        .background(Capsule().fill(palette.accent.opacity(0.16)))
-                        .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Undo \(store.lastUndoLabel ?? "last change")")
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Undo \(store.lastUndoLabel ?? "last change")")
 
-                Button {
-                    haptics.utilityTap()
-                    withAnimation(.easeOut(duration: 0.15)) {
-                        store.dismissUndo()
+                    Button {
+                        haptics.utilityTap()
+                        withAnimation(.easeOut(duration: 0.16)) {
+                            store.dismissUndo()
+                        }
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(palette.fgMuted)
+                            .frame(width: 28, height: 28)
+                            .contentShape(Circle())
                     }
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(palette.fgMuted)
-                        .frame(width: 24, height: 24)
-                        .contentShape(Circle())
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Dismiss undo banner")
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Dismiss undo banner")
+                .padding(.leading, 12)
+                .padding(.trailing, 6)
+                .padding(.vertical, 4)
+                .scalkGlassPill(palette: palette, tint: palette.warn.opacity(0.14), isActive: false, interactive: false)
+                .padding(.bottom, 6)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            } else if let status = store.statusMessage, !status.isEmpty {
+                let isHint = status.lowercased().contains("hold")
+                HStack(spacing: 6) {
+                    Image(systemName: isHint ? "hand.tap.fill" : "checkmark.circle.fill")
+                        .font(.caption2)
+                        .foregroundStyle(isHint ? palette.warn : palette.ok)
+                    Text(status)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(palette.fgPrimary)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .scalkGlassPill(
+                    palette: palette,
+                    tint: (isHint ? palette.warn : palette.ok).opacity(0.18),
+                    isActive: false,
+                    interactive: false
+                )
+                .padding(.bottom, 6)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .scalkGlassPill(palette: palette, tint: palette.warn.opacity(0.14), isActive: false, interactive: false)
-            .padding(.bottom, 6)
-            .transition(.move(edge: .bottom).combined(with: .opacity))
-        } else if let status = store.statusMessage, !status.isEmpty {
-            HStack(spacing: 6) {
-                Image(systemName: status.lowercased().contains("hold") ? "hand.tap.fill" : "checkmark.circle.fill")
-                    .font(.caption2)
-                    .foregroundStyle(status.lowercased().contains("hold") ? palette.warn : palette.ok)
-                Text(status)
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(palette.fgPrimary)
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 5)
-            .scalkGlassPill(
-                palette: palette,
-                tint: (status.lowercased().contains("hold") ? palette.warn : palette.ok).opacity(0.18),
-                isActive: false,
-                interactive: false
-            )
-            .padding(.bottom, 6)
-            .transition(.move(edge: .bottom).combined(with: .opacity))
         }
+        .animation(.spring(duration: 0.26, bounce: 0.1), value: store.canUndoClear)
+        .animation(.easeInOut(duration: 0.2), value: store.statusMessage)
     }
 
     private var emptyTapeHints: some View {
@@ -476,6 +439,9 @@ public struct ScratchpadTapeView: View {
                 .background(palette.bgChrome.opacity(0.7))
             }
 
+            statusAndUndoBanner
+                .padding(.top, 4)
+
             scratchpadAccessoryBar
                 .padding(.horizontal, 10)
                 .padding(.vertical, 8)
@@ -541,7 +507,7 @@ public struct ScratchpadTapeView: View {
                         Image(systemName: "keyboard.chevron.compact.down")
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundStyle(palette.fgPrimary)
-                            .frame(width: 38, height: 34)
+                            .frame(minWidth: 44, minHeight: 36)
                             .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
@@ -584,6 +550,13 @@ private struct LiveInputBarView: View {
     let palette: ScalkPalette
     let onBeginTyping: @MainActor () -> Void
 
+    @State private var scrollViewportWidth: CGFloat = 0
+    @State private var contentWidth: CGFloat = 0
+
+    private var isInputOverflowing: Bool {
+        scrollViewportWidth > 0 && contentWidth > scrollViewportWidth + 4
+    }
+
     private var formattedGhostAnswer: String? {
         guard preferences.showGhostPreview,
               !store.inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -594,7 +567,9 @@ private struct LiveInputBarView: View {
         else {
             return nil
         }
-        let raw = preview.primary.trimmingCharacters(in: .whitespacesAndNewlines)
+        let raw = preview.primary
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         if raw.hasPrefix("=") || raw.hasPrefix("≈") {
             return raw
         }
@@ -615,6 +590,7 @@ private struct LiveInputBarView: View {
                         Text("Tap keys or * 5 ␣ 6 =")
                             .scalkMonoFont(preferences.fontChoice, size: inputFontSize, relativeTo: .body)
                             .foregroundStyle(palette.fgMuted.opacity(0.6))
+                            .fixedSize(horizontal: true, vertical: false)
                     } else {
                         Text(
                             ScalkSyntaxHighlighter.highlight(
@@ -624,13 +600,25 @@ private struct LiveInputBarView: View {
                                 fontSize: inputFontSize + 2
                             )
                         )
+                        .fixedSize(horizontal: true, vertical: false)
                     }
 
                     BlinkingCaretView(color: palette.accent, height: inputFontSize + 5)
                 }
                 .padding(.vertical, 10)
+                .onGeometryChange(for: CGFloat.self) { proxy in
+                    proxy.size.width
+                } action: { newWidth in
+                    contentWidth = newWidth
+                }
             }
+            .scrollDisabled(!isInputOverflowing)
             .defaultScrollAnchor(.trailing)
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.size.width
+            } action: { newWidth in
+                scrollViewportWidth = newWidth
+            }
 
             if let ghost = formattedGhostAnswer, let preview = store.previewResult {
                 Button {
@@ -645,12 +633,12 @@ private struct LiveInputBarView: View {
                             weight: .semibold,
                             relativeTo: .callout
                         )
-                        .foregroundStyle(palette.ok.opacity(0.58))
+                        .foregroundStyle(palette.ok.opacity(0.65))
                         .lineLimit(1)
                         .truncationMode(.tail)
                         .frame(maxWidth: 135, alignment: .trailing)
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 8)
+                        .padding(.horizontal, 6)
+                        .frame(minHeight: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -676,14 +664,16 @@ private struct LiveInputBarView: View {
                     .frame(width: 10)
             }
         }
+        .animation(.easeOut(duration: 0.14), value: formattedGhostAnswer)
         .scalkGlassSurface(palette: palette, cornerRadius: 16, tint: palette.bgActiveLine.opacity(0.12))
         .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .simultaneousGesture(
             DragGesture(minimumDistance: 24)
                 .onEnded { value in
-                    if value.translation.width < -28,
-                       abs(value.translation.width) > abs(value.translation.height) * 1.4,
-                       !store.inputText.isEmpty {
+                    guard !isInputOverflowing, !store.inputText.isEmpty else { return }
+                    let dx = value.translation.width
+                    let dy = value.translation.height
+                    if dx < -28, abs(dx) > abs(dy) * 1.5 {
                         haptics.digitTap()
                         store.backspace()
                     }
@@ -738,13 +728,21 @@ private struct TapeRowCardView: View {
 
     // Direct long-press-and-drag horizontal scrubbing state
     @State private var isDirectScrubbing = false
+    @State private var isInlineTrackScrubbing = false
     @State private var scrubBaselineTarget: ScrubTarget?
     @State private var lastScrubStepIndex: Int = 0
     @State private var activeScrubReadout: String?
 
-    // Swipe-to-delete state
+    // Axis-locked swipe-to-delete state
+    private enum SwipeAxis {
+        case undecided
+        case horizontal
+        case vertical
+    }
+
     @State private var swipeOffsetX: CGFloat = 0
     @State private var isDeleteRevealed = false
+    @State private var swipeAxis: SwipeAxis = .undecided
 
     private struct PreviewChipItem: Identifiable {
         let id: String
@@ -785,12 +783,24 @@ private struct TapeRowCardView: View {
             rowCardContent
                 .offset(x: swipeOffsetX)
                 .simultaneousGesture(
-                    DragGesture(minimumDistance: 22)
+                    DragGesture(minimumDistance: 20)
                         .onChanged { value in
-                            guard !isEditing, !isDirectScrubbing, !isPlotExpanded else { return }
+                            guard !isEditing, !isDirectScrubbing, !isInlineTrackScrubbing, !isPlotExpanded else { return }
                             let dx = value.translation.width
                             let dy = value.translation.height
-                            guard abs(dx) > abs(dy) * 1.5 else { return }
+
+                            if swipeAxis == .undecided {
+                                if abs(dx) > abs(dy) * 1.5 && abs(dx) >= 16 {
+                                    swipeAxis = .horizontal
+                                } else if abs(dy) >= 10 {
+                                    swipeAxis = .vertical
+                                    return
+                                } else {
+                                    return
+                                }
+                            }
+
+                            guard swipeAxis == .horizontal else { return }
 
                             if isDeleteRevealed {
                                 swipeOffsetX = min(0, max(-140, -68 + dx))
@@ -799,11 +809,20 @@ private struct TapeRowCardView: View {
                             }
                         }
                         .onEnded { value in
-                            guard !isEditing, !isDirectScrubbing, !isPlotExpanded else { return }
+                            let wasHorizontal = (swipeAxis == .horizontal)
+                            swipeAxis = .undecided
+                            guard wasHorizontal, !isEditing, !isDirectScrubbing, !isInlineTrackScrubbing, !isPlotExpanded else {
+                                return
+                            }
                             let dx = value.translation.width
+                            let dy = value.translation.height
                             let predicted = value.predictedEndTranslation.width
-                            if (!isDeleteRevealed && (dx < -115 || predicted < -180)) ||
-                                (isDeleteRevealed && dx < -70) {
+                            let clearlyHorizontal = abs(dx) > abs(dy) * 1.5
+
+                            if clearlyHorizontal && (
+                                (!isDeleteRevealed && (dx < -115 || predicted < -180)) ||
+                                (isDeleteRevealed && dx < -70)
+                            ) {
                                 performDelete()
                             } else if swipeOffsetX < -36 {
                                 withAnimation(.spring(duration: 0.22)) {
@@ -829,23 +848,36 @@ private struct TapeRowCardView: View {
         let baseFontSize = CGFloat(preferences.fontSize)
 
         if entry.isComment {
-            Text(entry.expression)
-                .scalkMonoFont(preferences.fontChoice, size: baseFontSize - 1, italic: true, relativeTo: .body)
-                .foregroundStyle(palette.tokComment)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.vertical, 3)
-                .padding(.horizontal, 6)
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    beginInlineEdit()
-                }
+            if isEditing {
+                inlineEditorRow(baseFontSize: baseFontSize)
+                    .padding(.vertical, 6)
+                    .padding(.horizontal, 10)
+                    .background(
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .fill(palette.bgActiveLine.opacity(0.32))
+                    )
+            } else {
+                Text(entry.expression)
+                    .scalkMonoFont(preferences.fontChoice, size: baseFontSize - 1, italic: true, relativeTo: .body)
+                    .foregroundStyle(palette.tokComment)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 3)
+                    .padding(.horizontal, 6)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        if isDeleteRevealed {
+                            closeDeleteReveal()
+                        } else {
+                            beginInlineEdit()
+                        }
+                    }
+            }
         } else {
             VStack(alignment: .leading, spacing: 5) {
                 if isEditing {
                     inlineEditorRow(baseFontSize: baseFontSize)
                 } else {
-                    expressionHeaderRow(baseFontSize: baseFontSize)
-                    primaryAnswerRow(baseFontSize: baseFontSize)
+                    expressionAndPrimaryAnswerRow(baseFontSize: baseFontSize)
                     rightAlignedPreviewChipsRow
                 }
 
@@ -888,172 +920,232 @@ private struct TapeRowCardView: View {
         }
     }
 
-    // MARK: - Line 1: Expression (Left-Aligned) + Optional Scrub / Plot Indicator
-
-    private func expressionHeaderRow(baseFontSize: CGFloat) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
-            Text(
-                ScalkSyntaxHighlighter.highlight(
-                    entry.expression,
-                    palette: palette,
-                    fontChoice: preferences.fontChoice,
-                    fontSize: baseFontSize
-                )
-            )
-            .fixedSize(horizontal: false, vertical: true)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
-            .onTapGesture {
-                if isDeleteRevealed {
-                    withAnimation(.spring(duration: 0.2)) {
-                        swipeOffsetX = 0
-                        isDeleteRevealed = false
-                    }
-                } else {
-                    beginInlineEdit()
-                }
-            }
-            .gesture(directScrubGesture)
-
-            if isDirectScrubbing, let readout = activeScrubReadout {
-                Text(readout)
-                    .scalkMonoFont(preferences.fontChoice, size: 11, weight: .bold, relativeTo: .caption2)
-                    .foregroundStyle(palette.accent)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(Capsule().fill(palette.accent.opacity(0.18)))
-            } else if let target = scrubTarget, target.isAssignment {
-                Button {
-                    haptics.selectionChanged()
-                    withAnimation(.spring(duration: 0.22)) {
-                        isScrubBarExpanded.toggle()
-                    }
-                } label: {
-                    Image(systemName: "slider.horizontal.3")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(isScrubBarExpanded ? palette.accent : palette.fgMuted.opacity(0.75))
-                        .frame(width: 28, height: 24)
-                        .background(
-                            Capsule()
-                                .fill(isScrubBarExpanded ? palette.accent.opacity(0.16) : palette.bgSurface.opacity(0.75))
-                        )
-                        .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Scrub value for \(entry.expression)")
-            }
-        }
-    }
-
-    // MARK: - Line 2: Primary Result (Strictly Right-Aligned Calculator Tape Style)
+    // MARK: - Line 1: Same-Line Expression (Left) + "; => Answer" (Right) with Graceful Stacked Fallback
 
     @ViewBuilder
-    private func primaryAnswerRow(baseFontSize: CGFloat) -> some View {
-        if let res = entry.result {
-            if res.ok {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Spacer(minLength: 0)
+    private func expressionAndPrimaryAnswerRow(baseFontSize: CGFloat) -> some View {
+        let isMultiline = entry.expression.contains("\n") || (entry.result?.primary.contains("\n") == true)
 
-                    if plottableFunction != nil {
-                        Button {
-                            haptics.utilityTap()
-                            withAnimation(.spring(duration: 0.26)) {
-                                isPlotExpanded.toggle()
-                            }
-                        } label: {
-                            Image(systemName: "chart.xyaxis.line")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(isPlotExpanded ? palette.bgCanvas : palette.accent)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(
-                                    Capsule()
-                                        .fill(isPlotExpanded ? palette.accent : palette.bgSurface)
-                                )
-                                .overlay(
-                                    Capsule()
-                                        .strokeBorder(palette.accent.opacity(0.45), lineWidth: 1)
-                                )
-                                .contentShape(Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(isPlotExpanded ? "Hide 2D Plot" : "Plot Function")
-                    }
+        if isMultiline {
+            stackedExpressionAndAnswer(baseFontSize: baseFontSize)
+        } else {
+            ViewThatFits(in: .horizontal) {
+                // Preferred: left-aligned expression AND right-aligned `; => answer` on ONE row
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    expressionTextView(baseFontSize: baseFontSize, singleLine: true)
+                    Spacer(minLength: 4)
+                    inlineActionAndAnswerCluster(baseFontSize: baseFontSize, singleLine: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
 
-                    let dragPayload = res.copyAscii.isEmpty ? res.primary : res.copyAscii
-
-                    Button {
-                        haptics.utilityTap()
-                        store.appendToken(res.copyScalar.isEmpty ? res.copyAscii : res.copyScalar)
-                    } label: {
-                        HStack(alignment: .firstTextBaseline, spacing: 5) {
-                            Text("; =>")
-                                .scalkMonoFont(
-                                    preferences.fontChoice,
-                                    size: max(12, baseFontSize - 2),
-                                    weight: .regular,
-                                    relativeTo: .footnote
-                                )
-                                .foregroundStyle(palette.fgMuted)
-                            Text(res.primary)
-                                .scalkMonoFont(
-                                    preferences.fontChoice,
-                                    size: baseFontSize + 1,
-                                    weight: .bold,
-                                    relativeTo: .body
-                                )
-                                .foregroundStyle(palette.ok)
-                                .multilineTextAlignment(.trailing)
-                        }
-                    }
-                    .buttonStyle(.plain)
-                    .draggable(dragPayload)
-                    .contextMenu {
-                        resultContextMenu(res: res)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .trailing)
-            } else {
-                HStack(spacing: 6) {
-                    Spacer(minLength: 0)
-                    Text("; ! \(res.error ?? "Error")")
-                        .scalkMonoFont(
-                            preferences.fontChoice,
-                            size: max(12, baseFontSize - 2),
-                            weight: .medium,
-                            relativeTo: .footnote
-                        )
-                        .foregroundStyle(palette.err)
-                        .multilineTextAlignment(.trailing)
-                }
-                .frame(maxWidth: .infinity, alignment: .trailing)
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    beginInlineEdit()
-                }
-                .contextMenu {
-                    Button {
-                        beginInlineEdit()
-                    } label: {
-                        Label("Edit Line", systemImage: "pencil")
-                    }
-                    Button {
-                        loadIntoInputBar()
-                    } label: {
-                        Label("Load into Input", systemImage: "arrow.down.to.line")
-                    }
-                    Divider()
-                    Button(role: .destructive) {
-                        performDelete()
-                    } label: {
-                        Label("Delete Line", systemImage: "trash")
-                    }
-                }
+                // Graceful fallback for long expressions/results without squishing or truncation
+                stackedExpressionAndAnswer(baseFontSize: baseFontSize)
             }
         }
     }
 
-    // MARK: - Line 3: Secondary / Base Preview Chips (Strictly Flush-Right, Solid Surface Capsules)
+    private func stackedExpressionAndAnswer(baseFontSize: CGFloat) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                expressionTextView(baseFontSize: baseFontSize, singleLine: false)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                scrubReadoutOrToggleButton
+            }
+
+            if entry.result != nil {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Spacer(minLength: 0)
+                    plotToggleButton
+                    primaryResultView(baseFontSize: baseFontSize, singleLine: false)
+                }
+                .frame(maxWidth: .infinity, alignment: .trailing)
+            }
+        }
+    }
+
+    private func expressionTextView(baseFontSize: CGFloat, singleLine: Bool) -> some View {
+        Text(
+            ScalkSyntaxHighlighter.highlight(
+                entry.expression,
+                palette: palette,
+                fontChoice: preferences.fontChoice,
+                fontSize: baseFontSize
+            )
+        )
+        .lineLimit(singleLine ? 1 : nil)
+        .fixedSize(horizontal: singleLine, vertical: !singleLine)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if isDeleteRevealed {
+                closeDeleteReveal()
+            } else {
+                beginInlineEdit()
+            }
+        }
+        .simultaneousGesture(
+            directScrubGesture,
+            including: (scrubTarget != nil && !isDeleteRevealed) ? .all : .none
+        )
+    }
+
+    private func inlineActionAndAnswerCluster(baseFontSize: CGFloat, singleLine: Bool) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            scrubReadoutOrToggleButton
+            plotToggleButton
+            primaryResultView(baseFontSize: baseFontSize, singleLine: singleLine)
+        }
+        .fixedSize(horizontal: singleLine, vertical: false)
+    }
+
+    @ViewBuilder
+    private var scrubReadoutOrToggleButton: some View {
+        if isDirectScrubbing, let readout = activeScrubReadout {
+            Text(readout)
+                .scalkMonoFont(preferences.fontChoice, size: 11, weight: .bold, relativeTo: .caption2)
+                .foregroundStyle(palette.accent)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2)
+                .background(Capsule().fill(palette.accent.opacity(0.18)))
+        } else if let target = scrubTarget, target.isAssignment {
+            Button {
+                haptics.selectionChanged()
+                withAnimation(.spring(duration: 0.22)) {
+                    isScrubBarExpanded.toggle()
+                }
+            } label: {
+                Image(systemName: "slider.horizontal.3")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(isScrubBarExpanded ? palette.accent : palette.fgMuted.opacity(0.8))
+                    .frame(width: 26, height: 22)
+                    .background(
+                        Capsule()
+                            .fill(isScrubBarExpanded ? palette.accent.opacity(0.16) : palette.bgSurface.opacity(0.8))
+                    )
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Scrub value for \(entry.expression)")
+        }
+    }
+
+    @ViewBuilder
+    private var plotToggleButton: some View {
+        if plottableFunction != nil, entry.result?.ok == true {
+            Button {
+                haptics.utilityTap()
+                withAnimation(.spring(duration: 0.26)) {
+                    isPlotExpanded.toggle()
+                }
+            } label: {
+                Image(systemName: "chart.xyaxis.line")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(isPlotExpanded ? (palette.isDark ? palette.bgCanvas : Color.white) : palette.accent)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(
+                        Capsule()
+                            .fill(isPlotExpanded ? palette.accent : palette.bgSurface)
+                    )
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(palette.accent.opacity(0.45), lineWidth: 1)
+                    )
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(isPlotExpanded ? "Hide 2D Plot" : "Plot Function")
+        }
+    }
+
+    @ViewBuilder
+    private func primaryResultView(baseFontSize: CGFloat, singleLine: Bool) -> some View {
+        if let res = entry.result {
+            if res.ok {
+                let dragPayload = res.copyAscii.isEmpty ? res.primary : res.copyAscii
+
+                Button {
+                    if isDeleteRevealed {
+                        closeDeleteReveal()
+                        return
+                    }
+                    haptics.utilityTap()
+                    insertValueIntoInput(res.copyScalar.isEmpty ? res.copyAscii : res.copyScalar)
+                } label: {
+                    HStack(alignment: .firstTextBaseline, spacing: 5) {
+                        Text("; =>")
+                            .scalkMonoFont(
+                                preferences.fontChoice,
+                                size: max(12, baseFontSize - 2),
+                                weight: .regular,
+                                relativeTo: .footnote
+                            )
+                            .foregroundStyle(palette.fgMuted)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                        Text(res.primary)
+                            .scalkMonoFont(
+                                preferences.fontChoice,
+                                size: baseFontSize + 1,
+                                weight: .bold,
+                                relativeTo: .body
+                            )
+                            .foregroundStyle(palette.ok)
+                            .multilineTextAlignment(.trailing)
+                            .lineLimit(singleLine ? 1 : nil)
+                            .fixedSize(horizontal: singleLine, vertical: !singleLine)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .draggable(dragPayload)
+                .contextMenu {
+                    resultContextMenu(res: res)
+                }
+            } else {
+                Text("; ! \(res.error ?? "Error")")
+                    .scalkMonoFont(
+                        preferences.fontChoice,
+                        size: max(12, baseFontSize - 2),
+                        weight: .medium,
+                        relativeTo: .footnote
+                    )
+                    .foregroundStyle(palette.err)
+                    .multilineTextAlignment(.trailing)
+                    .lineLimit(singleLine ? 1 : nil)
+                    .fixedSize(horizontal: singleLine, vertical: !singleLine)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        if isDeleteRevealed {
+                            closeDeleteReveal()
+                        } else {
+                            beginInlineEdit()
+                        }
+                    }
+                    .contextMenu {
+                        Button {
+                            beginInlineEdit()
+                        } label: {
+                            Label("Edit Line", systemImage: "pencil")
+                        }
+                        Button {
+                            loadIntoInputBar()
+                        } label: {
+                            Label("Load into Input", systemImage: "arrow.down.to.line")
+                        }
+                        Divider()
+                        Button(role: .destructive) {
+                            performDelete()
+                        } label: {
+                            Label("Delete Line", systemImage: "trash")
+                        }
+                    }
+            }
+        }
+    }
+
+    // MARK: - Line 2: Secondary & Programmer Base Preview Chips (Strictly Flush-Right)
 
     @ViewBuilder
     private var rightAlignedPreviewChipsRow: some View {
@@ -1114,7 +1206,7 @@ private struct TapeRowCardView: View {
                 Image(systemName: "arrow.down.to.line")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(palette.fgMuted)
-                    .frame(width: 32, height: 32)
+                    .frame(width: 36, height: 36)
                     .background(Circle().fill(palette.bgSurface))
                     .contentShape(Circle())
             }
@@ -1127,7 +1219,7 @@ private struct TapeRowCardView: View {
                 Image(systemName: "checkmark")
                     .font(.system(size: 13, weight: .bold))
                     .foregroundStyle(palette.isDark ? palette.bgCanvas : Color.white)
-                    .frame(width: 32, height: 32)
+                    .frame(width: 36, height: 36)
                     .background(Circle().fill(palette.accent))
                     .contentShape(Circle())
             }
@@ -1142,7 +1234,7 @@ private struct TapeRowCardView: View {
                 Image(systemName: "xmark")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(palette.fgMuted)
-                    .frame(width: 30, height: 30)
+                    .frame(width: 36, height: 36)
                     .contentShape(Circle())
             }
             .buttonStyle(.plain)
@@ -1153,7 +1245,7 @@ private struct TapeRowCardView: View {
     // MARK: - Drag-to-Scrub Controls (Direct Hold-Drag + Inline Slider Bar)
 
     private var directScrubGesture: some Gesture {
-        LongPressGesture(minimumDuration: 0.28)
+        LongPressGesture(minimumDuration: 0.32)
             .sequenced(before: DragGesture(minimumDistance: 0))
             .onChanged { phase in
                 switch phase {
@@ -1207,6 +1299,7 @@ private struct TapeRowCardView: View {
                 palette: palette,
                 label: target.numberString,
                 onStart: {
+                    isInlineTrackScrubbing = true
                     scrubBaselineTarget = target
                     lastScrubStepIndex = 0
                 },
@@ -1218,6 +1311,7 @@ private struct TapeRowCardView: View {
                     }
                 },
                 onEnd: {
+                    isInlineTrackScrubbing = false
                     scrubBaselineTarget = nil
                     lastScrubStepIndex = 0
                 }
@@ -1305,6 +1399,23 @@ private struct TapeRowCardView: View {
         store.inputText = entry.expression
     }
 
+    private func closeDeleteReveal() {
+        withAnimation(.spring(duration: 0.2)) {
+            swipeOffsetX = 0
+            isDeleteRevealed = false
+        }
+    }
+
+    private func insertValueIntoInput(_ value: String) {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if store.inputText.last == "^" {
+            store.appendToken(trimmed)
+        } else {
+            store.insertSnippet(trimmed)
+        }
+    }
+
     private func performDelete() {
         haptics.destructiveTap()
         withAnimation(.easeOut(duration: 0.2)) {
@@ -1382,7 +1493,7 @@ private struct TapeRowCardView: View {
         }
         Button {
             haptics.utilityTap()
-            store.appendToken(res.copyScalar.isEmpty ? res.copyAscii : res.copyScalar)
+            insertValueIntoInput(res.copyScalar.isEmpty ? res.copyAscii : res.copyScalar)
         } label: {
             Label("Insert Value", systemImage: "plus.circle")
         }
@@ -1407,30 +1518,10 @@ private struct TapeRowCardView: View {
     private func visiblePreviewChips(for res: ScalkEvalResult) -> [PreviewChipItem] {
         var items: [PreviewChipItem] = []
 
-        if let secondary = res.secondary, !secondary.isEmpty {
+        // 1. Decimal / Polar / Unit secondary preview chip (gated by `showDecimalPreview`)
+        if preferences.showDecimalPreview, let secondary = res.secondary, !secondary.isEmpty {
             let cleaned = stripChipPrefix(secondary)
-            if isRadixLiteral(cleaned) {
-                if preferences.showBaseConversions {
-                    items.append(
-                        PreviewChipItem(
-                            id: "hex-\(cleaned)",
-                            label: cleaned,
-                            copyValue: cleaned,
-                            tint: palette.tokUnit
-                        )
-                    )
-                    if let oct = octalString(fromHexLiteral: cleaned) {
-                        items.append(
-                            PreviewChipItem(
-                                id: "oct-\(oct)",
-                                label: oct,
-                                copyValue: oct,
-                                tint: palette.accent
-                            )
-                        )
-                    }
-                }
-            } else {
+            if !isRadixLiteral(cleaned) {
                 items.append(
                     PreviewChipItem(
                         id: "sec-\(cleaned)",
@@ -1442,9 +1533,52 @@ private struct TapeRowCardView: View {
             }
         }
 
-        if let tertiary = res.tertiary, !tertiary.isEmpty {
+        // 2. Individual programmer base chips (`0x...`, `0o...`, `0b...`) computed cleanly from integer magnitude
+        if preferences.showHexPreview || preferences.showOctalPreview || preferences.showBinaryPreview,
+           let intVal = parseIntegerMagnitude(from: res) {
+            let signPrefix = (intVal.isNegative && intVal.magnitude > 0) ? "-" : ""
+
+            if preferences.showHexPreview {
+                let hex = "\(signPrefix)0x" + String(intVal.magnitude, radix: 16)
+                items.append(
+                    PreviewChipItem(
+                        id: "hex-\(hex)",
+                        label: hex,
+                        copyValue: hex,
+                        tint: palette.tokUnit
+                    )
+                )
+            }
+
+            if preferences.showOctalPreview {
+                let oct = "\(signPrefix)0o" + String(intVal.magnitude, radix: 8)
+                items.append(
+                    PreviewChipItem(
+                        id: "oct-\(oct)",
+                        label: oct,
+                        copyValue: oct,
+                        tint: palette.accent
+                    )
+                )
+            }
+
+            if preferences.showBinaryPreview {
+                let bin = "\(signPrefix)0b" + String(intVal.magnitude, radix: 2)
+                items.append(
+                    PreviewChipItem(
+                        id: "bin-\(bin)",
+                        label: bin,
+                        copyValue: bin,
+                        tint: palette.tokKeyword
+                    )
+                )
+            }
+        }
+
+        // 3. Any non-radix tertiary preview (future-proof, gated by `showDecimalPreview`)
+        if preferences.showDecimalPreview, let tertiary = res.tertiary, !tertiary.isEmpty {
             let cleaned = stripChipPrefix(tertiary)
-            if !isRadixLiteral(cleaned) || preferences.showBaseConversions {
+            if !isRadixLiteral(cleaned) {
                 items.append(
                     PreviewChipItem(
                         id: "ter-\(cleaned)",
@@ -1461,6 +1595,10 @@ private struct TapeRowCardView: View {
 
     private func previewChip(text: String, tint: Color, copyValue: String) -> some View {
         Button {
+            if isDeleteRevealed {
+                closeDeleteReveal()
+                return
+            }
             haptics.evalSuccess()
             store.copyText(copyValue, label: "Copied \(copyValue)")
         } label: {
@@ -1472,6 +1610,8 @@ private struct TapeRowCardView: View {
                     relativeTo: .caption2
                 )
                 .foregroundStyle(palette.fgPrimary)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 4)
                 .background(
@@ -1499,7 +1639,7 @@ private struct TapeRowCardView: View {
             }
             Button {
                 haptics.utilityTap()
-                store.appendToken(copyValue)
+                insertValueIntoInput(copyValue)
             } label: {
                 Label("Insert into Input", systemImage: "plus.circle")
             }
@@ -1514,16 +1654,31 @@ private struct TapeRowCardView: View {
         return unsigned.hasPrefix("0x") || unsigned.hasPrefix("0b") || unsigned.hasPrefix("0o")
     }
 
-    private func octalString(fromHexLiteral raw: String) -> String? {
-        let lower = raw.lowercased()
-        let isNegative = lower.hasPrefix("-")
-        let body = isNegative ? String(lower.dropFirst()) : lower
-        guard body.hasPrefix("0x"),
-              let mag = UInt64(body.dropFirst(2), radix: 16)
-        else {
-            return nil
+    private func parseIntegerMagnitude(from res: ScalkEvalResult) -> (isNegative: Bool, magnitude: UInt64)? {
+        // Never emit raw programmer base chips for unit-bearing quantities (e.g. `100 fpm`)
+        guard res.typeName != "quantity" else { return nil }
+
+        // 1. Parse pure decimal integer directly from `res.primary`
+        let primaryTrimmed = res.primary.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !primaryTrimmed.isEmpty {
+            let isNeg = primaryTrimmed.hasPrefix("-")
+            let digits = isNeg ? String(primaryTrimmed.dropFirst()) : primaryTrimmed
+            if !digits.isEmpty, digits.allSatisfy(\.isASCII), let mag = UInt64(digits, radix: 10) {
+                return (isNeg, mag)
+            }
         }
-        return (isNegative ? "-0o" : "0o") + String(mag, radix: 8)
+
+        // 2. Fallback: parse pure hex literal from `res.secondary`
+        if let secondary = res.secondary {
+            let cleaned = stripChipPrefix(secondary).lowercased()
+            let isNeg = cleaned.hasPrefix("-")
+            let body = isNeg ? String(cleaned.dropFirst()) : cleaned
+            if body.hasPrefix("0x"), let mag = UInt64(body.dropFirst(2), radix: 16) {
+                return (isNeg, mag)
+            }
+        }
+
+        return nil
     }
 
     private func formatSecondaryChip(_ raw: String, isExact: Bool) -> String {
