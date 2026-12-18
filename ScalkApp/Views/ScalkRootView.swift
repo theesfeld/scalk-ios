@@ -118,6 +118,7 @@ public struct ScalkRootView: View {
             )
             .presentationDetents([.large])
             .presentationDragIndicator(.visible)
+            .presentationBackground(palette.bgCanvas)
         }
         .sheet(isPresented: $showFunctionsSheet) {
             FunctionDrawerSheet(
@@ -128,6 +129,7 @@ public struct ScalkRootView: View {
             )
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
+            .presentationBackground(palette.bgCanvas)
         }
         .sheet(isPresented: $showAppearanceSheet) {
             AppearanceSheet(
@@ -140,6 +142,7 @@ public struct ScalkRootView: View {
             )
             .presentationDetents([.large])
             .presentationDragIndicator(.visible)
+            .presentationBackground(palette.bgCanvas)
         }
         .sheet(isPresented: $showNotebooksSheet) {
             NotebookSidebarView(
@@ -152,6 +155,7 @@ public struct ScalkRootView: View {
             )
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
+            .presentationBackground(palette.bgCanvas)
         }
         .sheet(isPresented: $showHelpSheet) {
             HelpReferenceSheet(
@@ -162,6 +166,7 @@ public struct ScalkRootView: View {
             )
             .presentationDetents([.large])
             .presentationDragIndicator(.visible)
+            .presentationBackground(palette.bgCanvas)
         }
         // MARK: File Import & Export (.scalk, .md, .json, .csv)
         .fileImporter(

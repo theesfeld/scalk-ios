@@ -44,6 +44,7 @@ public final class ScalkSessionStore {
     @ObservationIgnored private let documentIO: ScalkDocumentIO
     @ObservationIgnored private let liveActivity: LiveActivityManager
     @ObservationIgnored private var statusDismissTask: Task<Void, Never>?
+    @ObservationIgnored private var widgetSyncTask: Task<Void, Never>?
     @ObservationIgnored private var lastPreferences: AppPreferences?
     @ObservationIgnored private var lastPalette: ScalkPalette?
 
@@ -414,6 +415,16 @@ public final class ScalkSessionStore {
     public func syncWidgetAndLiveActivity(preferences: AppPreferences, palette: ScalkPalette) {
         lastPreferences = preferences
         lastPalette = palette
+
+        widgetSyncTask?.cancel()
+        widgetSyncTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(180))
+            guard !Task.isCancelled, let self else { return }
+            self.performWidgetAndLiveActivitySync(preferences: preferences, palette: palette)
+        }
+    }
+
+    private func performWidgetAndLiveActivitySync(preferences: AppPreferences, palette: ScalkPalette) {
 
         let latestEntry = entries.last(where: { !$0.isComment })
         let expr = latestEntry?.expression ?? "* 5 6"

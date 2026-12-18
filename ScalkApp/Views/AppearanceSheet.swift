@@ -36,6 +36,7 @@ public struct AppearanceSheet: View {
                 .padding(16)
             }
             .background(palette.bgCanvas.ignoresSafeArea())
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle("Appearance & Settings")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -130,16 +131,18 @@ public struct AppearanceSheet: View {
                             }
                         }
                         .padding(10)
+                        .frame(minHeight: 54)
                         .background(
                             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .fill(palette.bgSurface.opacity(isSelected ? 0.95 : 0.6))
+                                .fill(palette.bgSurface.opacity(isSelected ? 0.98 : 0.72))
                         )
                         .overlay(
                             RoundedRectangle(cornerRadius: 14, style: .continuous)
                                 .strokeBorder(isSelected ? palette.accent : palette.borderSubtle, lineWidth: isSelected ? 2 : 1)
                         )
+                        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(SettingsTapButtonStyle())
                 }
             }
         }
@@ -198,8 +201,10 @@ public struct AppearanceSheet: View {
                                     .font(.caption2)
                                     .foregroundStyle(isSelected ? palette.fgPrimary : palette.fgMuted)
                             }
+                            .frame(minWidth: 48, minHeight: 56)
+                            .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(SettingsTapButtonStyle())
                     }
                 }
                 .padding(.vertical, 4)
@@ -268,16 +273,20 @@ public struct AppearanceSheet: View {
                                 Text(choice.displayName)
                                     .scalkMonoFont(choice, size: 13, weight: .semibold, relativeTo: .caption)
                                     .foregroundStyle(selected ? palette.accent : palette.fgPrimary)
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 8)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 10)
+                                    .frame(minHeight: 40)
+                                    .background(
+                                        Capsule()
+                                            .fill(selected ? palette.accent.opacity(0.20) : palette.bgActiveLine.opacity(0.6))
+                                    )
+                                    .overlay(
+                                        Capsule()
+                                            .strokeBorder(selected ? palette.accent : palette.borderSubtle, lineWidth: selected ? 1.5 : 1)
+                                    )
+                                    .contentShape(Capsule())
                             }
-                            .buttonStyle(.plain)
-                            .scalkGlassPill(
-                                palette: palette,
-                                tint: selected ? palette.accent.opacity(0.24) : nil,
-                                isActive: selected,
-                                interactive: true
-                            )
+                            .buttonStyle(SettingsTapButtonStyle())
                         }
                     }
                 }
@@ -410,9 +419,18 @@ public struct AppearanceSheet: View {
                             .foregroundStyle(palette.fgMuted)
                     }
                     .padding(14)
+                    .frame(minHeight: 48)
+                    .background(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .fill(palette.bgSurface.opacity(0.85))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(palette.borderSubtle, lineWidth: 1)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                 }
-                .buttonStyle(.plain)
-                .scalkGlassSurface(palette: palette, cornerRadius: 14)
+                .buttonStyle(SettingsTapButtonStyle())
 
                 HStack(spacing: 8) {
                     ForEach(ScalkExportFormat.allCases) { format in
@@ -433,11 +451,19 @@ public struct AppearanceSheet: View {
                                     .scalkMonoFont(preferences.fontChoice, size: 12, weight: .bold, relativeTo: .caption2)
                                     .foregroundStyle(palette.fgPrimary)
                             }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 10)
+                            .frame(maxWidth: .infinity, minHeight: 48)
+                            .padding(.vertical, 8)
+                            .background(
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .fill(palette.ok.opacity(0.12))
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .strokeBorder(palette.ok.opacity(0.35), lineWidth: 1)
+                            )
+                            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                         }
-                        .buttonStyle(.plain)
-                        .scalkGlassKey(palette: palette, cornerRadius: 14, tint: palette.ok.opacity(0.10), interactive: true)
+                        .buttonStyle(SettingsTapButtonStyle())
                     }
                 }
             }
@@ -478,5 +504,15 @@ public struct AppearanceSheet: View {
         Text(text)
             .font(.caption2.weight(.bold))
             .foregroundStyle(palette.fgMuted)
+    }
+}
+
+/// Immediate tactile press feedback for controls inside scrolling sheets without competing with ScrollView gestures.
+private struct SettingsTapButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .opacity(configuration.isPressed ? 0.72 : 1.0)
+            .scaleEffect(configuration.isPressed ? 0.98 : 1.0)
+            .animation(.easeOut(duration: 0.08), value: configuration.isPressed)
     }
 }

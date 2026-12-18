@@ -18,7 +18,6 @@ public struct ScratchpadTapeView: View {
     let onImportFile: @MainActor () -> Void
     let onExportFormat: @MainActor (ScalkExportFormat) -> Void
 
-    @State private var cursorVisible = true
     @FocusState private var isScratchpadFocused: Bool
 
     private struct StarterHint: Identifiable, Sendable {
@@ -621,20 +620,8 @@ public struct ScratchpadTapeView: View {
                         )
                     }
 
-                    // Glowing live caret
-                    RoundedRectangle(cornerRadius: 1.5)
-                        .fill(palette.accent)
-                        .frame(width: 2.5, height: inputFontSize + 5)
-                        .shadow(color: palette.accent.opacity(0.75), radius: 4)
-                        .opacity(cursorVisible ? 1.0 : 0.2)
-                        .task {
-                            while !Task.isCancelled {
-                                try? await Task.sleep(for: .milliseconds(560))
-                                withAnimation(.easeInOut(duration: 0.2)) {
-                                    cursorVisible.toggle()
-                                }
-                            }
-                        }
+                    // GPU-composited blinking caret (isolated view; zero parent re-renders)
+                    BlinkingCaretView(color: palette.accent, height: inputFontSize + 5)
                 }
                 .padding(.vertical, 8)
             }
@@ -803,8 +790,35 @@ public struct ScratchpadTapeView: View {
                 .foregroundStyle(palette.fgPrimary)
                 .padding(.horizontal, 11)
                 .padding(.vertical, 8)
+                .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         .scalkGlassPill(palette: palette, isActive: false, interactive: true)
+    }
+}
+
+/// Isolated GPU-composited blinking caret so cursor animation never triggers parent view re-renders
+/// or global `withAnimation` transactions while sheets are presented.
+private struct BlinkingCaretView: View {
+    let color: Color
+    let height: CGFloat
+
+    @State private var isDimmed = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: 1.5)
+            .fill(color)
+            .frame(width: 2.5, height: height)
+            .opacity(reduceMotion ? 1.0 : (isDimmed ? 0.2 : 1.0))
+            .onAppear {
+                guard !reduceMotion else { return }
+                isDimmed = true
+            }
+            .animation(
+                reduceMotion ? nil : .easeInOut(duration: 0.55).repeatForever(autoreverses: true),
+                value: isDimmed
+            )
+            .accessibilityHidden(true)
     }
 }

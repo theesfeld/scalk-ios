@@ -212,8 +212,8 @@ public final class AppPreferences {
         didSet { persist(showBaseConversions, forKey: Keys.showBaseConversions) }
     }
 
-    /// Most recently persisted Widget & Dynamic Island state.
-    public private(set) var sharedState: AppGroupSharedState
+    /// Most recently persisted Widget & Dynamic Island state (ignored by SwiftUI observation to prevent double re-renders).
+    @ObservationIgnored public private(set) var sharedState: AppGroupSharedState
 
     public init(defaults: UserDefaults? = nil) {
         let resolvedDefaults = defaults ?? .standard

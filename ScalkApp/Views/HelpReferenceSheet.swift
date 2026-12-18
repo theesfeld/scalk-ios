@@ -281,16 +281,19 @@ public struct HelpReferenceSheet: View {
                                 Text(tab.rawValue)
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(selected ? palette.accent : palette.fgPrimary)
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 7)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 8)
+                                    .background(
+                                        Capsule()
+                                            .fill(selected ? palette.accent.opacity(0.20) : palette.bgSurface.opacity(0.85))
+                                    )
+                                    .overlay(
+                                        Capsule()
+                                            .strokeBorder(selected ? palette.accent : palette.borderSubtle, lineWidth: selected ? 1.5 : 1)
+                                    )
+                                    .contentShape(Capsule())
                             }
                             .buttonStyle(.plain)
-                            .scalkGlassPill(
-                                palette: palette,
-                                tint: selected ? palette.accent.opacity(0.24) : nil,
-                                isActive: selected,
-                                interactive: true
-                            )
                         }
                     }
                     .padding(.horizontal, 16)
