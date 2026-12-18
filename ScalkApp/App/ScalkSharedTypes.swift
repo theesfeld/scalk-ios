@@ -1,12 +1,15 @@
 import ActivityKit
 import Foundation
+import Security
 import SwiftUI
 
 /// Constants shared across `ScalkApp` and `ScalkWidgets`.
 public enum ScalkAppConstants: Sendable {
     public static let bundleID = "com.theesfeld.scalk"
     public static let widgetBundleID = "com.theesfeld.scalk.widgets"
-    public static let appGroupID = "group.com.theesfeld.scalk"
+    public static let sharedKeychainSuffix = "com.theesfeld.scalk.shared"
+    public static let sharedKeychainService = "com.theesfeld.scalk.widget.snapshot"
+    public static let sharedKeychainAccount = "latest_snapshot_v1"
     public static let sharedSnapshotKey = "scalk.widget.snapshot.v1"
     public static let widgetKindQuick = "com.theesfeld.scalk.widget.quick"
     public static let widgetKindControl = "com.theesfeld.scalk.control.open"
@@ -68,21 +71,90 @@ public struct ScalkWidgetSnapshot: Codable, Hashable, Sendable {
         updatedAt: Date()
     )
 
-    public static func loadFromAppGroup() -> ScalkWidgetSnapshot {
-        let defaults = UserDefaults(suiteName: ScalkAppConstants.appGroupID) ?? .standard
-        guard let data = defaults.data(forKey: ScalkAppConstants.sharedSnapshotKey),
-              let decoded = try? JSONDecoder().decode(ScalkWidgetSnapshot.self, from: data)
+    private static var sharedAccessGroup: String? {
+        guard let prefix = Bundle.main.object(forInfoDictionaryKey: "AppIdentifierPrefix") as? String,
+              !prefix.isEmpty,
+              prefix != ".",
+              !prefix.contains("$(")
         else {
-            return .placeholder
+            return nil
         }
-        return decoded
+        return "\(prefix)\(ScalkAppConstants.sharedKeychainSuffix)"
+    }
+
+    public static func loadFromAppGroup() -> ScalkWidgetSnapshot {
+        if let group = sharedAccessGroup,
+           let data = readKeychain(accessGroup: group),
+           let decoded = try? JSONDecoder().decode(ScalkWidgetSnapshot.self, from: data) {
+            return decoded
+        }
+        if let data = readKeychain(accessGroup: nil),
+           let decoded = try? JSONDecoder().decode(ScalkWidgetSnapshot.self, from: data) {
+            return decoded
+        }
+        if let data = UserDefaults.standard.data(forKey: ScalkAppConstants.sharedSnapshotKey),
+           let decoded = try? JSONDecoder().decode(ScalkWidgetSnapshot.self, from: data) {
+            return decoded
+        }
+        return .placeholder
     }
 
     public func saveToAppGroup() {
-        let defaults = UserDefaults(suiteName: ScalkAppConstants.appGroupID) ?? .standard
-        if let data = try? JSONEncoder().encode(self) {
-            defaults.set(data, forKey: ScalkAppConstants.sharedSnapshotKey)
+        guard let data = try? JSONEncoder().encode(self) else { return }
+        if let group = Self.sharedAccessGroup {
+            let status = Self.upsertKeychain(data, accessGroup: group)
+            if status == errSecSuccess {
+                return
+            }
+            if status != errSecMissingEntitlement {
+                UserDefaults.standard.set(data, forKey: ScalkAppConstants.sharedSnapshotKey)
+                return
+            }
         }
+        let fallbackStatus = Self.upsertKeychain(data, accessGroup: nil)
+        if fallbackStatus != errSecSuccess {
+            UserDefaults.standard.set(data, forKey: ScalkAppConstants.sharedSnapshotKey)
+        }
+    }
+
+    private static func upsertKeychain(_ data: Data, accessGroup: String?) -> OSStatus {
+        var query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: ScalkAppConstants.sharedKeychainService,
+            kSecAttrAccount as String: ScalkAppConstants.sharedKeychainAccount,
+        ]
+        if let accessGroup {
+            query[kSecAttrAccessGroup as String] = accessGroup
+        }
+        var insert = query
+        insert[kSecValueData as String] = data
+        insert[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        let status = SecItemAdd(insert as CFDictionary, nil)
+        if status == errSecDuplicateItem {
+            let attrs: [String: Any] = [
+                kSecValueData as String: data,
+                kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+            ]
+            return SecItemUpdate(query as CFDictionary, attrs as CFDictionary)
+        }
+        return status
+    }
+
+    private static func readKeychain(accessGroup: String?) -> Data? {
+        var query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: ScalkAppConstants.sharedKeychainService,
+            kSecAttrAccount as String: ScalkAppConstants.sharedKeychainAccount,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        if let accessGroup {
+            query[kSecAttrAccessGroup as String] = accessGroup
+        }
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess else { return nil }
+        return result as? Data
     }
 }
 

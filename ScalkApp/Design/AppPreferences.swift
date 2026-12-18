@@ -10,7 +10,7 @@ import SwiftUI
 /// Lightweight Codable snapshot persisted into the App Group container so Home Screen widgets,
 /// Lock Screen widgets, and Dynamic Island Live Activities stay visually synchronized with `scalk`.
 public struct AppGroupSharedState: Codable, Sendable, Equatable {
-    public static let suiteName = "group.com.theesfeld.scalk"
+    public static let suiteName = "com.theesfeld.scalk.preferences"
     public static let storageKey = "scalk.shared.state.v1"
 
     public var lastExpression: String
@@ -95,7 +95,7 @@ public struct AppGroupSharedState: Codable, Sendable, Equatable {
     )
 
     public static func load(from defaults: UserDefaults? = nil) -> AppGroupSharedState {
-        let store = defaults ?? UserDefaults(suiteName: suiteName) ?? .standard
+        let store = defaults ?? .standard
         guard let data = store.data(forKey: storageKey) else {
             return .placeholder
         }
@@ -105,7 +105,7 @@ public struct AppGroupSharedState: Codable, Sendable, Equatable {
     }
 
     public func save(to defaults: UserDefaults? = nil) {
-        let store = defaults ?? UserDefaults(suiteName: Self.suiteName) ?? .standard
+        let store = defaults ?? .standard
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         if let data = try? encoder.encode(self) {
@@ -211,7 +211,7 @@ public final class AppPreferences {
     public private(set) var sharedState: AppGroupSharedState
 
     public init(defaults: UserDefaults? = nil) {
-        let resolvedDefaults = defaults ?? UserDefaults(suiteName: Self.suiteName) ?? .standard
+        let resolvedDefaults = defaults ?? .standard
         self.defaults = resolvedDefaults
 
         if let rawTheme = resolvedDefaults.string(forKey: Keys.theme),

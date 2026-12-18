@@ -210,13 +210,16 @@ jobs:
             CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
             CODE_SIGNING_ALLOWED=NO
 
-          # 2. Ad-hoc embed App Group entitlements onto Widget extension + main app so
-          #    Apple Cloud Signing preserves group.com.theesfeld.scalk during -exportArchive
+          # 2. Expand $(AppIdentifierPrefix) to ${CLEAN_TEAM}. and ad-hoc embed shared
+          #    keychain-access-groups onto Widget extension + main app so Apple Cloud Signing
+          #    preserves shared widget/app persistence without App Group portal lockouts.
           APP_BUNDLE="${RUNNER_TEMP}/scalk.xcarchive/Products/Applications/scalk.app"
+          sed "s|\$(AppIdentifierPrefix)|${CLEAN_TEAM}.|g" ScalkApp/Scalk.entitlements > "${RUNNER_TEMP}/Scalk.entitlements"
+          sed "s|\$(AppIdentifierPrefix)|${CLEAN_TEAM}.|g" ScalkWidgets/ScalkWidgets.entitlements > "${RUNNER_TEMP}/ScalkWidgets.entitlements"
           if [ -d "$APP_BUNDLE/PlugIns/ScalkWidgets.appex" ]; then
-            codesign --entitlements ScalkWidgets/ScalkWidgets.entitlements --force --sign "-" "$APP_BUNDLE/PlugIns/ScalkWidgets.appex"
+            codesign --entitlements "${RUNNER_TEMP}/ScalkWidgets.entitlements" --force --sign "-" "$APP_BUNDLE/PlugIns/ScalkWidgets.appex"
           fi
-          codesign --entitlements ScalkApp/Scalk.entitlements --force --sign "-" "$APP_BUNDLE"
+          codesign --entitlements "${RUNNER_TEMP}/Scalk.entitlements" --force --sign "-" "$APP_BUNDLE"
 
           # 3. Export + Apple Cloud-Managed Signing + Direct Upload to TestFlight
           EXPORT_PLIST="${RUNNER_TEMP}/ExportOptions.plist"
@@ -282,5 +285,5 @@ jobs:
         shell: sh
         run: |
           set -eu
-          rm -f "${RUNNER_TEMP}"/AuthKey_*.p8 "${RUNNER_TEMP}/ExportOptions.plist"
+          rm -f "${RUNNER_TEMP}"/AuthKey_*.p8 "${RUNNER_TEMP}/ExportOptions.plist" "${RUNNER_TEMP}/Scalk.entitlements" "${RUNNER_TEMP}/ScalkWidgets.entitlements"
           rm -rf "${RUNNER_TEMP}/scalk.xcarchive" "${RUNNER_TEMP}/export"
