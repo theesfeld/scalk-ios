@@ -95,13 +95,13 @@ public struct ScratchpadTapeView: View {
                     Label("Quick Guide & Help", systemImage: "questionmark.circle")
                 }
 
-                if store.isLiveActivitySupported {
+                if store.isLiveActivitySupported && preferences.dynamicIslandMode != .off {
                     Button {
                         haptics.selectionChanged()
                         store.toggleLiveActivity(preferences: preferences, palette: palette)
                     } label: {
                         Label(
-                            store.isLiveActivityPinned ? "Unpin Dynamic Island" : "Pin to Dynamic Island",
+                            store.isLiveActivityPinned ? "Dismiss Dynamic Island" : "Pin to Dynamic Island",
                             systemImage: store.isLiveActivityPinned ? "pin.slash" : "pin"
                         )
                     }
@@ -180,34 +180,59 @@ public struct ScratchpadTapeView: View {
 
             Spacer(minLength: 4)
 
-            // Dynamic Island pin pill ONLY when actively pinned
-            if store.isLiveActivityPinned {
-                ScalkGlassContainer(spacing: 6, palette: palette) {
+            HStack(spacing: 2) {
+                // Compact 1-tap Dynamic Island Pin button (only when a valid answer exists or already pinned)
+                if store.isLiveActivitySupported
+                    && preferences.dynamicIslandMode != .off
+                    && (store.hasValidTapeAnswer || store.isLiveActivityPinned) {
                     Button {
                         haptics.selectionChanged()
                         store.toggleLiveActivity(preferences: preferences, palette: palette)
                     } label: {
-                        Image(systemName: "pin.fill")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(palette.ok)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
-                            .scalkGlassPill(
-                                palette: palette,
-                                tint: palette.ok.opacity(0.28),
-                                isActive: true,
-                                interactive: true
+                        Image(systemName: store.isLiveActivityPinned ? "pin.fill" : "pin")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(store.isLiveActivityPinned ? palette.ok : palette.fgMuted.opacity(0.75))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 6)
+                            .background(
+                                Capsule().fill(
+                                    store.isLiveActivityPinned
+                                        ? palette.ok.opacity(0.18)
+                                        : Color.clear
+                                )
                             )
-                            .frame(minWidth: 44, minHeight: 44)
+                            .frame(minWidth: 38, minHeight: 44)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("Unpin Dynamic Island")
+                    .accessibilityLabel(store.isLiveActivityPinned ? "Dismiss Dynamic Island" : "Pin answer to Dynamic Island")
+                    .transition(.scale.combined(with: .opacity))
                 }
-                .transition(.scale.combined(with: .opacity))
+
+                // Very small, unobtrusive Keyboard / Scratchpad Editor toggle on far right
+                Button {
+                    haptics.utilityTap()
+                    withAnimation(.spring(duration: 0.28)) {
+                        store.isScratchpadMode.toggle()
+                    }
+                    if store.isScratchpadMode {
+                        isScratchpadFocused = true
+                    } else {
+                        isScratchpadFocused = false
+                    }
+                } label: {
+                    Image(systemName: store.isScratchpadMode ? "keyboard.chevron.compact.down" : "keyboard")
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(store.isScratchpadMode ? palette.accent : palette.fgMuted.opacity(0.78))
+                        .frame(minWidth: 38, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(store.isScratchpadMode ? "Show Prefix Keypad" : "Open Full Keyboard Scratchpad")
             }
         }
         .animation(.spring(duration: 0.24), value: store.isLiveActivityPinned)
+        .animation(.easeOut(duration: 0.18), value: store.hasValidTapeAnswer)
     }
 
     // MARK: - Live Scrollable Scratchpad Tape
@@ -646,23 +671,8 @@ private struct LiveInputBarView: View {
                 .transition(.opacity)
             }
 
-            if !store.inputText.isEmpty {
-                Button {
-                    haptics.digitTap()
-                    store.backspace()
-                } label: {
-                    Image(systemName: "delete.left.fill")
-                        .font(.system(size: 16, weight: .medium))
-                        .foregroundStyle(palette.fgMuted)
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Backspace")
-            } else {
-                Spacer()
-                    .frame(width: 10)
-            }
+            Spacer()
+                .frame(width: 10)
         }
         .animation(.easeOut(duration: 0.14), value: formattedGhostAnswer)
         .scalkGlassSurface(palette: palette, cornerRadius: 16, tint: palette.bgActiveLine.opacity(0.12))

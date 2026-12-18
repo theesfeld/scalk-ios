@@ -133,7 +133,7 @@ public struct PrefixKeypadView: View {
         .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
     }
 
-    // MARK: - Slim 4-Pill Utility Strip (cv, fx, ans, ⌨)
+    // MARK: - Slim 3-Pill Utility Strip (cv, fx, ans — stretched cleanly across row)
 
     private var utilityPillStrip: some View {
         HStack(spacing: gridSpacing) {
@@ -148,11 +148,6 @@ public struct PrefixKeypadView: View {
             }
 
             ansUtilityPill
-
-            utilityPill(title: "⌨", tint: palette.accent, accessibilityLabel: "Scratchpad Editor Mode") {
-                haptics.utilityTap()
-                onToggleScratchpad()
-            }
         }
         .frame(height: utilityStripHeight)
     }
@@ -173,6 +168,7 @@ public struct PrefixKeypadView: View {
                 .contentShape(Capsule())
         }
         .buttonStyle(ScalkPressButtonStyle())
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .scalkGlassPill(palette: palette, tint: tint.opacity(0.14), isActive: false, interactive: true)
         .accessibilityLabel(accessibilityLabel)
     }
@@ -226,6 +222,7 @@ public struct PrefixKeypadView: View {
             haptics.utilityTap()
             store.insertAns()
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .scalkGlassPill(palette: palette, tint: palette.ok.opacity(0.14), isActive: false, interactive: true)
         .accessibilityLabel("Insert ans, hold for user variables and functions")
     }

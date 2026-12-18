@@ -336,34 +336,123 @@ public struct ConvertUnitsIntent: AppIntent {
 
 // MARK: - Interactive Widget & Dynamic Island Intents
 
-/// Copies the latest persisted scalk result to the system pasteboard in the background.
-/// Conforms to `LiveActivityIntent` (a subprotocol of `AppIntent`) so interactive buttons in both
-/// Home Screen widgets and the expanded Dynamic Island / Lock Screen Live Activity execute reliably.
+/// Copies either the displayed primary answer (`"primary"`) or the smart clean decimal / bare
+/// numeric payload (`"alternate"`) directly from the active Dynamic Island state (respecting
+/// history stepper position), falling back to the shared widget snapshot for Home Screen widgets.
+/// Displays brief `✓ Copied` confirmation directly inside the Live Activity.
 public struct CopyLatestResultIntent: LiveActivityIntent {
-    public static let title: LocalizedStringResource = "Copy Latest scalk Result"
+    public static let title: LocalizedStringResource = "Copy scalk Result"
     public static let description = IntentDescription(
-        "Copy the most recent scalk calculation result to the clipboard."
+        "Copy the selected scalk calculation result to the clipboard."
     )
     public static let supportedModes: IntentModes = .background
 
-    public init() {}
+    @Parameter(title: "Copy Mode")
+    public var mode: String
+
+    public init() {
+        self.mode = "primary"
+    }
+
+    public init(mode: String) {
+        self.mode = mode
+    }
 
     public func perform() async throws -> some IntentResult {
-        let latest = ScalkWidgetSnapshot.loadFromAppGroup().primaryResult
-        if !latest.isEmpty {
-            #if canImport(UIKit)
-            await MainActor.run {
-                UIPasteboard.general.string = latest
+        let runningActivities = Activity<ScalkActivityAttributes>.activities.filter {
+            $0.activityState == .active || $0.activityState == .stale
+        }
+
+        let textToCopy: String
+        let feedbackText: String
+        if let active = runningActivities.first {
+            let state = active.content.state
+            if mode == "alternate", let alt = state.alternateCopyValue, !alt.isEmpty {
+                textToCopy = alt
+                feedbackText = state.alternateCopyLabel == "Copy ≈" ? "Copied ≈" : "Copied #"
+            } else {
+                textToCopy = state.primaryResult
+                feedbackText = "Copied"
             }
-            #endif
+        } else {
+            textToCopy = ScalkWidgetSnapshot.loadFromAppGroup().primaryResult
+            feedbackText = "Copied"
+        }
+
+        guard !textToCopy.isEmpty else { return .result() }
+
+        #if canImport(UIKit)
+        await MainActor.run {
+            UIPasteboard.general.string = textToCopy
+        }
+        #endif
+
+        // Show crisp transient confirmation right inside the active Dynamic Island / Lock Screen banner
+        if !runningActivities.isEmpty {
+            let until = Date().addingTimeInterval(2.0)
+            for activity in runningActivities {
+                var updated = activity.content.state
+                updated.copiedFeedbackLabel = feedbackText
+                updated.copiedFeedbackUntil = until
+                let content = ActivityContent(state: updated, staleDate: activity.content.staleDate)
+                await activity.update(content)
+            }
+
+            try? await Task.sleep(for: .milliseconds(1500))
+
+            for activity in Activity<ScalkActivityAttributes>.activities
+            where activity.activityState == .active || activity.activityState == .stale {
+                var cleared = activity.content.state
+                if cleared.copiedFeedbackUntil == until {
+                    cleared.copiedFeedbackLabel = nil
+                    cleared.copiedFeedbackUntil = nil
+                    let content = ActivityContent(state: cleared, staleDate: activity.content.staleDate)
+                    await activity.update(content)
+                }
+            }
+        }
+
+        return .result()
+    }
+}
+
+/// Steps backward (`delta = -1`) or forward (`delta = +1`) through the last 5 valid tape answers
+/// directly inside the expanded Dynamic Island / Lock Screen Live Activity without launching `scalk`.
+public struct StepLiveActivityHistoryIntent: LiveActivityIntent {
+    public static let title: LocalizedStringResource = "Step scalk Island History"
+    public static let description = IntentDescription(
+        "Step through your recent valid calculation answers directly in the Dynamic Island."
+    )
+    public static let supportedModes: IntentModes = .background
+
+    @Parameter(title: "Step Delta")
+    public var delta: Int
+
+    public init() {
+        self.delta = -1
+    }
+
+    public init(delta: Int) {
+        self.delta = delta
+    }
+
+    public func perform() async throws -> some IntentResult {
+        for activity in Activity<ScalkActivityAttributes>.activities
+        where activity.activityState == .active || activity.activityState == .stale {
+            let stepped = activity.content.state.stepped(by: delta)
+            if stepped != activity.content.state {
+                let content = ActivityContent(state: stepped, staleDate: activity.content.staleDate)
+                await activity.update(content)
+            }
         }
         return .result()
     }
 }
 
-/// Dismisses active `scalk` Dynamic Island and Lock Screen Live Activities right from the expanded Island.
+/// Dismisses active `scalk` Dynamic Island and Lock Screen Live Activities right from the expanded Island
+/// and clears persisted pin state so the next calculation never silently resurrects it.
 public struct UnpinLiveActivityIntent: LiveActivityIntent {
-    public static let title: LocalizedStringResource = "Unpin scalk Live Activity"
+    public static let title: LocalizedStringResource = "Dismiss scalk Live Activity"
     public static let description = IntentDescription(
         "End the active scalk Dynamic Island and Lock Screen Live Activity."
     )
@@ -372,6 +461,8 @@ public struct UnpinLiveActivityIntent: LiveActivityIntent {
     public init() {}
 
     public func perform() async throws -> some IntentResult {
+        UserDefaults.standard.set(false, forKey: ScalkAppConstants.pinDynamicIslandPrefKey)
+        UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: ScalkAppConstants.islandUserDismissedKey)
         for activity in Activity<ScalkActivityAttributes>.activities {
             await activity.end(nil, dismissalPolicy: .immediate)
         }

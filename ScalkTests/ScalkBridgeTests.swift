@@ -570,4 +570,81 @@ struct ScalkBridgeTests {
         #expect(abs((points[2].y ?? -1) - 0.0) < 1e-6)
         #expect(abs((points[4].y ?? -1) - 4.0) < 1e-6)
     }
+
+    @Test("Dynamic Island compact formatter stays <= 7 chars, formats sci/rationals/symbolic cleanly, and extracts smart Copy payloads")
+    func dynamicIslandCompactFormatterAndStepper() {
+        // Short results pass through verbatim
+        #expect(ScalkCompactResultFormatter.compactText(primary: "30", secondary: nil) == "30")
+        #expect(ScalkCompactResultFormatter.compactText(primary: "355/226", secondary: "≈ 1.5707963268") == "355/226")
+        #expect(ScalkCompactResultFormatter.compactText(primary: "1482.35", secondary: nil) == "1482.35")
+
+        // Huge integers & tiny floats format as compact scientific notation (<= 7 chars, no `...`)
+        let huge = ScalkCompactResultFormatter.compactText(primary: "1267650600228229401496703205376", secondary: nil)
+        #expect(huge.count <= 7)
+        #expect(huge.contains("e30"))
+        #expect(!huge.contains("..."))
+
+        let tiny = ScalkCompactResultFormatter.compactText(primary: "0.0000000421", secondary: nil)
+        #expect(tiny.count <= 7)
+        #expect(tiny.contains("e-8"))
+
+        // Long exact rational with unit uses approx decimal <= 7 chars
+        let longRatUnit = ScalkCompactResultFormatter.compactText(
+            primary: "52752792631/15000000000 kW",
+            secondary: "≈ 3.516852842 kW"
+        )
+        #expect(longRatUnit.count <= 7)
+        #expect(longRatUnit.hasPrefix("≈"))
+        #expect(!longRatUnit.contains("..."))
+
+        // Long decimal rounds cleanly to <= 7 chars
+        let longDec = ScalkCompactResultFormatter.compactText(primary: "1.5707963268", secondary: nil)
+        #expect(longDec.count <= 7)
+        #expect(longDec == "1.5708")
+
+        // Symbolic / matrix / vector / function tokens never truncate awkwardly
+        #expect(ScalkCompactResultFormatter.compactText(primary: "2*x + cos(x)", secondary: nil) == "f(x)")
+        #expect(ScalkCompactResultFormatter.compactText(primary: "[[1, 2], [3, 4]]", secondary: nil) == "mat")
+        #expect(ScalkCompactResultFormatter.compactText(primary: "[10, 20, 30, 40]", secondary: nil) == "vec")
+        #expect(ScalkCompactResultFormatter.compactText(primary: "#<fn f(x)>", secondary: nil) == "fn")
+
+        // Smart alternate copy payloads
+        let ratAlt = ScalkCompactResultFormatter.alternateCopy(primary: "355/226", secondary: "≈ 1.5707963268")
+        #expect(ratAlt?.label == "Copy ≈")
+        #expect(ratAlt?.value == "1.5707963268")
+
+        let unitAlt = ScalkCompactResultFormatter.alternateCopy(primary: "0.508 m/s", secondary: nil)
+        #expect(unitAlt?.label == "Copy #")
+        #expect(unitAlt?.value == "0.508")
+
+        let plainAlt = ScalkCompactResultFormatter.alternateCopy(primary: "1482.35", secondary: nil)
+        #expect(plainAlt == nil)
+
+        // Last-5 ring buffer stepping
+        let items = [
+            ScalkIslandAnswerItem(expression: "* 5 6", primaryResult: "30"),
+            ScalkIslandAnswerItem(expression: "/ 355 226", primaryResult: "355/226", secondaryPreview: "≈ 1.5707963268"),
+            ScalkIslandAnswerItem(expression: "cv 100 fpm m/s", primaryResult: "0.508 m/s"),
+        ]
+        let state = ScalkActivityAttributes.ContentState(
+            expression: items[2].expression,
+            primaryResult: items[2].primaryResult,
+            history: items,
+            selectedIndex: 2
+        )
+        #expect(state.hasHistoryNavigation)
+        #expect(!state.isSteppedBack)
+        #expect(state.historyPositionLabel == "3/3")
+
+        let prev = state.stepped(by: -1)
+        #expect(prev.isSteppedBack)
+        #expect(prev.primaryResult == "355/226")
+        #expect(prev.alternateCopyLabel == "Copy ≈")
+        #expect(prev.historyPositionLabel == "2/3")
+
+        let next = prev.stepped(by: 1)
+        #expect(!next.isSteppedBack)
+        #expect(next.primaryResult == "0.508 m/s")
+        #expect(next.alternateCopyLabel == "Copy #")
+    }
 }

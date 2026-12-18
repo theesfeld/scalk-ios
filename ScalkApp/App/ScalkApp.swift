@@ -76,8 +76,14 @@ private struct ScalkSceneView: View {
             storedIsScratchpadMode = newValue
         }
         .onChange(of: scenePhase) { _, newPhase in
-            if newPhase == .inactive || newPhase == .background {
+            switch newPhase {
+            case .active:
+                store.handleSceneBecameActive(preferences: preferences)
+            case .inactive, .background:
                 store.flushPersistence()
+                store.flushLiveActivityIfActive()
+            @unknown default:
+                break
             }
         }
         .userActivity(

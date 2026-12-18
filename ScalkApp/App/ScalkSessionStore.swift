@@ -73,6 +73,9 @@ public final class ScalkSessionStore {
     @ObservationIgnored private var lastPalette: ScalkPalette?
     @ObservationIgnored private var lastAppliedEngineConfig: AppliedEngineConfig?
     @ObservationIgnored private var hasEvaluatedCurrentBuffer = false
+    @ObservationIgnored private var hasFreshValidEvalInSession = false
+    @ObservationIgnored private var userDismissedIslandInSession = false
+    @ObservationIgnored private var lastObservedExternalDismissTimestamp: Double = 0
     @ObservationIgnored private var undoSnapshot: TapeUndoSnapshot?
 
     public private(set) var notebooks: [ScalkNotebook]
@@ -108,6 +111,10 @@ public final class ScalkSessionStore {
         liveActivity.isSupported
     }
 
+    public var hasValidTapeAnswer: Bool {
+        entries.contains { !$0.isComment && $0.result?.ok == true }
+    }
+
     public var activeNotebook: ScalkNotebook {
         notebooks.first(where: { $0.id == activeNotebookID })
             ?? notebooks.first
@@ -125,6 +132,9 @@ public final class ScalkSessionStore {
         self.liveActivity = liveActivity
         self.lastPreferences = preferences
         self.linkedSyncFolderName = documentIO.syncFolderName
+        self.lastObservedExternalDismissTimestamp = UserDefaults.standard.double(
+            forKey: ScalkAppConstants.islandUserDismissedKey
+        )
 
         if let preferences {
             let cfg = AppliedEngineConfig(
@@ -160,9 +170,15 @@ public final class ScalkSessionStore {
         self.isSyncingBuffer = false
 
         if !self.bufferText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            self.evaluateBuffer()
+            self.evaluateBuffer(markFreshSessionEval: false)
         } else {
             self.hasEvaluatedCurrentBuffer = true
+        }
+
+        self.liveActivity.onExternalDismiss = { [weak self] in
+            guard let self else { return }
+            self.userDismissedIslandInSession = true
+            self.lastPreferences?.pinDynamicIsland = false
         }
 
         startLazyCatalogLoad()
@@ -359,6 +375,9 @@ public final class ScalkSessionStore {
         bridge.reset()
         setBufferTextInternal("")
         hasEvaluatedCurrentBuffer = true
+        hasFreshValidEvalInSession = false
+        liveActivity.stopAll()
+        lastPreferences?.pinDynamicIsland = false
         persistActiveNotebook()
         armUndoBanner(snapshot: snapshot)
         syncWidgetIfConfigured()
@@ -558,6 +577,8 @@ public final class ScalkSessionStore {
         if result.ok {
             lastResult = result
             lastError = nil
+            hasFreshValidEvalInSession = true
+            userDismissedIslandInSession = false
         } else {
             lastError = result.error ?? "Evaluation error"
         }
@@ -568,7 +589,7 @@ public final class ScalkSessionStore {
 
     /// Read-only full-buffer evaluation preserving existing `TapeEntry` UUIDs by index so SwiftUI
     /// diffing and expanded inline plot cards remain stable during live variable scrubbing.
-    public func evaluateBuffer() {
+    public func evaluateBuffer(markFreshSessionEval: Bool = true) {
         let existingEntries = entries
         let response = bridge.evalBuffer(bufferText)
         let mapped: [TapeEntry] = response.entries.enumerated().map { idx, item in
@@ -597,9 +618,17 @@ public final class ScalkSessionStore {
         if let ans = response.ans, ans.ok {
             lastResult = ans
             lastError = nil
+            if markFreshSessionEval {
+                hasFreshValidEvalInSession = true
+                userDismissedIslandInSession = false
+            }
         } else {
             lastResult = mapped.reversed().compactMap(\.result).first(where: { $0.ok })
             lastError = mapped.reversed().compactMap(\.result).first(where: { !$0.ok })?.error
+            if markFreshSessionEval, lastResult != nil {
+                hasFreshValidEvalInSession = true
+                userDismissedIslandInSession = false
+            }
         }
 
         syncWidgetIfConfigured()
@@ -943,12 +972,97 @@ public final class ScalkSessionStore {
         if liveActivity.isActive {
             liveActivity.stopAll()
             preferences.pinDynamicIsland = false
-            showStatus("Dynamic Island unpinned")
-        } else {
-            let state = buildActivityState(preferences: preferences, palette: palette)
-            liveActivity.startOrUpdate(notebookName: activeNotebook.title, state: state)
-            preferences.pinDynamicIsland = liveActivity.isActive
-            showStatus(liveActivity.isActive ? "Pinned to Dynamic Island" : "Live Activities unavailable")
+            userDismissedIslandInSession = true
+            showStatus("Dynamic Island dismissed")
+            return
+        }
+
+        guard preferences.dynamicIslandMode != .off else {
+            showStatus("Enable Dynamic Island in Settings")
+            return
+        }
+
+        guard let state = buildValidActivityState(
+            preferences: preferences,
+            palette: palette,
+            isAutoSession: false
+        ) else {
+            showStatus("Evaluate an expression first")
+            return
+        }
+
+        userDismissedIslandInSession = false
+        let staleDate = Date().addingTimeInterval(ScalkDynamicIslandMode.manual.staleIntervalSeconds)
+        liveActivity.startOrUpdate(
+            notebookName: activeNotebook.title,
+            state: state,
+            staleDate: staleDate
+        )
+        preferences.pinDynamicIsland = liveActivity.isActive
+        showStatus(liveActivity.isActive ? "Pinned to Dynamic Island" : "Live Activities unavailable")
+    }
+
+    public func handleDynamicIslandModeChanged(preferences: AppPreferences, palette: ScalkPalette) {
+        lastPreferences = preferences
+        lastPalette = palette
+
+        switch preferences.dynamicIslandMode {
+        case .off:
+            liveActivity.stopAll()
+            preferences.pinDynamicIsland = false
+            userDismissedIslandInSession = false
+        case .manual:
+            if liveActivity.isActive,
+               let state = buildValidActivityState(preferences: preferences, palette: palette, isAutoSession: false) {
+                let staleDate = Date().addingTimeInterval(ScalkDynamicIslandMode.manual.staleIntervalSeconds)
+                liveActivity.updateIfActive(state: state, staleDate: staleDate)
+            }
+        case .auto:
+            userDismissedIslandInSession = false
+            if hasFreshValidEvalInSession {
+                syncWidgetAndLiveActivity(preferences: preferences, palette: palette)
+            }
+        }
+    }
+
+    public func handleSceneBecameActive(preferences: AppPreferences) {
+        lastPreferences = preferences
+        let externalTs = UserDefaults.standard.double(forKey: ScalkAppConstants.islandUserDismissedKey)
+        if externalTs > lastObservedExternalDismissTimestamp {
+            lastObservedExternalDismissTimestamp = externalTs
+            userDismissedIslandInSession = true
+            preferences.pinDynamicIsland = false
+        }
+        liveActivity.endIfStale()
+        if !liveActivity.isActive && preferences.pinDynamicIsland {
+            preferences.pinDynamicIsland = false
+        }
+    }
+
+    public func flushLiveActivityIfActive() {
+        widgetSyncTask?.cancel()
+        widgetSyncTask = nil
+        guard let preferences = lastPreferences, let palette = lastPalette else { return }
+
+        if liveActivity.isActive {
+            guard preferences.dynamicIslandMode != .off else {
+                liveActivity.stopAll()
+                preferences.pinDynamicIsland = false
+                return
+            }
+            if let state = buildValidActivityState(
+                preferences: preferences,
+                palette: palette,
+                isAutoSession: preferences.dynamicIslandMode == .auto && !preferences.pinDynamicIsland
+            ) {
+                let interval = (preferences.dynamicIslandMode == .auto && !preferences.pinDynamicIsland)
+                    ? ScalkDynamicIslandMode.auto.staleIntervalSeconds
+                    : ScalkDynamicIslandMode.manual.staleIntervalSeconds
+                liveActivity.updateIfActiveImmediately(
+                    state: state,
+                    staleDate: Date().addingTimeInterval(interval)
+                )
+            }
         }
     }
 
@@ -1043,13 +1157,45 @@ public final class ScalkSessionStore {
         snapshot.saveToAppGroup()
         WidgetCenter.shared.reloadTimelines(ofKind: ScalkAppConstants.widgetKindQuick)
 
-        if liveActivity.isActive || preferences.pinDynamicIsland {
-            let state = buildActivityState(preferences: preferences, palette: palette)
+        let externalTs = UserDefaults.standard.double(forKey: ScalkAppConstants.islandUserDismissedKey)
+        if externalTs > lastObservedExternalDismissTimestamp {
+            lastObservedExternalDismissTimestamp = externalTs
+            userDismissedIslandInSession = true
+            preferences.pinDynamicIsland = false
+        }
+
+        if preferences.dynamicIslandMode == .off {
             if liveActivity.isActive {
-                liveActivity.updateIfActive(state: state)
-            } else if preferences.pinDynamicIsland {
-                liveActivity.startOrUpdate(notebookName: activeNotebook.title, state: state)
+                liveActivity.stopAll()
+                preferences.pinDynamicIsland = false
             }
+            return
+        }
+
+        let isAutoSession = (preferences.dynamicIslandMode == .auto && !preferences.pinDynamicIsland)
+        guard let state = buildValidActivityState(
+            preferences: preferences,
+            palette: palette,
+            isAutoSession: isAutoSession
+        ) else {
+            return
+        }
+
+        let staleInterval = isAutoSession
+            ? ScalkDynamicIslandMode.auto.staleIntervalSeconds
+            : ScalkDynamicIslandMode.manual.staleIntervalSeconds
+        let staleDate = Date().addingTimeInterval(staleInterval)
+
+        if liveActivity.isActive {
+            liveActivity.updateIfActive(state: state, staleDate: staleDate)
+        } else if preferences.dynamicIslandMode == .auto
+                    && hasFreshValidEvalInSession
+                    && !userDismissedIslandInSession {
+            liveActivity.startOrUpdate(
+                notebookName: activeNotebook.title,
+                state: state,
+                staleDate: staleDate
+            )
         }
     }
 
@@ -1319,25 +1465,44 @@ public final class ScalkSessionStore {
         return rebuilt.joined(separator: "\n")
     }
 
-    private func buildActivityState(
+    /// Builds a Live Activity `ContentState` strictly from the last 5 **valid** (`result.ok == true`)
+    /// tape entries so transient syntax/eval errors, empty tapes, or `; ready` never pollute the Island.
+    private func buildValidActivityState(
         preferences: AppPreferences,
-        palette: ScalkPalette
-    ) -> ScalkActivityAttributes.ContentState {
-        let latestEntry = entries.last(where: { !$0.isComment })
-        let expr = latestEntry?.expression ?? "; ready"
-        let res = latestEntry?.result
-        let isErr = (res?.ok == false)
-        let primary = isErr ? (res?.error ?? "Error") : (res?.primary ?? "0")
-        let secondary = Self.formattedWidgetSecondaryPreview(for: res, preferences: preferences)
+        palette: ScalkPalette,
+        isAutoSession: Bool
+    ) -> ScalkActivityAttributes.ContentState? {
+        let validEntries = entries.filter { entry in
+            !entry.isComment && entry.result?.ok == true
+        }
+        guard !validEntries.isEmpty else { return nil }
+
+        let recentWindow = Array(validEntries.suffix(5))
+        let historyItems: [ScalkIslandAnswerItem] = recentWindow.compactMap { entry in
+            guard let res = entry.result, res.ok else { return nil }
+            let secondary = Self.formattedWidgetSecondaryPreview(for: res, preferences: preferences)
+            return ScalkIslandAnswerItem(
+                expression: entry.expression,
+                primaryResult: res.primary,
+                secondaryPreview: secondary
+            )
+        }
+        guard let latest = historyItems.last else { return nil }
 
         return ScalkActivityAttributes.ContentState(
-            expression: expr,
-            primaryResult: primary,
-            secondaryPreview: secondary,
-            accentHex: isErr ? palette.errHex : palette.okHex,
+            expression: latest.expression,
+            primaryResult: latest.primaryResult,
+            secondaryPreview: latest.secondaryPreview,
+            compactText: latest.compactText,
+            alternateCopyLabel: latest.alternateCopyLabel,
+            alternateCopyValue: latest.alternateCopyValue,
+            history: historyItems,
+            selectedIndex: historyItems.count - 1,
+            accentHex: palette.okHex,
             bgHex: palette.bgCanvasHex,
             fgHex: palette.fgPrimaryHex,
-            isError: isErr,
+            isError: false,
+            isAutoSession: isAutoSession,
             updatedAt: Date()
         )
     }

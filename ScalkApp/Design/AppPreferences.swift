@@ -163,6 +163,7 @@ public final class AppPreferences {
         static let formatMode = "scalk.pref.formatMode"
         static let hapticsEnabled = "scalk.pref.hapticsEnabled"
         static let pinDynamicIsland = "scalk.pref.pinDynamicIsland"
+        static let dynamicIslandMode = "scalk.pref.dynamicIslandMode"
         static let showDecimalPreview = "scalk.pref.showDecimalPreview"
         static let showHexPreview = "scalk.pref.showHexPreview"
         static let showOctalPreview = "scalk.pref.showOctalPreview"
@@ -239,6 +240,10 @@ public final class AppPreferences {
 
     public var pinDynamicIsland: Bool {
         didSet { persist(pinDynamicIsland, forKey: Keys.pinDynamicIsland) }
+    }
+
+    public var dynamicIslandMode: ScalkDynamicIslandMode {
+        didSet { persist(dynamicIslandMode.rawValue, forKey: Keys.dynamicIslandMode) }
     }
 
     public var showDecimalPreview: Bool {
@@ -343,6 +348,13 @@ public final class AppPreferences {
             self.pinDynamicIsland = resolvedDefaults.bool(forKey: Keys.pinDynamicIsland)
         } else {
             self.pinDynamicIsland = false
+        }
+
+        if let rawIslandMode = resolvedDefaults.string(forKey: Keys.dynamicIslandMode),
+           let parsedIslandMode = ScalkDynamicIslandMode(rawValue: rawIslandMode) {
+            self.dynamicIslandMode = parsedIslandMode
+        } else {
+            self.dynamicIslandMode = .manual
         }
 
         if resolvedDefaults.object(forKey: Keys.showDecimalPreview) != nil {
@@ -556,6 +568,7 @@ public final class AppPreferences {
         formatMode = 0
         hapticsEnabled = true
         pinDynamicIsland = false
+        dynamicIslandMode = .manual
         showDecimalPreview = true
         showHexPreview = false
         showOctalPreview = false

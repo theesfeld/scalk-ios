@@ -652,6 +652,28 @@ public struct AppearanceSheet: View {
                 Toggle("Tactile Key Haptics", isOn: $preferences.hapticsEnabled)
                     .tint(palette.accent)
                     .padding(.vertical, 10)
+
+                Divider().overlay(palette.borderSubtle)
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("Dynamic Island")
+                        Spacer()
+                        Picker("Dynamic Island", selection: $preferences.dynamicIslandMode) {
+                            ForEach(ScalkDynamicIslandMode.allCases) { mode in
+                                Text(mode.displayName).tag(mode)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .frame(maxWidth: 210)
+                    }
+
+                    Text(preferences.dynamicIslandMode.summaryText)
+                        .font(.caption2)
+                        .foregroundStyle(palette.fgMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.vertical, 10)
             }
             .font(.subheadline)
             .foregroundStyle(palette.fgPrimary)
@@ -664,6 +686,10 @@ public struct AppearanceSheet: View {
             .onChange(of: preferences.angleDeg) { _, _ in store.applyPreferences(preferences) }
             .onChange(of: preferences.formatMode) { _, _ in store.applyPreferences(preferences) }
             .onChange(of: preferences.displayDigits) { _, _ in store.applyPreferences(preferences) }
+            .onChange(of: preferences.dynamicIslandMode) { _, _ in
+                haptics.selectionChanged()
+                store.handleDynamicIslandModeChanged(preferences: preferences, palette: palette)
+            }
         }
     }
 
