@@ -123,7 +123,7 @@ public final class ScalkSessionStore {
     @ObservationIgnored private var isUpdatingInputTextInternally = false
 
     public var isLiveActivityPinned: Bool {
-        liveActivity.isActive
+        liveActivity.isActive && (lastPreferences?.pinDynamicIsland == true)
     }
 
     public var isLiveActivitySupported: Bool {
@@ -1282,11 +1282,11 @@ public final class ScalkSessionStore {
         lastPreferences = preferences
         lastPalette = palette
 
-        if liveActivity.isActive {
+        if liveActivity.isActive && preferences.pinDynamicIsland {
             liveActivity.stopAll()
             preferences.pinDynamicIsland = false
             userDismissedIslandInSession = true
-            showStatus("Dynamic Island dismissed")
+            showStatus("Dynamic Island unpinned")
             return
         }
 
@@ -1325,16 +1325,16 @@ public final class ScalkSessionStore {
             preferences.pinDynamicIsland = false
             userDismissedIslandInSession = false
         case .manual:
-            if liveActivity.isActive,
-               let state = buildValidActivityState(preferences: preferences, palette: palette, isAutoSession: false) {
+            if liveActivity.isActive && !preferences.pinDynamicIsland {
+                liveActivity.stopAll()
+            } else if liveActivity.isActive,
+                      let state = buildValidActivityState(preferences: preferences, palette: palette, isAutoSession: false) {
                 let staleDate = Date().addingTimeInterval(ScalkDynamicIslandMode.manual.staleIntervalSeconds)
-                liveActivity.updateIfActive(state: state, staleDate: staleDate)
+                liveActivity.updateIfActiveImmediately(state: state, staleDate: staleDate)
             }
         case .auto:
             userDismissedIslandInSession = false
-            if hasFreshValidEvalInSession {
-                syncWidgetAndLiveActivity(preferences: preferences, palette: palette)
-            }
+            syncLiveActivityNow(preferences: preferences, palette: palette, forBackgroundTransition: false)
         }
     }
 
@@ -1344,12 +1344,16 @@ public final class ScalkSessionStore {
         let externalTs = UserDefaults.standard.double(forKey: ScalkAppConstants.islandUserDismissedKey)
         if externalTs > lastObservedExternalDismissTimestamp {
             lastObservedExternalDismissTimestamp = externalTs
-            userDismissedIslandInSession = true
             preferences.pinDynamicIsland = false
         }
+        // Returning to scalk starts a fresh foreground visit so Auto mode arms cleanly for the next app switch.
+        userDismissedIslandInSession = false
         liveActivity.endIfStale()
         if !liveActivity.isActive && preferences.pinDynamicIsland {
             preferences.pinDynamicIsland = false
+        }
+        if let palette = lastPalette {
+            syncLiveActivityNow(preferences: preferences, palette: palette, forBackgroundTransition: false)
         }
     }
 
@@ -1367,37 +1371,24 @@ public final class ScalkSessionStore {
         widgetSyncTask = nil
         guard let preferences = lastPreferences, let palette = lastPalette else { return }
 
-        if liveActivity.isActive {
-            guard preferences.dynamicIslandMode != .off else {
-                liveActivity.stopAll()
-                preferences.pinDynamicIsland = false
-                return
-            }
-            if let state = buildValidActivityState(
-                preferences: preferences,
-                palette: palette,
-                isAutoSession: preferences.dynamicIslandMode == .auto && !preferences.pinDynamicIsland
-            ) {
-                let interval = (preferences.dynamicIslandMode == .auto && !preferences.pinDynamicIsland)
-                    ? ScalkDynamicIslandMode.auto.staleIntervalSeconds
-                    : ScalkDynamicIslandMode.manual.staleIntervalSeconds
-                liveActivity.updateIfActiveImmediately(
-                    state: state,
-                    staleDate: Date().addingTimeInterval(interval)
-                )
-            }
-        }
+        // Ensure widget snapshot + Live Activity are flushed synchronously before iOS suspends.
+        persistWidgetSnapshot(preferences: preferences, palette: palette)
+        syncLiveActivityNow(preferences: preferences, palette: palette, forBackgroundTransition: true)
     }
 
     public func syncWidgetAndLiveActivity(preferences: AppPreferences, palette: ScalkPalette) {
         lastPreferences = preferences
         lastPalette = palette
 
+        // Start/update Dynamic Island synchronously in foreground (ZERO 180ms debounce race!)
+        // so swiping away immediately after tapping `=` always surfaces the answer in Dynamic Island.
+        syncLiveActivityNow(preferences: preferences, palette: palette, forBackgroundTransition: false)
+
         widgetSyncTask?.cancel()
         widgetSyncTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(180))
             guard !Task.isCancelled, let self else { return }
-            self.performWidgetAndLiveActivitySync(preferences: preferences, palette: palette)
+            self.persistWidgetSnapshot(preferences: preferences, palette: palette)
         }
     }
 
@@ -1447,7 +1438,7 @@ public final class ScalkSessionStore {
         return nil
     }
 
-    private func performWidgetAndLiveActivitySync(preferences: AppPreferences, palette: ScalkPalette) {
+    private func persistWidgetSnapshot(preferences: AppPreferences, palette: ScalkPalette) {
         let latestEntry = entries.last(where: { !$0.isComment })
         let expr = latestEntry?.expression ?? "; ready"
         let res = latestEntry?.result
@@ -1479,7 +1470,13 @@ public final class ScalkSessionStore {
         )
         snapshot.saveToAppGroup()
         WidgetCenter.shared.reloadTimelines(ofKind: ScalkAppConstants.widgetKindQuick)
+    }
 
+    private func syncLiveActivityNow(
+        preferences: AppPreferences,
+        palette: ScalkPalette,
+        forBackgroundTransition: Bool
+    ) {
         let externalTs = UserDefaults.standard.double(forKey: ScalkAppConstants.islandUserDismissedKey)
         if externalTs > lastObservedExternalDismissTimestamp {
             lastObservedExternalDismissTimestamp = externalTs
@@ -1501,19 +1498,28 @@ public final class ScalkSessionStore {
             palette: palette,
             isAutoSession: isAutoSession
         ) else {
+            if liveActivity.isActive {
+                liveActivity.stopAll()
+                preferences.pinDynamicIsland = false
+            }
             return
         }
 
-        let staleInterval = isAutoSession
-            ? ScalkDynamicIslandMode.auto.staleIntervalSeconds
-            : ScalkDynamicIslandMode.manual.staleIntervalSeconds
+        // While foregrounded in Auto mode, keep staleDate 1h ahead so the activity never goes stale
+        // while the user reads the tape; start the crisp 15s countdown the moment they switch apps.
+        let staleInterval: TimeInterval
+        if !isAutoSession {
+            staleInterval = ScalkDynamicIslandMode.manual.staleIntervalSeconds
+        } else if forBackgroundTransition {
+            staleInterval = ScalkDynamicIslandMode.auto.staleIntervalSeconds
+        } else {
+            staleInterval = 60 * 60
+        }
         let staleDate = Date().addingTimeInterval(staleInterval)
 
         if liveActivity.isActive {
-            liveActivity.updateIfActive(state: state, staleDate: staleDate)
-        } else if preferences.dynamicIslandMode == .auto
-                    && hasFreshValidEvalInSession
-                    && !userDismissedIslandInSession {
+            liveActivity.updateIfActiveImmediately(state: state, staleDate: staleDate)
+        } else if preferences.dynamicIslandMode == .auto && !userDismissedIslandInSession {
             liveActivity.startOrUpdate(
                 notebookName: activeNotebook.title,
                 state: state,

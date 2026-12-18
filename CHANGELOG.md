@@ -3,6 +3,11 @@
 All notable changes to `scalk-ios` are documented here.
 Format: [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/) · [SemVer 2.0.0](https://semver.org/).
 
+## [1.1.1] - 2026-12-18
+
+### Fixed
+- **Dynamic Island Auto-Show on App Switch**: Eliminated the 180ms debounce race that cancelled `Activity.request()` when swiping away immediately after `=`, started the 15-second stale/fade countdown at app-switch time instead of eval time, preserved manual Pin override when an Auto session is already armed, and migrated legacy Build 16 `"manual"` installs to `.auto` default.
+
 ## [1.1.0] - 2026-12-18
 
 ### Added
