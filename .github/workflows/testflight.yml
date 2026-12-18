@@ -204,14 +204,19 @@ jobs:
             echo "--- Xcode Distribution Failure Diagnostics ---" >&2
             DIST_LOG_DIR="$(ls -td "${TMPDIR:-/tmp}"/ScalkApp_*.xcdistributionlogs 2>/dev/null | head -n 1 || true)"
             if [ -n "$DIST_LOG_DIR" ] && [ -d "$DIST_LOG_DIR" ]; then
-              for LOGF in "$DIST_LOG_DIR/IDEDistribution.critical.log" "$DIST_LOG_DIR/IDEDistribution.standard.log" "$DIST_LOG_DIR/IDEDistribution.verbose.log"; do
-                if [ -f "$LOGF" ]; then
-                  echo "=== $(basename "$LOGF") ===" >&2
-                  grep -iE "Authentication failed|HTTP|statusCode|resultCode|userString|resultString|NSLocalized|DVTDeveloper|AppStoreConnect|Team|certificate|profile|forbidden|unauthorized|401|403|404|409|422|error|errors" "$LOGF" \
-                    | grep -ivE "Authorization:|Bearer |BEGIN PRIVATE KEY|x-apple-gs-token|IDEDistributionContext:" \
-                    | tail -n 100 >&2 || true
+              VLOG="$DIST_LOG_DIR/IDEDistribution.verbose.log"
+              if [ -f "$VLOG" ]; then
+                echo "=== Team ID membership check ===" >&2
+                if grep -A 5 "App Store Connect team IDs for account" "$VLOG" | grep -Fq "$CLEAN_TEAM"; then
+                  echo "TEAM_ID_IN_API_KEY_TEAMS=yes" >&2
+                else
+                  echo "TEAM_ID_IN_API_KEY_TEAMS=no (APPLE_TEAM_ID does NOT match the Team ID(s) owned by this App Store Connect API key!)" >&2
                 fi
-              done
+                echo "=== Exact Apple auth / provisioning error context ===" >&2
+                grep -n -C 3 -iE "Authentication failed|statusCode|resultCode|resultString|userString|UnderlyingErrors|DVTPortal|DVTAppStoreConnect|401|403|CloudManaged|DistributionCertificate|forbidden|unauthorized|not authorized|missing" "$VLOG" \
+                  | grep -ivE "Authorization:|Bearer |BEGIN PRIVATE KEY|x-apple-gs-token|IDEDistributionContext:" \
+                  | head -n 120 >&2 || true
+              fi
             fi
             exit "$EXPORT_RC"
           fi
