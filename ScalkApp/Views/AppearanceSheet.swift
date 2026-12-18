@@ -2,24 +2,68 @@
 // 🄯 COPYLEFT 2027 william@theesfeld.net — scalk for iOS & iPadOS
 
 import SwiftUI
+import UniformTypeIdentifiers
 
-/// Complete Appearance, Theme, Output Accent (with live WCAG badge), Typography, Engine,
-/// Haptics, and File Import/Export sheet.
+/// Complete Appearance, Theme, Output Accent (with live WCAG badge), Typography, Engine & Haptics,
+/// Long-Press Key Macros, and iCloud Drive Folder Sync sheet.
 public struct AppearanceSheet: View {
     @Bindable var store: ScalkSessionStore
     @Bindable var preferences: AppPreferences
     let haptics: HapticsEngine
     let palette: ScalkPalette
-    let onImportFile: @MainActor () -> Void
-    let onExportFormat: @MainActor (ScalkExportFormat) -> Void
+    let onImportFile: (@MainActor () -> Void)?
+    let onExportFormat: (@MainActor (ScalkExportFormat) -> Void)?
 
     @Environment(\.dismiss) private var dismiss
     @State private var customHexDraft: String = ""
+    @State private var showSyncFolderPicker = false
+    @State private var syncErrorMessage: String?
+
+    public init(
+        store: ScalkSessionStore,
+        preferences: AppPreferences,
+        haptics: HapticsEngine,
+        palette: ScalkPalette,
+        onImportFile: (@MainActor () -> Void)? = nil,
+        onExportFormat: (@MainActor (ScalkExportFormat) -> Void)? = nil
+    ) {
+        self._store = Bindable(wrappedValue: store)
+        self._preferences = Bindable(wrappedValue: preferences)
+        self.haptics = haptics
+        self.palette = palette
+        self.onImportFile = onImportFile
+        self.onExportFormat = onExportFormat
+    }
+
+    private struct MacroKeySpec: Identifiable, Sendable {
+        let id: String
+        let keyLabel: String
+        let defaultSnippet: String
+        let description: String
+    }
+
+    private static let macroSpecs: [MacroKeySpec] = [
+        MacroKeySpec(id: "^", keyLabel: "^", defaultSnippet: "sqrt ", description: "Power key hold"),
+        MacroKeySpec(id: "*", keyLabel: "×", defaultSnippet: "pi ", description: "Multiply key hold"),
+        MacroKeySpec(id: "-", keyLabel: "−", defaultSnippet: "+- ", description: "Subtract key hold"),
+        MacroKeySpec(id: "/", keyLabel: "÷", defaultSnippet: "mod ", description: "Divide key hold"),
+        MacroKeySpec(id: "()", keyLabel: "( )", defaultSnippet: "[ ]", description: "Parens key hold"),
+        MacroKeySpec(id: "0", keyLabel: "0", defaultSnippet: "10^", description: "Zero key hold"),
+    ]
 
     private let themeColumns = [
         GridItem(.flexible(), spacing: 10),
         GridItem(.flexible(), spacing: 10),
     ]
+
+    private var hasAnyCustomMacro: Bool {
+        Self.macroSpecs.contains { spec in
+            if let value = preferences.macro(for: spec.id), !value.isEmpty {
+                return true
+            }
+            return false
+        }
+    }
 
     public var body: some View {
         NavigationStack {
@@ -30,7 +74,8 @@ public struct AppearanceSheet: View {
                     outputColorSection
                     typographySection
                     engineAndHapticsSection
-                    filesImportExportSection
+                    longPressMacrosSection
+                    iCloudSyncSection
                     aboutCopyleftFooter
                 }
                 .padding(16)
@@ -43,6 +88,37 @@ public struct AppearanceSheet: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }
                 }
+            }
+            .fileImporter(
+                isPresented: $showSyncFolderPicker,
+                allowedContentTypes: [.folder],
+                allowsMultipleSelection: false
+            ) { result in
+                switch result {
+                case .success(let urls):
+                    guard let url = urls.first else { return }
+                    do {
+                        try store.linkSyncFolder(url: url)
+                        haptics.evalSuccess()
+                    } catch {
+                        haptics.evalError()
+                        syncErrorMessage = error.localizedDescription
+                    }
+                case .failure(let error):
+                    haptics.evalError()
+                    syncErrorMessage = error.localizedDescription
+                }
+            }
+            .alert(
+                "Folder Sync Error",
+                isPresented: Binding(
+                    get: { syncErrorMessage != nil },
+                    set: { if !$0 { syncErrorMessage = nil } }
+                )
+            ) {
+                Button("OK", role: .cancel) { syncErrorMessage = nil }
+            } message: {
+                Text(syncErrorMessage ?? "")
             }
         }
         .onAppear {
@@ -99,7 +175,6 @@ public struct AppearanceSheet: View {
                         preferences.theme = theme
                     } label: {
                         HStack(spacing: 10) {
-                            // Swatch tile
                             ZStack {
                                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                                     .fill(Color(scalkHex: theme.previewBgHex))
@@ -155,7 +230,6 @@ public struct AppearanceSheet: View {
             HStack {
                 sectionHeader("OUTPUT COLOR")
                 Spacer()
-                // Live WCAG contrast ratio badge
                 HStack(spacing: 5) {
                     Circle()
                         .fill(palette.ok)
@@ -171,7 +245,6 @@ public struct AppearanceSheet: View {
                 )
             }
 
-            // 8 circular swatches
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 12) {
                     ForEach(OutputAccentID.allCases) { accent in
@@ -210,7 +283,6 @@ public struct AppearanceSheet: View {
                 .padding(.vertical, 4)
             }
 
-            // Custom #RRGGBB field
             HStack(spacing: 10) {
                 TextField("Custom #RRGGBB (e.g. #8CE6A8)", text: $customHexDraft)
                     .autocorrectionDisabled()
@@ -261,7 +333,6 @@ public struct AppearanceSheet: View {
             sectionHeader("TYPOGRAPHY")
 
             VStack(spacing: 12) {
-                // Font family picker pills
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         ForEach(ScalkFontChoice.presets) { choice in
@@ -291,7 +362,6 @@ public struct AppearanceSheet: View {
                     }
                 }
 
-                // Font size slider (12...24 pt)
                 HStack(spacing: 12) {
                     Text("Size")
                         .font(.subheadline)
@@ -360,6 +430,19 @@ public struct AppearanceSheet: View {
 
                 Divider().overlay(palette.borderSubtle)
 
+                Toggle(isOn: $preferences.showGhostPreview) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Live As-You-Type Preview")
+                        Text("Show faint answer inside the λ input bar while typing")
+                            .font(.caption2)
+                            .foregroundStyle(palette.fgMuted)
+                    }
+                }
+                .tint(palette.accent)
+                .padding(.vertical, 10)
+
+                Divider().overlay(palette.borderSubtle)
+
                 Toggle(isOn: $preferences.showBaseConversions) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Hex / Octal / Binary Previews")
@@ -391,82 +474,251 @@ public struct AppearanceSheet: View {
         }
     }
 
-    // MARK: - File Import & Export (.scalk, .md, .json, .csv)
+    // MARK: - Long-Press Key Macros
 
-    private var filesImportExportSection: some View {
+    private var longPressMacrosSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            sectionHeader("NOTEBOOK FILES & EXPORT")
-
-            VStack(spacing: 10) {
-                Button {
-                    haptics.utilityTap()
-                    let triggerImport = onImportFile
-                    dismiss()
-                    Task { @MainActor in
-                        try? await Task.sleep(for: .milliseconds(250))
-                        triggerImport()
+            HStack {
+                sectionHeader("LONG-PRESS KEY MACROS")
+                Spacer()
+                if hasAnyCustomMacro {
+                    Button("Reset All") {
+                        haptics.utilityTap()
+                        preferences.resetKeyMacros()
                     }
-                } label: {
-                    HStack {
-                        Image(systemName: "square.and.arrow.down")
-                            .foregroundStyle(palette.accent)
-                        Text("Import Notebook (.scalk, .txt, .md)")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(palette.fgPrimary)
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.caption)
-                            .foregroundStyle(palette.fgMuted)
-                    }
-                    .padding(14)
-                    .frame(minHeight: 48)
-                    .background(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .fill(palette.bgSurface.opacity(0.85))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .strokeBorder(palette.borderSubtle, lineWidth: 1)
-                    )
-                    .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(palette.warn)
                 }
-                .buttonStyle(SettingsTapButtonStyle())
+            }
 
-                HStack(spacing: 8) {
-                    ForEach(ScalkExportFormat.allCases) { format in
-                        Button {
-                            haptics.utilityTap()
-                            let triggerExport = onExportFormat
-                            dismiss()
-                            Task { @MainActor in
-                                try? await Task.sleep(for: .milliseconds(250))
-                                triggerExport(format)
-                            }
-                        } label: {
-                            VStack(spacing: 3) {
-                                Image(systemName: "square.and.arrow.up")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(palette.ok)
-                                Text(".\(format.fileExtension)")
-                                    .scalkMonoFont(preferences.fontChoice, size: 12, weight: .bold, relativeTo: .caption2)
-                                    .foregroundStyle(palette.fgPrimary)
-                            }
-                            .frame(maxWidth: .infinity, minHeight: 48)
-                            .padding(.vertical, 8)
+            VStack(spacing: 0) {
+                ForEach(Array(Self.macroSpecs.enumerated()), id: \.element.id) { idx, spec in
+                    let currentValue = preferences.macro(for: spec.id) ?? ""
+                    let hasOverride = !currentValue.isEmpty
+
+                    HStack(spacing: 10) {
+                        Text(spec.keyLabel)
+                            .scalkMonoFont(preferences.fontChoice, size: 14, weight: .bold, relativeTo: .callout)
+                            .foregroundStyle(hasOverride ? palette.accent : palette.fgPrimary)
+                            .frame(width: 36, height: 32)
                             .background(
-                                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                    .fill(palette.ok.opacity(0.12))
+                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    .fill(hasOverride ? palette.accent.opacity(0.18) : palette.bgActiveLine.opacity(0.7))
                             )
                             .overlay(
-                                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                    .strokeBorder(palette.ok.opacity(0.35), lineWidth: 1)
+                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    .strokeBorder(hasOverride ? palette.accent.opacity(0.5) : palette.borderSubtle, lineWidth: 1)
                             )
-                            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+                        TextField(
+                            "Default: \(spec.defaultSnippet)",
+                            text: Binding(
+                                get: { preferences.macro(for: spec.id) ?? "" },
+                                set: { newValue in
+                                    preferences.setMacro(newValue.isEmpty ? nil : newValue, for: spec.id)
+                                }
+                            )
+                        )
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .scalkMonoFont(preferences.fontChoice, size: 13.5, relativeTo: .callout)
+                        .foregroundStyle(palette.fgPrimary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(palette.bgCanvas.opacity(0.55))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(palette.borderSubtle.opacity(0.8), lineWidth: 1)
+                        )
+                        .accessibilityLabel("\(spec.description) macro")
+
+                        if hasOverride {
+                            Button {
+                                haptics.utilityTap()
+                                preferences.setMacro(nil, for: spec.id)
+                            } label: {
+                                Text("Reset")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(palette.warn)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 6)
+                                    .background(
+                                        Capsule().fill(palette.warn.opacity(0.14))
+                                    )
+                                    .contentShape(Capsule())
+                            }
+                            .buttonStyle(SettingsTapButtonStyle())
+                            .accessibilityLabel("Reset \(spec.keyLabel) macro to default")
                         }
-                        .buttonStyle(SettingsTapButtonStyle())
+                    }
+                    .padding(.vertical, 9)
+
+                    if idx < Self.macroSpecs.count - 1 {
+                        Divider().overlay(palette.borderSubtle)
                     }
                 }
             }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 4)
+            .background(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(palette.bgSurface.opacity(0.6))
+            )
+
+            Text("Leave blank to keep the built-in alternate. Example: bind 0 to \"cv fpm m/s\" or a custom function.")
+                .font(.caption2)
+                .foregroundStyle(palette.fgMuted)
+                .padding(.horizontal, 2)
+        }
+    }
+
+    // MARK: - iCloud Drive Folder Sync
+
+    private var iCloudSyncSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            sectionHeader("ICLOUD DRIVE FOLDER SYNC")
+
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 10) {
+                    Image(systemName: store.linkedSyncFolderName != nil ? "icloud.fill" : "folder.badge.plus")
+                        .font(.title3)
+                        .foregroundStyle(store.linkedSyncFolderName != nil ? palette.ok : palette.accent)
+                        .frame(width: 28)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        if let folderName = store.linkedSyncFolderName {
+                            Text(folderName)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(palette.fgPrimary)
+                                .lineLimit(1)
+                            if let syncedAt = store.lastSyncDate {
+                                Text("Synced \(syncedAt, style: .relative) ago")
+                                    .font(.caption2)
+                                    .foregroundStyle(palette.ok)
+                            } else {
+                                Text("Syncing plain-text .scalk notebooks")
+                                    .font(.caption2)
+                                    .foregroundStyle(palette.ok)
+                            }
+                        } else {
+                            Text("Not Linked")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(palette.fgPrimary)
+                            Text("Link an iCloud Drive or Files folder to sync .scalk notebooks across iPhone, iPad, and desktop.")
+                                .font(.caption2)
+                                .foregroundStyle(palette.fgMuted)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+
+                if store.linkedSyncFolderName != nil {
+                    HStack(spacing: 10) {
+                        Button {
+                            haptics.utilityTap()
+                            store.syncLinkedFolder()
+                        } label: {
+                            Label("Sync Now", systemImage: "arrow.triangle.2.circlepath")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(palette.ok)
+                                .frame(maxWidth: .infinity, minHeight: 40)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .fill(palette.ok.opacity(0.15))
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .strokeBorder(palette.ok.opacity(0.38), lineWidth: 1)
+                                )
+                                .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                        .buttonStyle(SettingsTapButtonStyle())
+
+                        Button {
+                            haptics.utilityTap()
+                            showSyncFolderPicker = true
+                        } label: {
+                            Text("Change")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(palette.fgPrimary)
+                                .padding(.horizontal, 14)
+                                .frame(minHeight: 40)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .fill(palette.bgActiveLine.opacity(0.7))
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .strokeBorder(palette.borderSubtle, lineWidth: 1)
+                                )
+                                .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                        .buttonStyle(SettingsTapButtonStyle())
+
+                        Button(role: .destructive) {
+                            haptics.destructiveTap()
+                            store.unlinkSyncFolder()
+                        } label: {
+                            Text("Unlink")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(palette.err)
+                                .padding(.horizontal, 14)
+                                .frame(minHeight: 40)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .fill(palette.err.opacity(0.14))
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .strokeBorder(palette.err.opacity(0.35), lineWidth: 1)
+                                )
+                                .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                        .buttonStyle(SettingsTapButtonStyle())
+                    }
+                } else {
+                    Button {
+                        haptics.utilityTap()
+                        showSyncFolderPicker = true
+                    } label: {
+                        HStack {
+                            Image(systemName: "icloud.and.arrow.up")
+                                .foregroundStyle(palette.accent)
+                            Text("Link iCloud Drive Folder…")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(palette.fgPrimary)
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption)
+                                .foregroundStyle(palette.fgMuted)
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 44)
+                        .background(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .fill(palette.accent.opacity(0.14))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(palette.accent.opacity(0.36), lineWidth: 1)
+                        )
+                        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    .buttonStyle(SettingsTapButtonStyle())
+                }
+            }
+            .padding(14)
+            .background(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(palette.bgSurface.opacity(0.6))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(palette.borderSubtle, lineWidth: 1)
+            )
         }
     }
 

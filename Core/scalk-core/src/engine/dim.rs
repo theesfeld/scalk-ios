@@ -22,6 +22,8 @@ pub enum UnitTag {
     SolidAngle,
     TempAbs,
     TempDelta,
+    PowerDbm,
+    FuelConsumption,
 }
 
 pub const DIM_NAMES: [&str; 8] = ["L", "M", "T", "I", "Θ", "N", "J", "B"];

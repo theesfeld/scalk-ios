@@ -34,8 +34,9 @@ fi
 printf '==> Ensuring Rust targets (%s, %s)...\n' "$IOS_TARGET" "$SIM_TARGET"
 rustup target add "$IOS_TARGET" "$SIM_TARGET"
 
-printf '==> Setting iOS minimum deployment target (26.0)...\n'
+printf '==> Setting iOS minimum deployment target (26.0) and stripping debuginfo...\n'
 export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-26.0}"
+export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C debuginfo=0"
 
 printf '==> Building %s (release)...\n' "$IOS_TARGET"
 cargo build --manifest-path "$CRATE_DIR/Cargo.toml" --release --target "$IOS_TARGET"
@@ -60,6 +61,10 @@ if [ ! -f "$INCLUDE_DIR/scalk_core.h" ] || [ ! -f "$INCLUDE_DIR/module.modulemap
     printf 'error: missing C headers or module.modulemap in %s\n' "$INCLUDE_DIR" >&2
     exit 1
 fi
+
+printf '==> Stripping debug and local symbols from static libraries...\n'
+strip -S -x "$IOS_LIB"
+strip -S -x "$SIM_LIB"
 
 printf '==> Packaging %s...\n' "$OUT_XCFRAMEWORK"
 rm -rf "$OUT_XCFRAMEWORK"

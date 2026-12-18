@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// 🄯 COPYLEFT 2027 william@theesfeld.net — scalk for iOS & iPadOS
+
+import AppIntents
 import SwiftUI
 import WidgetKit
 
@@ -18,8 +22,8 @@ struct ScalkQuickProvider: TimelineProvider {
 
     func getTimeline(in context: Context, completion: @escaping (Timeline<ScalkQuickEntry>) -> Void) {
         let snapshot = ScalkWidgetSnapshot.loadFromAppGroup()
-        let entry = ScalkQuickEntry(date: snapshot.updatedAt, snapshot: snapshot)
-        completion(Timeline(entries: [entry], policy: .atEnd))
+        let entry = ScalkQuickEntry(date: Date(), snapshot: snapshot)
+        completion(Timeline(entries: [entry], policy: .never))
     }
 }
 
@@ -42,21 +46,18 @@ struct ScalkQuickWidgetView: View {
     }
 
     var body: some View {
-        Group {
-            switch family {
-            case .systemSmall:
-                smallView
-            case .systemMedium:
-                mediumView
-            case .accessoryRectangular:
-                accessoryRectangularView
-            case .accessoryCircular:
-                accessoryCircularView
-            default:
-                smallView
-            }
+        switch family {
+        case .systemSmall:
+            smallView
+        case .systemMedium:
+            mediumView
+        case .accessoryRectangular:
+            accessoryRectangularView
+        case .accessoryCircular:
+            accessoryCircularView
+        default:
+            smallView
         }
-        .widgetURL(ScalkAppConstants.openURL)
     }
 
     private var smallView: some View {
@@ -98,6 +99,7 @@ struct ScalkQuickWidgetView: View {
         .containerBackground(for: .widget) {
             bgColor
         }
+        .widgetURL(ScalkAppConstants.openURL)
     }
 
     private var mediumView: some View {
@@ -131,7 +133,7 @@ struct ScalkQuickWidgetView: View {
                 .foregroundStyle(fgColor.opacity(0.85))
                 .lineLimit(1)
 
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
+            HStack(alignment: .center, spacing: 8) {
                 Text("; =>")
                     .font(.system(.callout, design: .monospaced))
                     .foregroundStyle(fgColor.opacity(0.45))
@@ -140,7 +142,17 @@ struct ScalkQuickWidgetView: View {
                     .foregroundStyle(accentColor)
                     .lineLimit(1)
                     .minimumScaleFactor(0.6)
-                Spacer(minLength: 0)
+                Spacer(minLength: 4)
+                Button(intent: CopyLatestResultIntent()) {
+                    Label("Copy", systemImage: "doc.on.doc")
+                        .font(.system(.caption2, design: .monospaced).weight(.semibold))
+                        .foregroundStyle(accentColor)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(accentColor.opacity(0.14), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .invalidatableContent()
             }
 
             if let secondary = entry.snapshot.secondaryPreview, !secondary.isEmpty {
@@ -154,6 +166,7 @@ struct ScalkQuickWidgetView: View {
         .containerBackground(for: .widget) {
             bgColor
         }
+        .widgetURL(ScalkAppConstants.openURL)
     }
 
     private var accessoryRectangularView: some View {
@@ -183,6 +196,7 @@ struct ScalkQuickWidgetView: View {
         .containerBackground(for: .widget) {
             Color.clear
         }
+        .widgetURL(ScalkAppConstants.openURL)
     }
 
     private var accessoryCircularView: some View {
@@ -201,6 +215,7 @@ struct ScalkQuickWidgetView: View {
         .containerBackground(for: .widget) {
             Color.clear
         }
+        .widgetURL(ScalkAppConstants.openURL)
     }
 }
 

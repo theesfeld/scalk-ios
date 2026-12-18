@@ -242,6 +242,39 @@ public struct ScalkCatalog: Codable, Sendable, Hashable {
     }
 }
 
+public struct ScalkUserBinding: Identifiable, Codable, Sendable, Hashable {
+    public var id: String { "\(kind):\(name)" }
+    public let name: String
+    public let kind: String
+    public let signature: String
+    public let preview: String
+
+    public var isFunction: Bool {
+        kind == "function"
+    }
+
+    public init(
+        name: String,
+        kind: String,
+        signature: String,
+        preview: String
+    ) {
+        self.name = name
+        self.kind = kind
+        self.signature = signature
+        self.preview = preview
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedName = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        self.name = decodedName
+        self.kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? "variable"
+        self.signature = try c.decodeIfPresent(String.self, forKey: .signature) ?? decodedName
+        self.preview = try c.decodeIfPresent(String.self, forKey: .preview) ?? ""
+    }
+}
+
 public struct ScalkToggleCommentResult: Codable, Sendable, Hashable {
     public let text: String
     public let cursorByte: Int
@@ -281,6 +314,7 @@ public struct ScalkToggleCommentResult: Codable, Sendable, Hashable {
 /// Lock-protected, `Sendable` wrapper over the pure-Rust `scalk-core` C ABI (`ScalkCore.xcframework`).
 public final class ScalkBridge: @unchecked Sendable {
     private let lock = NSLock()
+    private let decoder = JSONDecoder()
     private var engine: OpaquePointer?
 
     public init() {
@@ -320,17 +354,68 @@ public final class ScalkBridge: @unchecked Sendable {
     }
 
     public func eval(_ expr: String) -> ScalkEvalResult {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let engine else {
+        let jsonString: String?
+        let engineMissing: Bool
+        do {
+            lock.lock()
+            defer { lock.unlock() }
+            if let engine {
+                engineMissing = false
+                if let raw = expr.withCString({ scalk_eval_json(engine, $0) }) {
+                    jsonString = Self.consumeCString(raw)
+                } else {
+                    jsonString = nil
+                }
+            } else {
+                engineMissing = true
+                jsonString = nil
+            }
+        }
+        if engineMissing {
             return .failure("Engine unavailable", kind: "eval")
         }
-        guard let raw = expr.withCString({ scalk_eval_json(engine, $0) }) else {
+        guard let jsonString else {
             return .failure("Null response from scalk core", kind: "eval")
         }
-        let jsonString = Self.consumeCString(raw)
         guard let data = jsonString.data(using: .utf8),
-              let decoded = try? JSONDecoder().decode(ScalkEvalResult.self, from: data)
+              let decoded = try? decoder.decode(ScalkEvalResult.self, from: data)
+        else {
+            return .failure("Malformed JSON response from scalk core", kind: "io")
+        }
+        return decoded
+    }
+
+    /// Evaluates an expression in a non-mutating read-only overlay frame for live as-you-type previews.
+    public func evalPreview(_ expr: String) -> ScalkEvalResult {
+        let trimmed = expr.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return .failure("Empty expression", kind: "syntax")
+        }
+        let jsonString: String?
+        let engineMissing: Bool
+        do {
+            lock.lock()
+            defer { lock.unlock() }
+            if let engine {
+                engineMissing = false
+                if let raw = trimmed.withCString({ scalk_eval_preview_json(engine, $0) }) {
+                    jsonString = Self.consumeCString(raw)
+                } else {
+                    jsonString = nil
+                }
+            } else {
+                engineMissing = true
+                jsonString = nil
+            }
+        }
+        if engineMissing {
+            return .failure("Engine unavailable", kind: "eval")
+        }
+        guard let jsonString else {
+            return .failure("Null response from scalk core", kind: "eval")
+        }
+        guard let data = jsonString.data(using: .utf8),
+              let decoded = try? decoder.decode(ScalkEvalResult.self, from: data)
         else {
             return .failure("Malformed JSON response from scalk core", kind: "io")
         }
@@ -338,21 +423,135 @@ public final class ScalkBridge: @unchecked Sendable {
     }
 
     public func evalBuffer(_ buffer: String) -> ScalkBufferEvalResponse {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let engine else {
-            return ScalkBufferEvalResponse(ok: false, entries: [], ans: nil)
+        let jsonString: String?
+        do {
+            lock.lock()
+            defer { lock.unlock() }
+            if let engine,
+               let raw = buffer.withCString({ scalk_eval_buffer_json(engine, $0) }) {
+                jsonString = Self.consumeCString(raw)
+            } else {
+                jsonString = nil
+            }
         }
-        guard let raw = buffer.withCString({ scalk_eval_buffer_json(engine, $0) }) else {
-            return ScalkBufferEvalResponse(ok: false, entries: [], ans: nil)
-        }
-        let jsonString = Self.consumeCString(raw)
-        guard let data = jsonString.data(using: .utf8),
-              let decoded = try? JSONDecoder().decode(ScalkBufferEvalResponse.self, from: data)
+        guard let jsonString,
+              let data = jsonString.data(using: .utf8),
+              let decoded = try? decoder.decode(ScalkBufferEvalResponse.self, from: data)
         else {
             return ScalkBufferEvalResponse(ok: false, entries: [], ans: nil)
         }
         return decoded
+    }
+
+    /// Lists user-defined functions and variables currently bound in the session environment.
+    public func userBindings() -> [ScalkUserBinding] {
+        let jsonString: String?
+        do {
+            lock.lock()
+            defer { lock.unlock() }
+            if let engine,
+               let raw = scalk_list_user_bindings_json(engine) {
+                jsonString = Self.consumeCString(raw)
+            } else {
+                jsonString = nil
+            }
+        }
+        guard let jsonString,
+              let data = jsonString.data(using: .utf8),
+              let decoded = try? decoder.decode([ScalkUserBinding].self, from: data)
+        else {
+            return []
+        }
+        return decoded
+    }
+
+    /// Samples a 1-variable expression or user function across `[xMin, xMax]`, returning raw `Double`
+    /// outputs where non-finite / `NaN` values indicate domain errors or vertical asymptotes.
+    public func sampleFunctionValues(
+        expr: String,
+        variable: String = "x",
+        xMin: Double,
+        xMax: Double,
+        count: Int
+    ) -> [Double] {
+        let trimmed = expr.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              count > 0,
+              xMin.isFinite,
+              xMax.isFinite,
+              xMax > xMin
+        else {
+            return []
+        }
+        let clampedCount = min(max(count, 1), 512)
+        var outY = [Double](repeating: .nan, count: clampedCount)
+        let written: Int
+        do {
+            lock.lock()
+            defer { lock.unlock() }
+            if let engine {
+                written = outY.withUnsafeMutableBufferPointer { buf in
+                    trimmed.withCString { cExpr in
+                        variable.withCString { cVar in
+                            Int(
+                                scalk_sample_fn_f64(
+                                    engine,
+                                    cExpr,
+                                    cVar,
+                                    xMin,
+                                    xMax,
+                                    size_t(clampedCount),
+                                    buf.baseAddress
+                                )
+                            )
+                        }
+                    }
+                }
+            } else {
+                written = 0
+            }
+        }
+        guard written > 0 else { return [] }
+        let actualCount = min(written, clampedCount)
+        if actualCount == outY.count {
+            return outY
+        }
+        return Array(outY.prefix(actualCount))
+    }
+
+    /// Samples a 1-variable expression or user function across `[xMin, xMax]` into `(x, y?)` pairs.
+    /// Domain errors and asymptotes produce `y == nil` so Swift Charts breaks the curve cleanly.
+    public func sampleFunction(
+        expr: String,
+        variable: String = "x",
+        xMin: Double,
+        xMax: Double,
+        count: Int
+    ) -> [(x: Double, y: Double?)] {
+        let values = sampleFunctionValues(
+            expr: expr,
+            variable: variable,
+            xMin: xMin,
+            xMax: xMax,
+            count: count
+        )
+        guard !values.isEmpty else { return [] }
+        let n = values.count
+        var points: [(x: Double, y: Double?)] = []
+        points.reserveCapacity(n)
+        if n == 1 {
+            let y = values[0].isFinite ? values[0] : nil
+            points.append((x: xMin, y: y))
+            return points
+        }
+        let span = xMax - xMin
+        let denom = Double(n - 1)
+        for i in 0..<n {
+            let x = xMin + span * (Double(i) / denom)
+            let rawY = values[i]
+            points.append((x: x, y: rawY.isFinite ? rawY : nil))
+        }
+        return points
     }
 
     public func exportMarkdown(buffer: String, sourceName: String) -> String {
@@ -388,18 +587,67 @@ public final class ScalkBridge: @unchecked Sendable {
     }
 
     public func catalog() -> ScalkCatalog {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let engine, let raw = scalk_catalog_json(engine) else {
-            return .empty
+        let jsonString: String?
+        do {
+            lock.lock()
+            defer { lock.unlock() }
+            if let engine, let raw = scalk_catalog_json(engine) {
+                jsonString = Self.consumeCString(raw)
+            } else {
+                jsonString = nil
+            }
         }
-        let jsonString = Self.consumeCString(raw)
-        guard let data = jsonString.data(using: .utf8),
-              let decoded = try? JSONDecoder().decode(ScalkCatalog.self, from: data)
+        guard let jsonString,
+              let data = jsonString.data(using: .utf8),
+              let decoded = try? decoder.decode(ScalkCatalog.self, from: data)
         else {
             return .empty
         }
         return decoded
+    }
+
+    // MARK: - Async Off-Main Wrappers
+
+    public func evalAsync(_ expr: String) async -> ScalkEvalResult {
+        await Task.detached(priority: .userInitiated) { [self] in
+            self.eval(expr)
+        }.value
+    }
+
+    public func evalBufferAsync(_ buffer: String) async -> ScalkBufferEvalResponse {
+        await Task.detached(priority: .userInitiated) { [self] in
+            self.evalBuffer(buffer)
+        }.value
+    }
+
+    public func evalPreviewAsync(_ expr: String) async -> ScalkEvalResult {
+        await Task.detached(priority: .userInitiated) { [self] in
+            self.evalPreview(expr)
+        }.value
+    }
+
+    public func catalogAsync() async -> ScalkCatalog {
+        await Task.detached(priority: .userInitiated) { [self] in
+            self.catalog()
+        }.value
+    }
+
+    public func userBindingsAsync() async -> [ScalkUserBinding] {
+        await Task.detached(priority: .userInitiated) { [self] in
+            self.userBindings()
+        }.value
+    }
+
+    public func sampleFunctionAsync(
+        expr: String,
+        variable: String = "x",
+        xMin: Double,
+        xMax: Double,
+        count: Int
+    ) async -> [(x: Double, y: Double?)] {
+        await Task.detached(priority: .userInitiated) { [self] in
+            self.sampleFunction(expr: expr, variable: variable, xMin: xMin, xMax: xMax, count: count)
+        }.value
     }
 
     public static func toggleComment(

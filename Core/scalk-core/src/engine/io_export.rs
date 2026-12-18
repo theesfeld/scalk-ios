@@ -807,6 +807,8 @@ const fn unit_tag_slug(tag: UnitTag) -> &'static str {
         UnitTag::SolidAngle => "solid_angle",
         UnitTag::TempAbs => "temp_abs",
         UnitTag::TempDelta => "temp_delta",
+        UnitTag::PowerDbm => "power_dbm",
+        UnitTag::FuelConsumption => "fuel_consumption",
     }
 }
 

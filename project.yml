@@ -31,6 +31,9 @@ targets:
         excludes:
           - Info.plist
           - "*.entitlements"
+          - PrivacyInfo.xcprivacy
+      - path: ScalkApp/PrivacyInfo.xcprivacy
+        buildPhase: resources
       - path: ScalkWidgets/ScalkIntents.swift
       - path: Resources/Fonts
         buildPhase: resources
@@ -67,6 +70,9 @@ targets:
         excludes:
           - Info.plist
           - "*.entitlements"
+          - PrivacyInfo.xcprivacy
+      - path: ScalkWidgets/PrivacyInfo.xcprivacy
+        buildPhase: resources
       - path: ScalkApp/App/ScalkSharedTypes.swift
     settings:
       base:
@@ -77,6 +83,8 @@ targets:
         SKIP_INSTALL: YES
         APPLICATION_EXTENSION_API_ONLY: YES
     dependencies:
+      - framework: Core/ScalkCore.xcframework
+        embed: false
       - sdk: WidgetKit.framework
       - sdk: SwiftUI.framework
       - sdk: ActivityKit.framework

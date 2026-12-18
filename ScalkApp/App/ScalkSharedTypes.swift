@@ -14,6 +14,7 @@ public enum ScalkAppConstants: Sendable {
     public static let widgetKindQuick = "com.theesfeld.scalk.widget.quick"
     public static let widgetKindControl = "com.theesfeld.scalk.control.open"
     public static let openURL = URL(string: "scalk://open")!
+    public static let handoffActivityType = "com.theesfeld.scalk.notebook"
     public static let copyleftNotice = "🄯 COPYLEFT 2027 william@theesfeld.net"
 }
 

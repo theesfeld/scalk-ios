@@ -10,22 +10,26 @@ use std::rc::Rc;
 
 use crate::engine::big::ops::Pow;
 use crate::engine::big::rand::RandState;
-use crate::engine::big::{Float, Integer, Rational};
+use crate::engine::big::{Float, Integer, Rational, const_e};
 
 use crate::engine::builtins::{BUILTIN_DOCS, DocCat, call_builtin, lookup_builtin_doc};
 use crate::engine::constants::{CODATA_TABLE, ConstValSpec, lookup_phys_const, suggest_phys_const};
-use crate::engine::dim::UnitTag;
+use crate::engine::dim::{DimVec, UnitTag};
+use crate::engine::lexer::Token;
 use crate::engine::limits::{
     DEFAULT_DISPLAY_DIGITS, DEFAULT_MPFR_PREC, MAX_AST_DEPTH, MAX_BRENT_ITERS, MAX_CALL_DEPTH,
     MAX_DISPLAY_DIGITS, MAX_EVAL_STEPS, MAX_HISTORY, MAX_IMPORT_DEPTH, MAX_MPFR_PREC,
-    MAX_NEWTON_ITERS, MAX_ODE_STEPS, MAX_PRELUDE_STEPS, MAX_QUAD_PANELS, MIN_DISPLAY_DIGITS,
-    MIN_MPFR_PREC,
+    MAX_NEWTON_ITERS, MAX_ODE_STEPS, MAX_PRELUDE_STEPS, MAX_QUAD_PANELS, MAX_SAMPLE_POINTS,
+    MIN_DISPLAY_DIGITS, MIN_MPFR_PREC, PREVIEW_EVAL_STEPS,
 };
-use crate::engine::num::{NumCtx, mul_vals};
-use crate::engine::parser::{Expr, ExprKind, parse_program, parse_strict_lisp};
+use crate::engine::num::{NumCtx, div_vals, mul_vals};
+use crate::engine::parser::{
+    Expr, ExprKind, parse_preview_program, parse_program, parse_program_with_tokens,
+    parse_strict_lisp,
+};
 use crate::engine::prelude::PRELUDE_SRC;
 use crate::engine::span::{Diagnostic, EvalResult, Span};
-use crate::engine::units::{ParsedUnit, parse_unit_expr};
+use crate::engine::units::{ParsedUnit, ScaleVal, parse_unit_expr_with_custom};
 use crate::engine::value::{
     AngleMode, Closure, FormatMode, FormatOpts, Quantity, Val, add_rat_to_val,
     make_quantity_from_unit, make_si_quantity, quantity_display_magnitude, scale_val_div,
@@ -44,6 +48,7 @@ pub struct Engine {
     root_env: usize,
     prelude_env: usize,
     session_env: usize,
+    custom_units: HashMap<String, ParsedUnit>,
     pub prec: u32,
     pub display_digits: usize,
     pub exact_mode: bool,
@@ -53,6 +58,9 @@ pub struct Engine {
     pub history: Vec<Val>,
     pub ans: Option<Val>,
     import_depth: usize,
+    read_only_preview: bool,
+    env_escape_mark: usize,
+    env_escaped: bool,
     rng: RandState<'static>,
 }
 
@@ -100,6 +108,7 @@ enum Cont {
     UnitConvert { to_expr: Expr, span: Span },
     UnitConvert3 { from_expr: Expr, to_expr: Expr, span: Span },
     UnitMag { unit_expr: Option<Expr>, span: Span },
+    DefUnit { name: String, unit_expr: Option<Expr>, span: Span },
     QuasiquoteBuild { items: Vec<Expr>, done: Vec<Val>, idx: usize, is_vec: bool, env: usize, span: Span },
     QuasiquoteSplice { items: Vec<Expr>, done: Vec<Val>, idx: usize, is_vec: bool, env: usize, span: Span },
     // Iterative HOF Continuations (zero Rust stack recursion!)
@@ -292,7 +301,7 @@ const ALL_BUILTIN_NAMES: &[&str] = &[
     // HOFs, Numerical Callbacks, Session & Mode Builtins handled directly in Engine
     "map", "filter", "fold", "foldl", "reduce", "apply", "sort", "any?", "all?",
     "deriv", "integrate", "newton", "root", "ode-rk4", "ode-solve",
-    "eval", "hist", "precision", "digits", "angle-mode", "exact-mode", "format-mode",
+    "eval", "error", "hist", "precision", "digits", "angle-mode", "exact-mode", "format-mode",
     "load", "import", "import-csv", "export-csv", "export-json",
 ];
 
@@ -309,6 +318,7 @@ impl Engine {
             root_env: 0,
             prelude_env: 1,
             session_env: 2,
+            custom_units: HashMap::new(),
             prec: DEFAULT_MPFR_PREC,
             display_digits: DEFAULT_DISPLAY_DIGITS,
             exact_mode: true,
@@ -318,6 +328,9 @@ impl Engine {
             history: Vec::new(),
             ans: None,
             import_depth: 0,
+            read_only_preview: false,
+            env_escape_mark: 0,
+            env_escaped: false,
             rng: RandState::new(),
         };
 
@@ -370,8 +383,14 @@ impl Engine {
         self.envs.truncate(2);
         self.envs.push(EnvFrame { parent: Some(1), bindings: HashMap::new() });
         self.session_env = 2;
+        self.custom_units.clear();
         self.history.clear();
         self.ans = None;
+    }
+
+    /// Number of allocated environment frames (used to verify zero heap leaks).
+    pub fn env_frame_count(&self) -> usize {
+        self.envs.len()
     }
 
     /// Evaluate a snippet (single expression, bare line `* 5 6`, PEMDAS `2 + 3 * 4`, or block)
@@ -410,23 +429,33 @@ impl Engine {
     }
 
     /// Clean-slate reproducible whole-buffer evaluation (`C-c C-b`).
-    /// Runs top-to-bottom in a fresh child env over immutable `Root+Prelude` (~0.01ms setup!).
-    /// Swaps cleanly into live session on success; commits forms `1..k-1` on error at `k`.
+    /// Runs top-to-bottom in a fresh session frame over immutable `Root+Prelude`, truncating
+    /// prior session frames so repeated buffer evaluations never leak `EnvFrame` heap memory.
     pub fn eval_buffer_fresh(&mut self, src: &str) -> EvalResult<Vec<FormEvalOutcome>> {
         let forms = parse_program(src)?;
-        // Allocate fresh session child frame pointing directly to immutable prelude_env (1)
-        let fresh_env = self.envs.len();
-        self.envs.push(EnvFrame { parent: Some(self.prelude_env), bindings: HashMap::new() });
+        Ok(self.eval_buffer_fresh_forms(forms))
+    }
+
+    /// Whole-buffer evaluation from an already-tokenized slice (eliminates double lexing in FFI).
+    pub fn eval_buffer_fresh_tokens(&mut self, tokens: &[Token]) -> EvalResult<Vec<FormEvalOutcome>> {
+        let forms = parse_program_with_tokens(tokens)?;
+        Ok(self.eval_buffer_fresh_forms(forms))
+    }
+
+    fn eval_buffer_fresh_forms(&mut self, forms: Vec<Expr>) -> Vec<FormEvalOutcome> {
         let saved_history = std::mem::take(&mut self.history);
         let saved_ans = self.ans.take();
-        let saved_session = self.session_env;
-        self.session_env = fresh_env;
+        // Truncate prior session frames (keeping immutable root=0 and prelude=1 hot)
+        self.envs.truncate(2);
+        self.envs.push(EnvFrame { parent: Some(self.prelude_env), bindings: HashMap::new() });
+        self.session_env = 2;
+        self.custom_units.clear();
 
         let mut outcomes = Vec::with_capacity(forms.len());
         let mut had_error = false;
         for form in forms {
             let sp = form.span;
-            match self.eval_expr_with_budget(form, fresh_env, MAX_EVAL_STEPS) {
+            match self.eval_expr_with_budget(form, self.session_env, MAX_EVAL_STEPS) {
                 Ok(v) => {
                     self.record_history(v.clone());
                     outcomes.push(FormEvalOutcome { span: sp, result: Ok(v) });
@@ -441,14 +470,133 @@ impl Engine {
 
         // Keep fresh env live (full swap on success; partial 1..k-1 committed on error for debugging!)
         if had_error && outcomes.len() == 1 && self.ans.is_none() {
-            // If form 1 failed immediately, restore prior ans so user doesn't lose it needlessly
-            self.ans = saved_ans;
+            // Only restore saved_ans/history values that do not hold closures from truncated session frames
+            if let Some(prev_ans) = saved_ans
+                && !val_contains_closure_ge(&prev_ans, 2)
+            {
+                self.ans = Some(prev_ans);
+            }
             if self.history.is_empty() {
-                self.history = saved_history;
+                self.history = saved_history
+                    .into_iter()
+                    .filter(|v| !val_contains_closure_ge(v, 2))
+                    .collect();
             }
         }
-        let _ = saved_session;
-        Ok(outcomes)
+        outcomes
+    }
+
+    /// Non-mutating live preview evaluation in a discarded read-only overlay frame.
+    /// Rejects mutating forms (`define`, `defun`, `setq`, `set!`, `undef`, `reset!`, `defunit`,
+    /// `load`, `import*`, `export-*`, `seed!`, mode setters), enforces a tight 25,000-step fuel
+    /// cap, auto-closes unbalanced delimiters, and ignores dangling trailing binary operators.
+    pub fn eval_preview(&mut self, src: &str) -> EvalResult<Val> {
+        let forms = parse_preview_program(src)?;
+        if forms.is_empty() {
+            return Err(Diagnostic::syntax(Span::default(), "Empty preview expression"));
+        }
+        for form in &forms {
+            check_preview_safe_ast(form)?;
+        }
+        let overlay_mark = self.envs.len();
+        let overlay_env = self.alloc_env(self.session_env);
+        let prev_ro = self.read_only_preview;
+        self.read_only_preview = true;
+
+        let mut last = Val::Nil;
+        let mut res = Ok(());
+        for form in forms {
+            match self.eval_expr_with_budget(form, overlay_env, PREVIEW_EVAL_STEPS) {
+                Ok(v) => last = v,
+                Err(e) => {
+                    res = Err(e);
+                    break;
+                }
+            }
+        }
+
+        self.read_only_preview = prev_ro;
+        self.envs.truncate(overlay_mark);
+        res.map(|()| last)
+    }
+
+    /// Sample `expr` at `out_y.len().min(512)` evenly spaced points in `[x_min, x_max]` inside a
+    /// discarded read-only overlay frame. If `expr` is a bare callable symbol (user closure or
+    /// builtin), calls `(expr x)`; otherwise evaluates `expr` with `var_name` bound to `x`.
+    /// Writes `f64::NAN` on domain error/asymptote/complex output and returns samples written.
+    pub fn sample_fn_f64(
+        &mut self,
+        expr: &str,
+        var_name: &str,
+        x_min: f64,
+        x_max: f64,
+        out_y: &mut [f64],
+    ) -> usize {
+        let n = out_y.len().min(MAX_SAMPLE_POINTS);
+        if n == 0 || !x_min.is_finite() || !x_max.is_finite() {
+            return 0;
+        }
+        let Ok(forms) = parse_program(expr) else {
+            return 0;
+        };
+        let Some(form) = forms.into_iter().last() else {
+            return 0;
+        };
+        let var = if var_name.is_empty() { "x" } else { var_name };
+        let eval_form = if let ExprKind::Sym(ref fname) = form.kind
+            && matches!(
+                self.lookup_env(self.session_env, fname),
+                Some(Val::Closure(_) | Val::Builtin(_))
+            )
+        {
+            let sp = form.span;
+            Expr::new(
+                ExprKind::List(vec![form, Expr::new(ExprKind::Sym(var.to_string()), sp)]),
+                sp,
+            )
+        } else {
+            form
+        };
+        if check_preview_safe_ast(&eval_form).is_err() {
+            for slot in &mut out_y[..n] {
+                *slot = f64::NAN;
+            }
+            return n;
+        }
+
+        let overlay_mark = self.envs.len();
+        let overlay_env = self.alloc_env(self.session_env);
+        let prev_ro = self.read_only_preview;
+        let saved_prec = self.prec;
+        self.read_only_preview = true;
+        // 64-bit working precision gives >full IEEE-754 f64 accuracy (53 bits) at 4-10x higher speed.
+        self.prec = saved_prec.min(64);
+
+        for (i, slot) in out_y[..n].iter_mut().enumerate() {
+            let x = if n == 1 {
+                x_min
+            } else {
+                x_min + (x_max - x_min) * (i as f64) / ((n - 1) as f64)
+            };
+            self.envs[overlay_env]
+                .bindings
+                .insert(var.to_string(), Val::Float(Float::with_val(self.prec, x)));
+            let y = match self.eval_expr_with_budget(
+                eval_form.clone(),
+                overlay_env,
+                PREVIEW_EVAL_STEPS,
+            ) {
+                Ok(val) => val_to_sample_f64(&val, self.prec),
+                Err(_) => f64::NAN,
+            };
+            self.envs.truncate(overlay_env + 1);
+            *slot = if y.is_finite() { y } else { f64::NAN };
+        }
+
+        self.prec = saved_prec;
+        self.read_only_preview = prev_ro;
+        self.envs.truncate(overlay_mark);
+        n
     }
 
     fn record_history(&mut self, v: Val) {
@@ -563,13 +711,20 @@ impl Engine {
         None
     }
 
+    fn bind_env_val(&mut self, env_id: usize, name: String, val: Val) {
+        if env_id < self.env_escape_mark && val_contains_closure_ge(&val, self.env_escape_mark) {
+            self.env_escaped = true;
+        }
+        self.envs[env_id].bindings.insert(name, val);
+    }
+
     fn set_existing_env(&mut self, mut env_id: usize, name: &str, val: Val) -> bool {
         for _ in 0..MAX_CALL_DEPTH {
             if env_id == self.root_env || env_id == self.prelude_env {
                 return false; // Never mutate immutable base frames!
             }
             if self.envs[env_id].bindings.contains_key(name) {
-                self.envs[env_id].bindings.insert(name.to_string(), val);
+                self.bind_env_val(env_id, name.to_string(), val);
                 return true;
             }
             if let Some(p) = self.envs[env_id].parent {
@@ -596,7 +751,7 @@ impl Engine {
         match canonical {
             "pi" => Some(Val::Float(Float::with_val(self.prec, crate::engine::big::float::Constant::Pi))),
             "tau" => Some(Val::Float(Float::with_val(self.prec, crate::engine::big::float::Constant::Pi) * 2)),
-            "e" => Some(Val::Float(Float::with_val(self.prec, 1).exp())),
+            "e" => Some(Val::Float(const_e(self.prec))),
             "phi" => Some(Val::Float((Float::with_val(self.prec, 5).sqrt() + 1) / 2)),
             "euler-gamma" => Some(Val::Float(Float::with_val(self.prec, crate::engine::big::float::Constant::Euler))),
             "i" => Some(Val::complex_exact(Rational::from(0), Rational::from(1))),
@@ -709,34 +864,58 @@ impl Engine {
     // -----------------------------------------------------------------------
 
     fn eval_expr_with_budget(&mut self, root: Expr, start_env: usize, step_budget: usize) -> EvalResult<Val> {
+        let prev_mark = self.env_escape_mark;
+        let prev_escaped = self.env_escaped;
+        let mark = self.envs.len();
+        self.env_escape_mark = mark;
+        self.env_escaped = false;
+
         let mut ctrl = Control::Eval(root, start_env);
         let mut stack: Vec<Cont> = Vec::with_capacity(64);
         let mut steps: usize = 0;
 
-        loop {
+        let result = loop {
             steps += 1;
             if steps > step_budget {
-                return Err(Diagnostic::step_limit(Span::default(), step_budget));
+                break Err(Diagnostic::step_limit(Span::default(), step_budget));
             }
             if stack.len() > MAX_CALL_DEPTH {
-                return Err(Diagnostic::depth_limit(Span::default(), MAX_CALL_DEPTH));
+                break Err(Diagnostic::depth_limit(Span::default(), MAX_CALL_DEPTH));
             }
 
             match ctrl {
-                Control::Eval(expr, env) => {
-                    ctrl = self.step_eval(expr, env, &mut stack)?;
-                }
+                Control::Eval(expr, env) => match self.step_eval(expr, env, &mut stack) {
+                    Ok(c) => ctrl = c,
+                    Err(e) => break Err(e),
+                },
                 Control::Apply(val) => {
                     let Some(cont) = stack.pop() else {
-                        return Ok(val);
+                        break Ok(val);
                     };
-                    ctrl = self.step_cont(cont, val, &mut stack)?;
+                    match self.step_cont(cont, val, &mut stack) {
+                        Ok(c) => ctrl = c,
+                        Err(e) => break Err(e),
+                    }
                 }
                 Control::CallFn { func, args, span } => {
-                    ctrl = self.step_call_fn(func, args, span, &mut stack)?;
+                    match self.step_call_fn(func, args, span, &mut stack) {
+                        Ok(c) => ctrl = c,
+                        Err(e) => break Err(e),
+                    }
                 }
             }
+        };
+
+        let result_escaped = result
+            .as_ref()
+            .is_ok_and(|v| val_contains_closure_ge(v, mark));
+        let any_escaped = self.env_escaped || result_escaped;
+        if !any_escaped && self.envs.len() > mark {
+            self.envs.truncate(mark);
         }
+        self.env_escape_mark = prev_mark;
+        self.env_escaped = prev_escaped || any_escaped;
+        result
     }
 
     fn step_eval(&mut self, expr: Expr, env: usize, stack: &mut Vec<Cont>) -> EvalResult<Control> {
@@ -849,6 +1028,9 @@ impl Engine {
                 Ok(Some(Control::Apply(Val::Closure(Rc::new(cl)))))
             }
             "define" => {
+                if self.read_only_preview {
+                    return Err(Diagnostic::domain(span, "'define' is disabled in read-only preview"));
+                }
                 if rest.len() < 2 { return Err(Diagnostic::arity(span, "define", "at least 2", rest.len())); }
                 match &rest[0].kind {
                     ExprKind::Sym(name) => {
@@ -870,7 +1052,7 @@ impl Engine {
                             env_id: env,
                             doc,
                         }));
-                        self.envs[env].bindings.insert(fname.clone(), cl.clone());
+                        self.bind_env_val(env, fname.clone(), cl.clone());
                         Ok(Some(Control::Apply(cl)))
                     }
                     ExprKind::DottedList(sig, tail) if !sig.is_empty() => {
@@ -890,13 +1072,16 @@ impl Engine {
                             env_id: env,
                             doc,
                         }));
-                        self.envs[env].bindings.insert(fname.clone(), cl.clone());
+                        self.bind_env_val(env, fname.clone(), cl.clone());
                         Ok(Some(Control::Apply(cl)))
                     }
                     _ => Err(Diagnostic::syntax(rest[0].span, "Invalid target in 'define'")),
                 }
             }
             "defun" => {
+                if self.read_only_preview {
+                    return Err(Diagnostic::domain(span, "'defun' is disabled in read-only preview"));
+                }
                 if rest.len() < 3 { return Err(Diagnostic::arity(span, "defun", "at least 3", rest.len())); }
                 let ExprKind::Sym(fname) = &rest[0].kind else {
                     return Err(Diagnostic::syntax(rest[0].span, "'defun' name must be a symbol"));
@@ -911,10 +1096,13 @@ impl Engine {
                     env_id: env,
                     doc,
                 }));
-                self.envs[env].bindings.insert(fname.clone(), cl.clone());
+                self.bind_env_val(env, fname.clone(), cl.clone());
                 Ok(Some(Control::Apply(cl)))
             }
             "setq" => {
+                if self.read_only_preview {
+                    return Err(Diagnostic::domain(span, "'setq' is disabled in read-only preview"));
+                }
                 if rest.is_empty() || !rest.len().is_multiple_of(2) {
                     return Err(Diagnostic::arity(span, "setq", "even number of name/value arguments", rest.len()));
                 }
@@ -930,6 +1118,9 @@ impl Engine {
                 Ok(Some(Control::Eval(first_expr, env)))
             }
             "set!" => {
+                if self.read_only_preview {
+                    return Err(Diagnostic::domain(span, "'set!' is disabled in read-only preview"));
+                }
                 if rest.len() != 2 { return Err(Diagnostic::arity(span, "set!", "2", rest.len())); }
                 let ExprKind::Sym(name) = &rest[0].kind else {
                     return Err(Diagnostic::syntax(rest[0].span, "'set!' target must be a symbol"));
@@ -1031,8 +1222,29 @@ impl Engine {
                 stack.push(Cont::UnitMag { unit_expr: rest.get(1).cloned(), span });
                 Ok(Some(Control::Eval(rest[0].clone(), env)))
             }
+            "defunit" => {
+                if self.read_only_preview {
+                    return Err(Diagnostic::domain(span, "'defunit' is disabled in read-only preview"));
+                }
+                if rest.len() != 2 && rest.len() != 3 {
+                    return Err(Diagnostic::arity(span, "defunit", "2 or 3", rest.len()));
+                }
+                let name = extract_sym_or_quoted(&rest[0])?;
+                if name.is_empty() {
+                    return Err(Diagnostic::syntax(rest[0].span, "'defunit' name cannot be empty"));
+                }
+                stack.push(Cont::DefUnit {
+                    name,
+                    unit_expr: rest.get(2).cloned(),
+                    span,
+                });
+                Ok(Some(Control::Eval(rest[1].clone(), env)))
+            }
             // Session & Introspection Special Forms
             "undef" => {
+                if self.read_only_preview {
+                    return Err(Diagnostic::domain(span, "'undef' is disabled in read-only preview"));
+                }
                 if rest.len() != 1 { return Err(Diagnostic::arity(span, "undef", "1", rest.len())); }
                 let ExprKind::Sym(name) = &rest[0].kind else {
                     return Err(Diagnostic::syntax(rest[0].span, "'undef' expects a symbol"));
@@ -1041,6 +1253,9 @@ impl Engine {
                 Ok(Some(Control::Apply(Val::Bool(removed))))
             }
             "reset!" => {
+                if self.read_only_preview {
+                    return Err(Diagnostic::domain(span, "'reset!' is disabled in read-only preview"));
+                }
                 self.reset_session();
                 Ok(Some(Control::Apply(Val::Bool(true))))
             }
@@ -1262,7 +1477,7 @@ impl Engine {
                 Ok(Control::Eval(next, env))
             }
             Cont::Define { name, env } => {
-                self.envs[env].bindings.insert(name, val.clone());
+                self.bind_env_val(env, name, val.clone());
                 Ok(Control::Apply(val))
             }
             Cont::Setq { pairs, idx, env, span } => {
@@ -1273,7 +1488,7 @@ impl Engine {
                     } else {
                         env
                     };
-                    self.envs[target].bindings.insert(name.clone(), val.clone());
+                    self.bind_env_val(target, name.clone(), val.clone());
                 }
                 let next_idx = idx + 1;
                 if next_idx >= pairs.len() {
@@ -1377,27 +1592,27 @@ impl Engine {
                 Ok(Control::Eval(next, env))
             }
             Cont::UnitAttach { unit_expr, span } => {
-                let pu = parse_unit_from_ast(&unit_expr, self.prec, span)?;
+                let pu = self.parse_unit_from_ast(&unit_expr, span)?;
                 if !val.is_number() {
                     return Err(Diagnostic::type_err(span, "'u' expects a numeric magnitude"));
                 }
                 Ok(Control::Apply(make_quantity_from_unit(val, &pu, self.prec)))
             }
             Cont::UnitConvert { to_expr, span } => {
-                let pu = parse_unit_from_ast(&to_expr, self.prec, span)?;
+                let pu = self.parse_unit_from_ast(&to_expr, span)?;
                 let converted = convert_quantity_to(&val, &pu, self.num_ctx(), span)?;
                 Ok(Control::Apply(converted))
             }
             Cont::UnitConvert3 { from_expr, to_expr, span } => {
-                let from_u = parse_unit_from_ast(&from_expr, self.prec, span)?;
-                let to_u = parse_unit_from_ast(&to_expr, self.prec, span)?;
+                let from_u = self.parse_unit_from_ast(&from_expr, span)?;
+                let to_u = self.parse_unit_from_ast(&to_expr, span)?;
                 let q = make_quantity_from_unit(val, &from_u, self.prec);
                 let converted = convert_quantity_to(&q, &to_u, self.num_ctx(), span)?;
                 Ok(Control::Apply(converted))
             }
             Cont::UnitMag { unit_expr, span } => {
                 let v = if let Some(ue) = unit_expr {
-                    let pu = parse_unit_from_ast(&ue, self.prec, span)?;
+                    let pu = self.parse_unit_from_ast(&ue, span)?;
                     convert_quantity_to(&val, &pu, self.num_ctx(), span)?
                 } else {
                     val
@@ -1407,6 +1622,75 @@ impl Engine {
                     other if other.is_number() => Ok(Control::Apply(other)),
                     other => Err(Diagnostic::type_err(span, format!("'mag' expects a quantity or number, got '{}'", other.type_name()))),
                 }
+            }
+            Cont::DefUnit { name, unit_expr, span } => {
+                let pu = if let Some(ue) = unit_expr {
+                    let base = self.parse_unit_from_ast(&ue, span)?;
+                    if base.offset.is_some() || base.tag == UnitTag::PowerDbm {
+                        return Err(Diagnostic::dimension(
+                            span,
+                            "'defunit' cannot scale an offset temperature or logarithmic dBm unit",
+                        ));
+                    }
+                    let factor = if let Some(r) = val.to_rational() {
+                        if r == 0 {
+                            return Err(Diagnostic::domain(span, "'defunit' scale factor cannot be 0"));
+                        }
+                        ScaleVal::Exact(r)
+                    } else if let Some(f) = val.to_float(self.prec) {
+                        if f.is_zero() || !f.is_finite() {
+                            return Err(Diagnostic::domain(span, "'defunit' scale factor must be finite and non-zero"));
+                        }
+                        ScaleVal::Inexact(f)
+                    } else {
+                        return Err(Diagnostic::type_err(span, "'defunit' scale factor must be real"));
+                    };
+                    ParsedUnit {
+                        dim: base.dim,
+                        scale: base.scale.mul(&factor, self.prec),
+                        tag: base.tag,
+                        offset: None,
+                        ascii_label: name.clone(),
+                        pretty_label: name.clone(),
+                    }
+                } else {
+                    let Val::Qty(q) = val else {
+                        return Err(Diagnostic::type_err(
+                            span,
+                            "'defunit' expects (defunit name qty) or (defunit name factor unit)",
+                        ));
+                    };
+                    if q.disp_offset.is_some() || q.tag == UnitTag::PowerDbm {
+                        return Err(Diagnostic::dimension(
+                            span,
+                            "'defunit' cannot alias an offset temperature or logarithmic dBm unit",
+                        ));
+                    }
+                    let scale = if let Some(r) = q.mag.to_rational() {
+                        if r == 0 {
+                            return Err(Diagnostic::domain(span, "'defunit' magnitude cannot be 0"));
+                        }
+                        ScaleVal::Exact(r)
+                    } else if let Some(f) = q.mag.to_float(self.prec) {
+                        if f.is_zero() || !f.is_finite() {
+                            return Err(Diagnostic::domain(span, "'defunit' magnitude must be finite and non-zero"));
+                        }
+                        ScaleVal::Inexact(f)
+                    } else {
+                        return Err(Diagnostic::type_err(span, "'defunit' quantity must have real magnitude"));
+                    };
+                    ParsedUnit {
+                        dim: q.dim,
+                        scale,
+                        tag: q.tag,
+                        offset: None,
+                        ascii_label: name.clone(),
+                        pretty_label: name.clone(),
+                    }
+                };
+                let one = make_quantity_from_unit(Val::Int(Integer::from(1)), &pu, self.prec);
+                self.custom_units.insert(name, pu);
+                Ok(Control::Apply(one))
             }
             Cont::QuasiquoteBuild { items, mut done, idx, is_vec, env, span } => {
                 done.push(val);
@@ -1545,6 +1829,9 @@ impl Engine {
             }
             "precision" => {
                 if args.is_empty() { return Ok(Control::Apply(Val::Int(Integer::from(self.prec)))); }
+                if self.read_only_preview {
+                    return Err(Diagnostic::domain(span, "Setting 'precision' is disabled in read-only preview"));
+                }
                 if args.len() != 1 { return Err(Diagnostic::arity(span, "precision", "0 or 1", args.len())); }
                 let bits = args[0].as_usize().ok_or_else(|| Diagnostic::domain(span, "Precision must be integer bits"))? as u32;
                 if !(MIN_MPFR_PREC..=MAX_MPFR_PREC).contains(&bits) {
@@ -1555,6 +1842,9 @@ impl Engine {
             }
             "digits" => {
                 if args.is_empty() { return Ok(Control::Apply(Val::Int(Integer::from(self.display_digits)))); }
+                if self.read_only_preview {
+                    return Err(Diagnostic::domain(span, "Setting 'digits' is disabled in read-only preview"));
+                }
                 if args.len() != 1 { return Err(Diagnostic::arity(span, "digits", "0 or 1", args.len())); }
                 let d = args[0].as_usize().ok_or_else(|| Diagnostic::domain(span, "Display digits must be positive integer"))?;
                 if !(MIN_DISPLAY_DIGITS..=MAX_DISPLAY_DIGITS).contains(&d) {
@@ -1572,6 +1862,9 @@ impl Engine {
                     let s = if self.angle_mode == AngleMode::Rad { "rad" } else { "deg" };
                     return Ok(Control::Apply(Val::Sym(s.to_string())));
                 }
+                if self.read_only_preview {
+                    return Err(Diagnostic::domain(span, "Setting 'angle-mode' is disabled in read-only preview"));
+                }
                 if args.len() != 1 { return Err(Diagnostic::arity(span, "angle-mode", "0 or 1", args.len())); }
                 match &args[0] {
                     Val::Sym(s) | Val::Str(s) if s == "rad" => { self.angle_mode = AngleMode::Rad; Ok(Control::Apply(Val::Sym("rad".to_string()))) }
@@ -1582,6 +1875,9 @@ impl Engine {
             "exact-mode" => {
                 if args.is_empty() {
                     return Ok(Control::Apply(Val::Sym(if self.exact_mode { "exact" } else { "float" }.to_string())));
+                }
+                if self.read_only_preview {
+                    return Err(Diagnostic::domain(span, "Setting 'exact-mode' is disabled in read-only preview"));
                 }
                 if args.len() != 1 { return Err(Diagnostic::arity(span, "exact-mode", "0 or 1", args.len())); }
                 match &args[0] {
@@ -1602,6 +1898,9 @@ impl Engine {
                     };
                     return Ok(Control::Apply(Val::Sym(s.to_string())));
                 }
+                if self.read_only_preview {
+                    return Err(Diagnostic::domain(span, "Setting 'format-mode' is disabled in read-only preview"));
+                }
                 if args.len() != 1 { return Err(Diagnostic::arity(span, "format-mode", "0 or 1", args.len())); }
                 match &args[0] {
                     Val::Sym(s) | Val::Str(s) if s == "auto" => self.format_mode = FormatMode::Auto,
@@ -1613,6 +1912,9 @@ impl Engine {
                 Ok(Control::Apply(args[0].clone()))
             }
             "load" | "import" => {
+                if self.read_only_preview {
+                    return Err(Diagnostic::domain(span, format!("'{name}' is disabled in read-only preview")));
+                }
                 if args.len() != 1 { return Err(Diagnostic::arity(span, name, "1", args.len())); }
                 let Val::Str(ref raw_path) = args[0] else {
                     return Err(Diagnostic::type_err(span, format!("'{name}' expects a file path string")));
@@ -1642,6 +1944,9 @@ impl Engine {
                 Ok(Control::Apply(last))
             }
             "import-csv" => {
+                if self.read_only_preview {
+                    return Err(Diagnostic::domain(span, "'import-csv' is disabled in read-only preview"));
+                }
                 if args.is_empty() || args.len() > 2 {
                     return Err(Diagnostic::arity(span, "import-csv", "1 or 2", args.len()));
                 }
@@ -1666,6 +1971,9 @@ impl Engine {
                 Ok(Control::Apply(val))
             }
             "export-csv" => {
+                if self.read_only_preview {
+                    return Err(Diagnostic::domain(span, "'export-csv' is disabled in read-only preview"));
+                }
                 if args.len() != 2 { return Err(Diagnostic::arity(span, "export-csv", "2", args.len())); }
                 let (raw_path, val) = match (&args[0], &args[1]) {
                     (Val::Str(p), v) | (v, Val::Str(p)) => (p.as_str(), v),
@@ -1677,6 +1985,9 @@ impl Engine {
                 Ok(Control::Apply(Val::Str(path.display().to_string())))
             }
             "export-json" => {
+                if self.read_only_preview {
+                    return Err(Diagnostic::domain(span, "'export-json' is disabled in read-only preview"));
+                }
                 if args.len() != 2 { return Err(Diagnostic::arity(span, "export-json", "2", args.len())); }
                 let (raw_path, val) = match (&args[0], &args[1]) {
                     (Val::Str(p), v) | (v, Val::Str(p)) => (p.as_str(), v),
@@ -1797,16 +2108,24 @@ impl Engine {
                     return Ok(Control::Apply(if is_vec { Val::Vec(items) } else { Val::List(items) }));
                 }
                 if args.len() == 1 {
-                    // Direct fast ascending sort for reals/symbols/strings
-                    for i in 1..items.len() {
-                        let mut j = i;
-                        while j > 0 {
-                            let less = match (&items[j], &items[j - 1]) {
-                                (Val::Sym(a), Val::Sym(b)) | (Val::Str(a), Val::Str(b)) => a < b,
-                                _ => items[j].cmp_real(&items[j - 1], span)? == Some(Ordering::Less),
-                            };
-                            if less { items.swap(j, j - 1); j -= 1; } else { break; }
+                    // Direct O(n log n) ascending sort for reals/symbols/strings
+                    let all_syms = items.iter().all(|v| matches!(v, Val::Sym(_)));
+                    let all_strs = items.iter().all(|v| matches!(v, Val::Str(_)));
+                    if all_syms {
+                        items.sort_by(|a, b| match (a, b) {
+                            (Val::Sym(x), Val::Sym(y)) => x.cmp(y),
+                            _ => Ordering::Equal,
+                        });
+                    } else if all_strs {
+                        items.sort_by(|a, b| match (a, b) {
+                            (Val::Str(x), Val::Str(y)) => x.cmp(y),
+                            _ => Ordering::Equal,
+                        });
+                    } else {
+                        for item in &items {
+                            item.cmp_real(&items[0], span)?;
                         }
+                        items.sort_by(|a, b| a.cmp_real(b, span).ok().flatten().unwrap_or(Ordering::Equal));
                     }
                     return Ok(Control::Apply(if is_vec { Val::Vec(items) } else { Val::List(items) }));
                 }
@@ -1824,6 +2143,9 @@ impl Engine {
             "ode-rk4" => self.start_ode_rk4(&args, span, stack),
             "ode-solve" => self.start_ode_rk45(&args, span, stack),
             _ => {
+                if self.read_only_preview && name == "seed!" {
+                    return Err(Diagnostic::domain(span, "'seed!' is disabled in read-only preview"));
+                }
                 let res = call_builtin(name, &args, self.num_ctx(), self.format_opts(), &mut self.rng, span)?;
                 Ok(Control::Apply(res))
             }
@@ -2328,27 +2650,28 @@ impl Engine {
                 }
                 ks[stage as usize] = kv;
                 let dim = y.len();
-                let combine = |coeffs: &[(usize, f64)]| -> Vec<Float> {
+                let combine = |coeffs: &[(usize, i64, i64)]| -> Vec<Float> {
                     (0..dim)
                         .map(|i| {
                             let mut s = y[i].clone();
-                            for &(idx, c) in coeffs {
-                                s += Float::with_val(prec, &h) * Float::with_val(prec, c) * &ks[idx][i];
+                            for &(idx, num, den) in coeffs {
+                                let term = (Float::with_val(prec, &h) * &ks[idx][i] * num) / den;
+                                s += term;
                             }
                             s
                         })
                         .collect()
                 };
                 let (next_t, next_y, next_stage) = match stage {
-                    0 => (Float::with_val(prec, &t) + Float::with_val(prec, &h) * (1.0 / 5.0), combine(&[(0, 1.0 / 5.0)]), 1),
-                    1 => (Float::with_val(prec, &t) + Float::with_val(prec, &h) * (3.0 / 10.0), combine(&[(0, 3.0 / 40.0), (1, 9.0 / 40.0)]), 2),
-                    2 => (Float::with_val(prec, &t) + Float::with_val(prec, &h) * (4.0 / 5.0), combine(&[(0, 44.0 / 45.0), (1, -56.0 / 15.0), (2, 32.0 / 9.0)]), 3),
-                    3 => (Float::with_val(prec, &t) + Float::with_val(prec, &h) * (8.0 / 9.0), combine(&[(0, 19372.0 / 6561.0), (1, -25360.0 / 2187.0), (2, 64448.0 / 6561.0), (3, -212.0 / 729.0)]), 4),
-                    4 => (Float::with_val(prec, &t + &h), combine(&[(0, 9017.0 / 3168.0), (1, -355.0 / 33.0), (2, 46732.0 / 5247.0), (3, 49.0 / 176.0), (4, -5103.0 / 18656.0)]), 5),
-                    5 => (Float::with_val(prec, &t + &h), combine(&[(0, 35.0 / 384.0), (2, 500.0 / 1113.0), (3, 125.0 / 192.0), (4, -2187.0 / 6784.0), (5, 11.0 / 84.0)]), 6),
+                    0 => (Float::with_val(prec, &t) + (Float::with_val(prec, &h) / 5), combine(&[(0, 1, 5)]), 1),
+                    1 => (Float::with_val(prec, &t) + (Float::with_val(prec, &h) * 3) / 10, combine(&[(0, 3, 40), (1, 9, 40)]), 2),
+                    2 => (Float::with_val(prec, &t) + (Float::with_val(prec, &h) * 4) / 5, combine(&[(0, 44, 45), (1, -56, 15), (2, 32, 9)]), 3),
+                    3 => (Float::with_val(prec, &t) + (Float::with_val(prec, &h) * 8) / 9, combine(&[(0, 19_372, 6_561), (1, -25_360, 2_187), (2, 64_448, 6_561), (3, -212, 729)]), 4),
+                    4 => (Float::with_val(prec, &t + &h), combine(&[(0, 9_017, 3_168), (1, -355, 33), (2, 46_732, 5_247), (3, 49, 176), (4, -5_103, 18_656)]), 5),
+                    5 => (Float::with_val(prec, &t + &h), combine(&[(0, 35, 384), (2, 500, 1_113), (3, 125, 192), (4, -2_187, 6_784), (5, 11, 84)]), 6),
                     _ => {
-                        let y5 = combine(&[(0, 35.0 / 384.0), (2, 500.0 / 1113.0), (3, 125.0 / 192.0), (4, -2187.0 / 6784.0), (5, 11.0 / 84.0)]);
-                        let y4 = combine(&[(0, 5179.0 / 57600.0), (2, 7571.0 / 16695.0), (3, 393.0 / 640.0), (4, -92097.0 / 339_200.0), (5, 187.0 / 2100.0), (6, 1.0 / 40.0)]);
+                        let y5 = combine(&[(0, 35, 384), (2, 500, 1_113), (3, 125, 192), (4, -2_187, 6_784), (5, 11, 84)]);
+                        let y4 = combine(&[(0, 5_179, 57_600), (2, 7_571, 16_695), (3, 393, 640), (4, -92_097, 339_200), (5, 187, 2_100), (6, 1, 40)]);
                         let mut err = Float::with_val(prec, 0);
                         for i in 0..dim {
                             let scale = Float::with_val(prec, &tol) * (Float::with_val(prec, 1) + y5[i].clone().abs());
@@ -2360,7 +2683,8 @@ impl Engine {
                             t += &h;
                             y = y5;
                             let rem = Float::with_val(prec, &t1 - &t);
-                            if rem.clone().abs() <= Float::with_val(prec, 1e-14) * t1.clone().abs().max(&Float::with_val(prec, 1)) || steps >= MAX_ODE_STEPS {
+                            let end_eps = (Float::with_val(prec, &tol) / 1000_i32).min(&Float::with_val(prec, 1e-14));
+                            if rem.clone().abs() <= end_eps * t1.clone().abs().max(&Float::with_val(prec, 1)) || steps >= MAX_ODE_STEPS {
                                 return Ok(Control::Apply(state_vec_to_val(&y, is_vec)));
                             }
                             let factor = if err.is_zero() {
@@ -2390,11 +2714,109 @@ impl Engine {
             }
         }
     }
+    fn parse_unit_from_ast(&self, expr: &Expr, span: Span) -> EvalResult<ParsedUnit> {
+        let raw = unit_ast_to_str(expr, span)?;
+        parse_unit_expr_with_custom(&raw, &self.custom_units, self.prec, span)
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Helpers (Zero Recursion or Strictly Bounded)
 // ---------------------------------------------------------------------------
+
+/// Iterative check for whether `root` contains any closure capturing a frame `>= min_env`.
+fn val_contains_closure_ge(root: &Val, min_env: usize) -> bool {
+    let mut stack = vec![root];
+    while let Some(v) = stack.pop() {
+        match v {
+            Val::Closure(cl) if cl.env_id >= min_env => return true,
+            Val::List(xs) | Val::Vec(xs) => {
+                for x in xs {
+                    stack.push(x);
+                }
+            }
+            Val::Matrix(m) => {
+                for x in &m.data {
+                    stack.push(x);
+                }
+            }
+            Val::Qty(q) => stack.push(&q.mag),
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Iterative AST pre-check rejecting mutating/I/O/mode-setter forms in read-only preview.
+fn check_preview_safe_ast(root: &Expr) -> EvalResult<()> {
+    let mut stack = vec![root];
+    while let Some(e) = stack.pop() {
+        match &e.kind {
+            ExprKind::List(items) if !items.is_empty() => {
+                if let ExprKind::Sym(head) = &items[0].kind {
+                    if matches!(
+                        head.as_str(),
+                        "define"
+                            | "defun"
+                            | "setq"
+                            | "set!"
+                            | "undef"
+                            | "reset!"
+                            | "defunit"
+                            | "load"
+                            | "import"
+                            | "import-csv"
+                            | "export-csv"
+                            | "export-json"
+                            | "seed!"
+                    ) {
+                        return Err(Diagnostic::domain(
+                            e.span,
+                            format!("'{head}' is disabled in read-only preview"),
+                        ));
+                    }
+                    if matches!(
+                        head.as_str(),
+                        "precision" | "digits" | "angle-mode" | "exact-mode" | "format-mode"
+                    ) && items.len() > 1
+                    {
+                        return Err(Diagnostic::domain(
+                            e.span,
+                            format!("Setting '{head}' is disabled in read-only preview"),
+                        ));
+                    }
+                    // Quoted data is never evaluated as code
+                    if head == "quote" {
+                        continue;
+                    }
+                }
+                for it in items {
+                    stack.push(it);
+                }
+            }
+            ExprKind::EvalVec(items) => {
+                for it in items {
+                    stack.push(it);
+                }
+            }
+            ExprKind::Quasiquote(inner) | ExprKind::Unquote(inner) | ExprKind::UnquoteSplice(inner) => {
+                stack.push(inner);
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn val_to_sample_f64(val: &Val, prec: u32) -> f64 {
+    match val {
+        Val::Qty(q) => {
+            let mag = quantity_display_magnitude(q, prec);
+            mag.to_float(prec).map_or(f64::NAN, |f| f.to_f64())
+        }
+        other => other.to_float(prec).map_or(f64::NAN, |f| f.to_f64()),
+    }
+}
 
 fn val_to_state_vec(v: &Val, prec: u32, span: Span) -> EvalResult<(Vec<Float>, bool)> {
     match v {
@@ -2427,7 +2849,15 @@ fn convert_quantity_to(val: &Val, target: &ParsedUnit, ctx: NumCtx, span: Span) 
     let Val::Qty(q) = val else {
         return Err(Diagnostic::dimension(span, "'to' expects a quantity with units (use '(u val unit)' or '(convert val from to)')"));
     };
-    if q.dim != target.dim {
+    let mut mag = (*q.mag).clone();
+
+    // Fuel economy (`mpg`, `km/L`: L^-2) <-> fuel consumption (`L/100km`: L^2) reciprocal conversion
+    let fuel_econ_dim = DimVec { e: [-2, 0, 0, 0, 0, 0, 0, 0] };
+    let is_fuel_recip = (q.dim == fuel_econ_dim && target.tag == UnitTag::FuelConsumption)
+        || (q.tag == UnitTag::FuelConsumption && target.dim == fuel_econ_dim);
+    if is_fuel_recip {
+        mag = div_vals(&Val::Int(Integer::from(1)), &mag, ctx, span)?;
+    } else if q.dim != target.dim {
         return Err(Diagnostic::dimension(
             span,
             format!(
@@ -2439,8 +2869,13 @@ fn convert_quantity_to(val: &Val, target: &ParsedUnit, ctx: NumCtx, span: Span) 
             ),
         ));
     }
+    // Logarithmic dBm guard: requires strictly positive power
+    if target.tag == UnitTag::PowerDbm
+        && !mag.to_float(ctx.prec).is_some_and(|f| f > 0 && f.is_finite())
+    {
+        return Err(Diagnostic::domain(span, "'dBm' conversion requires strictly positive power"));
+    }
     // Angle deg <-> rad conversion
-    let mut mag = (*q.mag).clone();
     if q.tag == UnitTag::AngleDeg && target.tag == UnitTag::AngleRad {
         let pi = Float::with_val(ctx.prec, crate::engine::big::float::Constant::Pi);
         mag = mul_vals(&mag, &Val::Float(pi / 180), ctx, span)?;
@@ -2465,13 +2900,6 @@ fn convert_quantity_to(val: &Val, target: &ParsedUnit, ctx: NumCtx, span: Span) 
         disp_ascii: target.ascii_label.clone(),
         disp_pretty: target.pretty_label.clone(),
     }))
-}
-
-/// Convert a unit AST node (compound symbol `m/s^2`, prefix list `(/ J (* mol K))`, or string `"J/(mol*K)"`)
-/// into a `ParsedUnit`.
-fn parse_unit_from_ast(expr: &Expr, prec: u32, span: Span) -> EvalResult<ParsedUnit> {
-    let raw = unit_ast_to_str(expr, span)?;
-    parse_unit_expr(&raw, prec, span)
 }
 
 fn unit_ast_to_str(expr: &Expr, span: Span) -> EvalResult<String> {

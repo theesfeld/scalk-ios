@@ -296,19 +296,42 @@ pub fn tokenize(src: &str, include_comments: bool) -> EvalResult<Vec<Token>> {
             _ => {}
         }
 
+        // Unicode operator `±` (U+00B1) -> `+-` (GUM uncertainty)
+        if b == 0xC2 && i + 1 < bytes.len() && bytes[i + 1] == 0xB1 {
+            tokens.push(Token {
+                kind: TokKind::Sym("+-".to_string()),
+                span: Span::new(i, 2, line, col),
+            });
+            i += 2;
+            col = col.saturating_add(1);
+            continue;
+        }
+
+        // Unicode square root `√` (U+221A) -> `sqrt`
+        if b == 0xE2 && i + 2 < bytes.len() && bytes[i + 1] == 0x88 && bytes[i + 2] == 0x9A {
+            tokens.push(Token {
+                kind: TokKind::Sym("sqrt".to_string()),
+                span: Span::new(i, 3, line, col),
+            });
+            i += 3;
+            col = col.saturating_add(1);
+            continue;
+        }
+
         // Atom (number or symbol or dot)
         let start = i;
         let start_col = col;
         advance_atom(src, &mut i, &mut col);
-        let atom = &src[start..i];
+        let raw_atom = &src[start..i];
+        let atom = normalize_unicode_ops(raw_atom);
         let span = Span::new(start, i - start, line, start_col);
 
-        if atom == "." {
+        if atom.as_ref() == "." {
             tokens.push(Token { kind: TokKind::Dot, span });
-        } else if looks_like_number(atom) {
-            tokens.push(Token { kind: TokKind::Num(atom.to_string()), span });
+        } else if looks_like_number(atom.as_ref()) {
+            tokens.push(Token { kind: TokKind::Num(atom.into_owned()), span });
         } else {
-            tokens.push(Token { kind: TokKind::Sym(atom.to_string()), span });
+            tokens.push(Token { kind: TokKind::Sym(atom.into_owned()), span });
         }
     }
 
@@ -422,10 +445,45 @@ fn advance_atom(src: &str, i: &mut usize, col: &mut u32) {
         if b == b'/' && *i + 1 < bytes.len() && bytes[*i + 1] == b'/' {
             break;
         }
+        // Stop before standalone Unicode operators `±` (U+00B1) and `√` (U+221A)
+        if b == 0xC2 && *i + 1 < bytes.len() && bytes[*i + 1] == 0xB1 {
+            break;
+        }
+        if b == 0xE2 && *i + 2 < bytes.len() && bytes[*i + 1] == 0x88 && bytes[*i + 2] == 0x9A {
+            break;
+        }
         let ch_len = utf8_char_len(b);
         *i = (*i + ch_len).min(bytes.len());
         *col = col.saturating_add(1);
     }
+}
+
+/// Normalize Unicode arithmetic operators (`×` -> `*`, `÷` -> `/`, `−`/`–` -> `-`)
+/// inside atom tokens with zero allocation on pure ASCII inputs.
+fn normalize_unicode_ops(raw: &str) -> std::borrow::Cow<'_, str> {
+    if raw.is_ascii() {
+        return std::borrow::Cow::Borrowed(raw);
+    }
+    let mut needs = false;
+    for ch in raw.chars() {
+        if matches!(ch, '×' | '÷' | '−' | '–') {
+            needs = true;
+            break;
+        }
+    }
+    if !needs {
+        return std::borrow::Cow::Borrowed(raw);
+    }
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '×' => out.push('*'),
+            '÷' => out.push('/'),
+            '−' | '–' => out.push('-'),
+            other => out.push(other),
+        }
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 pub const fn is_delimiter(b: u8) -> bool {

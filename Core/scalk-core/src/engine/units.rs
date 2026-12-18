@@ -4,6 +4,9 @@
 //! Iterative bounded unit expression parser (`m/s^2`, `(/ J (* mol K))`, `"J/(mol*K)"`) with
 //! Unicode round-trip normalization (`² ³ ⁴ ⁻ · Ω μ µ ° Å`).
 
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
 use crate::engine::big::{Float, Integer, Rational};
 
 use crate::engine::dim::{DimVec, UnitTag};
@@ -245,14 +248,12 @@ pub const UNIT_TABLE: &[UnitDef] = &[
     u_si("angstrom", "Å", "angstrom", d(1, 0, 0, 0, 0, 0, 0, 0), UnitScale::Rat(1, 1, -10), false),
     u_si("au", "au", "astronomical unit", d(1, 0, 0, 0, 0, 0, 0, 0), UnitScale::Rat(149_597_870_700, 1, 0), false),
     u_si("ly", "ly", "light-year", d(1, 0, 0, 0, 0, 0, 0, 0), UnitScale::Rat(9_460_730_472_580_800, 1, 0), false),
-    u_si("lightyear", "ly", "light-year", d(1, 0, 0, 0, 0, 0, 0, 0), UnitScale::Rat(9_460_730_472_580_800, 1, 0), false),
     u_si("pc", "pc", "parsec", d(1, 0, 0, 0, 0, 0, 0, 0), UnitScale::Parsec, true),
     // Area & Volume
     u_si("ha", "ha", "hectare", d(2, 0, 0, 0, 0, 0, 0, 0), UnitScale::Rat(10_000, 1, 0), false),
     u_si("acre", "acre", "acre", d(2, 0, 0, 0, 0, 0, 0, 0), UnitScale::Rat(40_468_564_224, 10_000_000, 0), false),
     u_si("barn", "b", "barn (10^-28 m^2)", d(2, 0, 0, 0, 0, 0, 0, 0), UnitScale::Rat(1, 1, -28), true),
     u_si("L", "L", "liter", d(3, 0, 0, 0, 0, 0, 0, 0), UnitScale::Rat(1, 1, -3), true),
-    u_si("l", "L", "liter", d(3, 0, 0, 0, 0, 0, 0, 0), UnitScale::Rat(1, 1, -3), true),
     u_si("gal", "gal", "US gallon", d(3, 0, 0, 0, 0, 0, 0, 0), UnitScale::Rat(3_785_411_784, 1_000_000_000_000, 0), false),
     u_si("qt", "qt", "US quart", d(3, 0, 0, 0, 0, 0, 0, 0), UnitScale::Rat(946_352_946, 1_000_000_000_000, 0), false),
     u_si("pt", "pt", "US pint", d(3, 0, 0, 0, 0, 0, 0, 0), UnitScale::Rat(473_176_473, 1_000_000_000_000, 0), false),
@@ -266,7 +267,6 @@ pub const UNIT_TABLE: &[UnitDef] = &[
     u_si("bbl", "bbl", "oil barrel", d(3, 0, 0, 0, 0, 0, 0, 0), UnitScale::Rat(158_987_294_928, 1_000_000_000_000, 0), false),
     // Mass
     u_si("t", "t", "metric tonne", d(0, 1, 0, 0, 0, 0, 0, 0), UnitScale::Rat(1_000, 1, 0), false),
-    u_si("tonne", "t", "metric tonne", d(0, 1, 0, 0, 0, 0, 0, 0), UnitScale::Rat(1_000, 1, 0), false),
     u_si("lb", "lb", "pound", d(0, 1, 0, 0, 0, 0, 0, 0), UnitScale::Rat(45_359_237, 100_000_000, 0), false),
     u_si("oz", "oz", "ounce", d(0, 1, 0, 0, 0, 0, 0, 0), UnitScale::Rat(45_359_237, 1_600_000_000, 0), false),
     u_si("ozt", "ozt", "troy ounce", d(0, 1, 0, 0, 0, 0, 0, 0), UnitScale::Rat(311_034_768, 10_000_000_000, 0), false),
@@ -281,7 +281,6 @@ pub const UNIT_TABLE: &[UnitDef] = &[
     // Time, Speed & Acceleration
     u_si("min", "min", "minute", d(0, 0, 1, 0, 0, 0, 0, 0), UnitScale::Rat(60, 1, 0), false),
     u_si("h", "h", "hour", d(0, 0, 1, 0, 0, 0, 0, 0), UnitScale::Rat(3600, 1, 0), false),
-    u_si("hr", "h", "hour", d(0, 0, 1, 0, 0, 0, 0, 0), UnitScale::Rat(3600, 1, 0), false),
     u_si("day", "day", "day", d(0, 0, 1, 0, 0, 0, 0, 0), UnitScale::Rat(86_400, 1, 0), false),
     u_si("wk", "wk", "week", d(0, 0, 1, 0, 0, 0, 0, 0), UnitScale::Rat(604_800, 1, 0), false),
     u_si("fortnight", "fortnight", "fortnight (14 days)", d(0, 0, 1, 0, 0, 0, 0, 0), UnitScale::Rat(1_209_600, 1, 0), false),
@@ -296,7 +295,6 @@ pub const UNIT_TABLE: &[UnitDef] = &[
     u_si("ipm", "ipm", "inches per minute", d(1, 0, -1, 0, 0, 0, 0, 0), UnitScale::Rat(254, 600_000, 0), false),
     u_si("ips", "ips", "inches per second", d(1, 0, -1, 0, 0, 0, 0, 0), UnitScale::Rat(254, 10_000, 0), false),
     u_si("knot", "kn", "knot", d(1, 0, -1, 0, 0, 0, 0, 0), UnitScale::Rat(1852, 3600, 0), false),
-    u_si("knots", "kn", "knot", d(1, 0, -1, 0, 0, 0, 0, 0), UnitScale::Rat(1852, 3600, 0), false),
     u_si("mach", "Mach", "Mach (ISA sea level 340.29 m/s)", d(1, 0, -1, 0, 0, 0, 0, 0), UnitScale::Rat(34_029, 100, 0), false),
     u_si("c0", "c", "speed of light", d(1, 0, -1, 0, 0, 0, 0, 0), UnitScale::Rat(299_792_458, 1, 0), false),
     u_si("rpm", "rpm", "revolutions per minute", d(0, 0, -1, 0, 0, 0, 0, 0), UnitScale::Rat(1, 60, 0), false),
@@ -336,9 +334,24 @@ pub const UNIT_TABLE: &[UnitDef] = &[
     u_si("BTU", "BTU", "British thermal unit (IT)", d(2, 1, -2, 0, 0, 0, 0, 0), UnitScale::RatStr("105505585262", "100000000"), false),
     u_si("therm", "therm", "therm (100000 BTU)", d(2, 1, -2, 0, 0, 0, 0, 0), UnitScale::RatStr("10550558526200000", "100000000"), false),
     u_si("Wh", "Wh", "watt-hour", d(2, 1, -2, 0, 0, 0, 0, 0), UnitScale::Rat(3600, 1, 0), true),
+    u_si("kWh", "kWh", "kilowatt-hour", d(2, 1, -2, 0, 0, 0, 0, 0), UnitScale::Rat(3_600_000, 1, 0), false),
+    u_si("Nm", "N·m", "newton-meter", d(2, 1, -2, 0, 0, 0, 0, 0), UnitScale::Rat(1, 1, 0), false),
     u_si("hp", "hp", "mechanical horsepower", d(2, 1, -3, 0, 0, 0, 0, 0), UnitScale::RatStr("74569987158227022", "100000000000000"), false),
     u_si("PS", "PS", "metric horsepower", d(2, 1, -3, 0, 0, 0, 0, 0), UnitScale::Rat(73_549_875, 100_000, 0), false),
     u_si("TR", "TR", "ton of refrigeration (12000 BTU/h)", d(2, 1, -3, 0, 0, 0, 0, 0), UnitScale::RatStr("1055055852620000", "300000000000"), false),
+    u_si("VA", "VA", "volt-ampere", d(2, 1, -3, 0, 0, 0, 0, 0), UnitScale::Rat(1, 1, 0), true),
+    UnitDef {
+        sym: "dBm", pretty: "dBm", name: "decibel-milliwatt", dim: d(2, 1, -3, 0, 0, 0, 0, 0),
+        scale: UnitScale::Rat(1, 1, -3), tag: UnitTag::PowerDbm, offset: None,
+        prefixable: false, binary_prefixable: false,
+    },
+    // Fuel Economy & Consumption
+    u_si("mpg", "mpg", "miles per US gallon", d(-2, 0, 0, 0, 0, 0, 0, 0), UnitScale::RatStr("1609344000000000", "3785411784"), false),
+    UnitDef {
+        sym: "L/100km", pretty: "L/100km", name: "liters per 100 km", dim: d(2, 0, 0, 0, 0, 0, 0, 0),
+        scale: UnitScale::Rat(1, 1, -8), tag: UnitTag::FuelConsumption, offset: None,
+        prefixable: false, binary_prefixable: false,
+    },
     u_si("P", "P", "poise (0.1 Pa*s)", d(-1, 1, -1, 0, 0, 0, 0, 0), UnitScale::Rat(1, 10, 0), true),
     u_si("St", "St", "stokes (10^-4 m^2/s)", d(2, 0, -1, 0, 0, 0, 0, 0), UnitScale::Rat(1, 10_000, 0), true),
     u_si("G", "G", "gauss (10^-4 T)", d(0, 1, -2, -1, 0, 0, 0, 0), UnitScale::Rat(1, 10_000, 0), true),
@@ -512,8 +525,26 @@ pub fn normalize_unit_str(raw: &str) -> String {
     out
 }
 
-/// Look up a single unit token (exact table match ALWAYS precedes prefix splitting).
-fn lookup_atom_unit_inner(tok: &str, prec: u32, span: Span, allow_alias: bool) -> EvalResult<ParsedUnit> {
+static UNIT_BY_SYM: OnceLock<HashMap<&'static str, &'static UnitDef>> = OnceLock::new();
+
+fn unit_table_map() -> &'static HashMap<&'static str, &'static UnitDef> {
+    UNIT_BY_SYM.get_or_init(|| {
+        let mut map = HashMap::with_capacity(UNIT_TABLE.len() * 2);
+        for u in UNIT_TABLE {
+            map.entry(u.sym).or_insert(u);
+        }
+        map
+    })
+}
+
+/// Look up a single unit token (custom session units, then O(1) exact table match, then prefix splitting).
+fn lookup_atom_unit_inner<S: std::hash::BuildHasher>(
+    tok: &str,
+    custom: Option<&HashMap<String, ParsedUnit, S>>,
+    prec: u32,
+    span: Span,
+    allow_alias: bool,
+) -> EvalResult<ParsedUnit> {
     if tok == "1" {
         return Ok(ParsedUnit {
             dim: DimVec::ZERO,
@@ -528,24 +559,29 @@ fn lookup_atom_unit_inner(tok: &str, prec: u32, span: Span, allow_alias: bool) -
         return Err(Diagnostic::dimension(span, "Double-prefixed unit 'kkg' is invalid; use 't' or 'Mg'"));
     }
 
-    // 1. Exact lookup first (`min` = minute, `pc` = parsec, `Pa` = pascal, `kg` = kilogram)
-    for u in UNIT_TABLE {
-        if u.sym == tok {
-            return Ok(unit_def_to_parsed(u, None, prec));
-        }
+    // 0. Session custom units defined via `(defunit ...)`
+    if let Some(cu) = custom.and_then(|m| m.get(tok)) {
+        return Ok(cu.clone());
     }
 
-    // 2. Prefix + base lookup (try 2-char prefixes first: `da`, `Ki`..`Ei`, then 1-char)
+    let table = unit_table_map();
+
+    // 1. O(1) Exact lookup first (`min` = minute, `pc` = parsec, `Pa` = pascal, `kg` = kilogram, `Nm` = N·m, `L/100km`)
+    if let Some(u) = table.get(tok) {
+        return Ok(unit_def_to_parsed(u, None, prec));
+    }
+
+    // 2. Prefix + base lookup in O(1) per matching prefix (2-char prefixes like `da`, `Ki`..`Ei`, then 1-char)
     for pref in PREFIX_TABLE {
         if let Some(rest) = tok.strip_prefix(pref.sym)
             && !rest.is_empty()
         {
-            for u in UNIT_TABLE {
-                if u.sym == rest {
-                    let ok = if pref.pow2 > 0 { u.binary_prefixable } else { u.prefixable };
-                    if ok {
-                        return Ok(unit_def_to_parsed(u, Some(pref), prec));
-                    }
+            // Support lowercase liter `ml`, `cl`, `dl`, `ul`, `kl` without duplicating `l` in UNIT_TABLE
+            let base_key = if rest == "l" { "L" } else { rest };
+            if let Some(u) = table.get(base_key) {
+                let ok = if pref.pow2 > 0 { u.binary_prefixable } else { u.prefixable };
+                if ok {
+                    return Ok(unit_def_to_parsed(u, Some(pref), prec));
                 }
             }
         }
@@ -553,7 +589,7 @@ fn lookup_atom_unit_inner(tok: &str, prec: u32, span: Span, allow_alias: bool) -
 
     // 3. Friendly compound aliases & case-insensitive English unit names / plurals
     if allow_alias && let Some(canon) = lookup_alias_expr(tok) {
-        let mut parsed = parse_unit_expr_inner(canon, prec, span, false)?;
+        let mut parsed = parse_unit_expr_inner(canon, custom, prec, span, false)?;
         // Keep clean display label (use canonical pretty label for English words, or user shorthand for e.g. `sqft`/`psf`)
         if is_compact_shorthand_alias(tok) {
             parsed.ascii_label = tok.to_string();
@@ -592,7 +628,12 @@ fn lookup_alias_expr(tok: &str) -> Option<&'static str> {
         "mps" => Some("m/s"),
         "mpm" => Some("m/min"),
         "kmh" => Some("km/h"),
-        "kn" | "kt" | "kts" => Some("knot"),
+        "kn" | "kt" | "kts" | "knots" => Some("knot"),
+        "l/100km" => Some("L/100km"),
+        "dbm" => Some("dBm"),
+        "va" => Some("VA"),
+        "kva" => Some("kVA"),
+        "mva" => Some("MVA"),
         "scfm" => Some("cfm"),
         "rps" | "hertz" => Some("Hz"),
         "cpm" | "bpm" => Some("rpm"),
@@ -659,13 +700,13 @@ fn lookup_alias_expr(tok: &str) -> Option<&'static str> {
         "furlongs" => Some("furlong"),
         "chains" => Some("chain"),
         "rods" => Some("rod"),
-        "lightyears" | "light_year" | "light_years" => Some("ly"),
+        "lightyear" | "lightyears" | "light_year" | "light_years" => Some("ly"),
         "parsec" | "parsecs" => Some("pc"),
         "angstroms" => Some("angstrom"),
         // English area & volume names
         "acre" | "acres" => Some("acre"),
         "hectare" | "hectares" => Some("ha"),
-        "liter" | "liters" | "litre" | "litres" => Some("L"),
+        "l" | "liter" | "liters" | "litre" | "litres" => Some("L"),
         "milliliter" | "milliliters" | "millilitre" | "millilitres" => Some("mL"),
         "gallon" | "gallons" => Some("gal"),
         "quart" | "quarts" => Some("qt"),
@@ -686,7 +727,7 @@ fn lookup_alias_expr(tok: &str) -> Option<&'static str> {
         "grain" | "grains" => Some("gr"),
         "carat" | "carats" => Some("ct"),
         "tons" | "shortton" => Some("ton"),
-        "tonnes" | "metric_ton" | "metric_tons" => Some("t"),
+        "tonne" | "tonnes" | "metric_ton" | "metric_tons" => Some("t"),
         "ukton" | "longtons" => Some("longton"),
         // English time names
         "sec" | "secs" | "second" | "seconds" => Some("s"),
@@ -694,7 +735,7 @@ fn lookup_alias_expr(tok: &str) -> Option<&'static str> {
         "usec" | "microsecond" | "microseconds" => Some("us"),
         "nsec" | "nanosecond" | "nanoseconds" => Some("ns"),
         "mins" | "minute" | "minutes" => Some("min"),
-        "hrs" | "hour" | "hours" => Some("h"),
+        "hr" | "hrs" | "hour" | "hours" => Some("h"),
         "days" => Some("day"),
         "wks" | "week" | "weeks" => Some("wk"),
         "month" | "months" => Some("mo"),
@@ -842,15 +883,45 @@ enum UTok {
 /// Iterative bounded unit expression parser supporting `m/s^2`, `kg*m^2/s^2`, `J/(mol*K)`, `m^-2`,
 /// shorthands (`fpm`, `cfm`, `gpm`, `sqft`, `inH2O`), and English phrases (`"feet per minute"`).
 pub fn parse_unit_expr(raw: &str, prec: u32, span: Span) -> EvalResult<ParsedUnit> {
-    parse_unit_expr_inner(raw, prec, span, true)
+    parse_unit_expr_inner::<std::collections::hash_map::RandomState>(raw, None, prec, span, true)
 }
 
-fn parse_unit_expr_inner(raw: &str, prec: u32, span: Span, allow_alias: bool) -> EvalResult<ParsedUnit> {
+/// Unit expression parser that also resolves session-defined custom units from `(defunit ...)`.
+pub fn parse_unit_expr_with_custom<S: std::hash::BuildHasher>(
+    raw: &str,
+    custom: &HashMap<String, ParsedUnit, S>,
+    prec: u32,
+    span: Span,
+) -> EvalResult<ParsedUnit> {
+    parse_unit_expr_inner(raw, Some(custom), prec, span, true)
+}
+
+fn parse_unit_expr_inner<S: std::hash::BuildHasher>(
+    raw: &str,
+    custom: Option<&HashMap<String, ParsedUnit, S>>,
+    prec: u32,
+    span: Span,
+    allow_alias: bool,
+) -> EvalResult<ParsedUnit> {
     // Support human-readable `"feet per minute"` / `"meters per second"` inside quoted strings
     let collapsed = raw.trim().replace(" per ", "/").replace(" PER ", "/");
     let norm = normalize_unit_str(&collapsed);
     if norm.is_empty() {
         return Err(Diagnostic::dimension(span, "Empty unit expression"));
+    }
+
+    // Fast path for exact compound unit literals like `L/100km` or custom units
+    if let Some(cu) = custom.and_then(|m| m.get(norm.as_str())) {
+        return Ok(cu.clone());
+    }
+    if let Some(u) = unit_table_map().get(norm.as_str()) {
+        return Ok(unit_def_to_parsed(u, None, prec));
+    }
+    if allow_alias
+        && norm.eq_ignore_ascii_case("l/100km")
+        && let Some(u) = unit_table_map().get("L/100km")
+    {
+        return Ok(unit_def_to_parsed(u, None, prec));
     }
 
     // Tokenize unit expression
@@ -906,7 +977,7 @@ fn parse_unit_expr_inner(raw: &str, prec: u32, span: Span, allow_alias: bool) ->
     if toks.len() == 1
         && let UTok::Atom(a) = &toks[0]
     {
-        return lookup_atom_unit_inner(a, prec, span, allow_alias);
+        return lookup_atom_unit_inner(a, custom, prec, span, allow_alias);
     }
 
     // Iterative shunting-yard over `*`, `/`, `^`, `(`, `)` with bounded paren depth
@@ -918,7 +989,7 @@ fn parse_unit_expr_inner(raw: &str, prec: u32, span: Span, allow_alias: bool) ->
     while idx < toks.len() {
         match &toks[idx] {
             UTok::Atom(a) => {
-                let mut u = lookup_atom_unit_inner(a, prec, span, allow_alias)?;
+                let mut u = lookup_atom_unit_inner(a, custom, prec, span, allow_alias)?;
                 if idx + 2 < toks.len() && matches!(toks[idx + 1], UTok::Caret) {
                     if let UTok::Int(exp) = toks[idx + 2] {
                         u = pow_parsed_unit(&u, exp, prec, span)?;
@@ -1001,6 +1072,12 @@ fn pow_parsed_unit(u: &ParsedUnit, exp: i32, prec: u32, span: Span) -> EvalResul
             "Cannot raise offset temperature unit (°C/°F) to a power; use K or dC/dF",
         ));
     }
+    if u.tag == UnitTag::PowerDbm {
+        return Err(Diagnostic::dimension(
+            span,
+            "Cannot raise logarithmic unit 'dBm' to a power; convert to W or mW first",
+        ));
+    }
     let dim = u.dim.pow_int(exp, span)?;
     let scale = u.scale.pow_int(exp, prec);
     Ok(ParsedUnit {
@@ -1022,6 +1099,12 @@ fn apply_unit_op(vals: &mut Vec<ParsedUnit>, op: &UTok, prec: u32, span: Span) -
             "Cannot multiply or divide offset temperature units (°C/°F); use K or dC/dF",
         ));
     }
+    if lhs.tag == UnitTag::PowerDbm || rhs.tag == UnitTag::PowerDbm {
+        return Err(Diagnostic::dimension(
+            span,
+            "Cannot combine logarithmic unit 'dBm' in a compound unit; use W or mW",
+        ));
+    }
     let (dim, scale) = match op {
         UTok::Star => (lhs.dim.mul(rhs.dim, span)?, lhs.scale.mul(&rhs.scale, prec)),
         UTok::Slash => (lhs.dim.div(rhs.dim, span)?, lhs.scale.div(&rhs.scale, prec)),
@@ -1036,6 +1119,16 @@ fn apply_unit_op(vals: &mut Vec<ParsedUnit>, op: &UTok, prec: u32, span: Span) -
         pretty_label: String::new(),
     });
     Ok(())
+}
+
+fn is_unit_token_boundary(s: &str, idx: usize) -> bool {
+    if idx == 0 {
+        return true;
+    }
+    s[..idx]
+        .chars()
+        .next_back()
+        .is_some_and(|ch| matches!(ch, '/' | '(' | ' ' | '·' | '*'))
 }
 
 /// Convert clean ASCII unit label (`m/s^2`, `kOhm`, `uF`, `degC`) to pretty Unicode (`m/s²`, `kΩ`, `μF`, `°C`).
@@ -1068,16 +1161,30 @@ pub fn prettify_unit_label(ascii: &str) -> String {
                 continue;
             }
         }
-        // Replace prefix `u` before an uppercase/unit letter with `μ` (e.g., `uF`, `uH`, `um`, `us`)
-        if bytes[i] == b'u'
-            && (i == 0 || matches!(bytes[i - 1], b'/' | b'(' | b' '))
-            && i + 1 < bytes.len()
-            && bytes[i + 1].is_ascii_alphabetic()
-            && !s[i..].starts_with("unit")
-        {
-            out.push('μ');
-            i += 1;
-            continue;
+        // Replace SI micro prefix `u` with `μ` ONLY when it prefixes a real prefixable unit
+        // (e.g., `uF` -> `μF`, `um` -> `μm`, `uΩ` -> `μΩ`), NEVER mangling standalone units
+        // like `ukgal`, `ukpt`, `ukfloz`, or `unit`.
+        if bytes[i] == b'u' && is_unit_token_boundary(&s, i) && i + 1 < bytes.len() {
+            let mut end = i + 1;
+            while end < bytes.len() {
+                let ch = s[end..].chars().next().unwrap_or(' ');
+                if ch.is_ascii_alphabetic() || ch == 'Ω' {
+                    end += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            let tok_str = &s[i..end];
+            let rest_str = &s[i + 1..end];
+            let rest_lookup = if rest_str == "Ω" { "Ohm" } else if rest_str == "l" { "L" } else { rest_str };
+            let table = unit_table_map();
+            if !table.contains_key(tok_str)
+                && table.get(rest_lookup).is_some_and(|u| u.prefixable)
+            {
+                out.push('μ');
+                i += 1;
+                continue;
+            }
         }
         let ch = s[i..].chars().next().unwrap_or(' ');
         out.push(ch);

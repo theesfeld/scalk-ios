@@ -64,18 +64,33 @@ struct OpenContainer {
 /// Supports:
 /// - Classic Lisp S-expressions: `(* 5 6)`, `(defun f (x) (* x x))`
 /// - Bare one-off prefix lines: `* 5 6` -> `(* 5 6)`, `conv 100 fpm m/s`
-/// - PEMDAS algebraic expressions: `2 + 3 * 4`, `(2 + 3) * 4`, `2*x + 1`, `x^2`
+/// - PEMDAS algebraic expressions: `2 + 3 * 4`, `(2 + 3) * 4`, `2*x + 1`, `x^2`, `10-5`
+/// - Implicit multiplication: `2pi`, `3x`, `2(3+4)`, `(2+3)(4+5)`
 /// - Equation functions & calls: `f(x) = x^2 + 2*x + 1`, `hyp(a, b) = sqrt(a^2 + b^2)`, `f(5)`, `x = 10`
+/// - Ergonomic auto-closing of unbalanced `(` / `[` at end of input.
 pub fn parse_program(src: &str) -> EvalResult<Vec<Expr>> {
     let tokens = tokenize(src, false)?;
-    let raw_forms = parse_tokens_raw(&tokens, true)?;
-    Ok(group_top_level_lines(&raw_forms))
+    parse_program_with_tokens(&tokens)
+}
+
+/// Parse all top-level forms from an already-tokenized slice (avoids double lexing in buffer eval).
+pub fn parse_program_with_tokens(tokens: &[Token]) -> EvalResult<Vec<Expr>> {
+    let raw_forms = parse_tokens_raw(tokens, true, true, false)?;
+    Ok(group_top_level_lines(&raw_forms, false))
+}
+
+/// Tolerant parser for live as-you-type preview: auto-closes unbalanced parens/brackets
+/// and ignores dangling trailing binary operators (e.g. `2 + `, `sin(3 +`).
+pub fn parse_preview_program(src: &str) -> EvalResult<Vec<Expr>> {
+    let tokens = tokenize(src, false)?;
+    let raw_forms = parse_tokens_raw(&tokens, true, true, true)?;
+    Ok(group_top_level_lines(&raw_forms, true))
 }
 
 /// Parse strictly as Lisp S-expressions without bare-line implicit wrapping (used for built-in prelude).
 pub fn parse_strict_lisp(src: &str) -> EvalResult<Vec<Expr>> {
     let tokens = tokenize(src, false)?;
-    parse_tokens_raw(&tokens, false)
+    parse_tokens_raw(&tokens, false, false, false)
 }
 
 fn is_math_call_ident(name: &str) -> bool {
@@ -85,36 +100,87 @@ fn is_math_call_ident(name: &str) -> bool {
     (first.is_alphabetic() || first == '_') && !name.starts_with("phys:")
 }
 
-fn parse_tokens_raw(tokens: &[Token], allow_math_syntax: bool) -> EvalResult<Vec<Expr>> {
+fn parse_tokens_raw(
+    tokens: &[Token],
+    allow_math_syntax: bool,
+    auto_close: bool,
+    tolerant_preview: bool,
+) -> EvalResult<Vec<Expr>> {
     let mut stack: Vec<OpenContainer> = Vec::new();
     let mut top: Vec<Expr> = Vec::new();
     let mut pending_prefixes: Vec<(PrefixWrap, Span)> = Vec::new();
+    let mut last_span: Option<Span> = None;
 
     for tok in tokens {
+        if !matches!(
+            tok.kind,
+            TokKind::Comment | TokKind::CommentHeading | TokKind::ResultComment | TokKind::ErrorComment
+        ) {
+            last_span = Some(tok.span);
+        }
         match &tok.kind {
             TokKind::LParen | TokKind::LBracket | TokKind::VecStart => {
                 if stack.len() >= MAX_AST_DEPTH {
                     return Err(Diagnostic::depth_limit(tok.span, MAX_AST_DEPTH));
                 }
-                // Detect adjacent math call syntax `f(x)` / `hyp(a, b)` (zero whitespace before `(`)
+                // Detect adjacent math call syntax `f(x)` / `hyp(a, b)` or `2sin(x)` (zero whitespace before `(`)
                 let math_call_head = if allow_math_syntax
                     && tok.kind == TokKind::LParen
                     && pending_prefixes.is_empty()
                 {
                     let target_items = stack.last_mut().map_or(&mut top, |f| &mut f.items);
-                    let is_adj = target_items.last().is_some_and(|prev| {
-                        prev.span.end() == tok.span.off
-                            && matches!(&prev.kind, ExprKind::Sym(s) if is_math_call_ident(s))
-                    });
-                    if is_adj {
-                        let prev = target_items.pop().unwrap();
-                        if let ExprKind::Sym(name) = prev.kind {
-                            Some((name, prev.span))
-                        } else {
-                            None
+                    let adj_kind = target_items.last().and_then(|prev| {
+                        if prev.span.end() != tok.span.off {
+                            return None;
                         }
-                    } else {
-                        None
+                        match &prev.kind {
+                            ExprKind::Sym(s) if is_math_call_ident(s) => Some(0u8),
+                            ExprKind::Num(s)
+                                if split_num_ident_suffix(s)
+                                    .is_some_and(|(_, id)| is_math_call_ident(id)) =>
+                            {
+                                Some(1u8)
+                            }
+                            _ => None,
+                        }
+                    });
+                    match adj_kind {
+                        Some(0) => {
+                            let prev = target_items.pop().unwrap();
+                            if let ExprKind::Sym(name) = prev.kind {
+                                Some((name, prev.span))
+                            } else {
+                                None
+                            }
+                        }
+                        Some(1) => {
+                            let prev = target_items.pop().unwrap();
+                            if let ExprKind::Num(raw) = prev.kind
+                                && let Some((num_part, id_part)) = split_num_ident_suffix(&raw)
+                            {
+                                let split_len = num_part.len().min(prev.span.len);
+                                let num_span = Span::new(
+                                    prev.span.off,
+                                    split_len,
+                                    prev.span.line,
+                                    prev.span.col,
+                                );
+                                let id_span = Span::new(
+                                    prev.span.off + split_len,
+                                    prev.span.len.saturating_sub(split_len),
+                                    prev.span.line,
+                                    prev.span.col + split_len as u32,
+                                );
+                                target_items.push(Expr::new(
+                                    ExprKind::Num(num_part.to_string()),
+                                    num_span,
+                                ));
+                                Some((id_part.to_string(), id_span))
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
                     }
                 } else {
                     None
@@ -142,8 +208,12 @@ fn parse_tokens_raw(tokens: &[Token], allow_math_syntax: bool) -> EvalResult<Vec
             }
             TokKind::RParen | TokKind::RBracket => {
                 if !pending_prefixes.is_empty() {
-                    let (_, sp) = pending_prefixes[0];
-                    return Err(Diagnostic::syntax(sp, "Dangling quote/unquote before closing delimiter"));
+                    if tolerant_preview {
+                        pending_prefixes.clear();
+                    } else {
+                        let (_, sp) = pending_prefixes[0];
+                        return Err(Diagnostic::syntax(sp, "Dangling quote/unquote before closing delimiter"));
+                    }
                 }
                 let Some(frame) = stack.pop() else {
                     let ch = if tok.kind == TokKind::RParen { ')' } else { ']' };
@@ -179,13 +249,15 @@ fn parse_tokens_raw(tokens: &[Token], allow_math_syntax: bool) -> EvalResult<Vec
                     frame.open_span.line,
                     frame.open_span.col,
                 );
+                let can_math = allow_math_syntax && frame.pending_prefixes.is_empty();
                 let mut expr = build_container_expr(
                     frame.kind,
                     frame.items,
                     frame.arg_groups,
                     frame.dot_pos,
                     full_span,
-                    allow_math_syntax,
+                    can_math,
+                    tolerant_preview,
                 )?;
                 expr = apply_prefixes(expr, frame.pending_prefixes);
                 push_expr(&mut stack, &mut top, expr)?;
@@ -237,22 +309,67 @@ fn parse_tokens_raw(tokens: &[Token], allow_math_syntax: bool) -> EvalResult<Vec
         }
     }
 
-    if let Some(unclosed) = stack.pop() {
-        let open_ch = match unclosed.kind {
-            ContainerKind::Paren | ContainerKind::MathCall { .. } => "(",
-            ContainerKind::Bracket => "[",
-            ContainerKind::LitVec => "#(",
-        };
-        return Err(Diagnostic::syntax(
-            unclosed.open_span,
-            format!(
-                "Unclosed '{open_ch}' opened at line {}, col {}",
-                unclosed.open_span.line, unclosed.open_span.col
-            ),
-        ));
+    if !pending_prefixes.is_empty() {
+        if tolerant_preview {
+            pending_prefixes.clear();
+        } else {
+            let (_, sp) = pending_prefixes[0];
+            return Err(Diagnostic::syntax(sp, "Dangling quote/unquote at end of input"));
+        }
     }
-    if let Some((_, sp)) = pending_prefixes.first() {
-        return Err(Diagnostic::syntax(*sp, "Dangling quote/unquote at end of input"));
+
+    if !stack.is_empty() {
+        if !auto_close {
+            let unclosed = stack.pop().unwrap();
+            let open_ch = match unclosed.kind {
+                ContainerKind::Paren | ContainerKind::MathCall { .. } => "(",
+                ContainerKind::Bracket => "[",
+                ContainerKind::LitVec => "#(",
+            };
+            return Err(Diagnostic::syntax(
+                unclosed.open_span,
+                format!(
+                    "Unclosed '{open_ch}' opened at line {}, col {}",
+                    unclosed.open_span.line, unclosed.open_span.col
+                ),
+            ));
+        }
+        // Ergonomic auto-close for unbalanced `(` / `[` on eval & preview
+        let end_off = last_span.map_or(0, Span::end);
+        while let Some(frame) = stack.pop() {
+            // In preview mode, ignore a dangling empty `(` right after a binary op like `2 + (`
+            if tolerant_preview
+                && frame.kind == ContainerKind::Paren
+                && frame.items.is_empty()
+                && frame.pending_prefixes.is_empty()
+            {
+                let parent_items = stack.last().map_or(&top, |p| &p.items);
+                let after_op = parent_items.last().is_some_and(|e| {
+                    matches!(&e.kind, ExprKind::Sym(s) if infix_prec(s).is_some())
+                });
+                if after_op {
+                    continue;
+                }
+            }
+            let full_span = Span::new(
+                frame.open_span.off,
+                end_off.max(frame.open_span.end()).saturating_sub(frame.open_span.off),
+                frame.open_span.line,
+                frame.open_span.col,
+            );
+            let can_math = allow_math_syntax && frame.pending_prefixes.is_empty();
+            let mut expr = build_container_expr(
+                frame.kind,
+                frame.items,
+                frame.arg_groups,
+                frame.dot_pos,
+                full_span,
+                can_math,
+                tolerant_preview,
+            )?;
+            expr = apply_prefixes(expr, frame.pending_prefixes);
+            push_expr(&mut stack, &mut top, expr)?;
+        }
     }
 
     Ok(top)
@@ -301,6 +418,7 @@ fn build_container_expr(
     dot_pos: Option<usize>,
     span: Span,
     allow_math_syntax: bool,
+    tolerant_preview: bool,
 ) -> EvalResult<Expr> {
     match kind {
         ContainerKind::Bracket => Ok(Expr::new(ExprKind::EvalVec(items), span)),
@@ -311,8 +429,10 @@ fn build_container_expr(
             if arg_groups.is_empty() {
                 // No commas: `f()`, `f(5)`, `f(x + 1)`, `f(x^2 + 1)`, or space-separated `hyp(a b)`
                 if !items.is_empty() {
-                    let expanded = expand_compact_math_slice(&items);
-                    if is_algebraic_infix(&expanded)
+                    let expanded = expand_math_sequence(&items, tolerant_preview);
+                    if expanded.len() == 1 {
+                        call.push(expanded[0].clone());
+                    } else if is_algebraic_infix(&expanded)
                         && let Some(converted) = shunting_yard_infix(&expanded, span)
                     {
                         call.push(converted);
@@ -333,7 +453,7 @@ fn build_container_expr(
                         grp[0].span.line,
                         grp[0].span.col,
                     );
-                    call.push(finalize_math_expr_slice(&grp, g_span));
+                    call.push(finalize_math_expr_slice(&grp, g_span, tolerant_preview));
                 }
             }
             Ok(Expr::new(ExprKind::List(call), span))
@@ -346,13 +466,22 @@ fn build_container_expr(
                 let tail = items.pop().unwrap();
                 return Ok(Expr::new(ExprKind::DottedList(items, Box::new(tail)), span));
             }
-            // Check for algebraic PEMDAS grouping inside parens: `(2 + 3)`, `(x^2 + 1)`, `(pi/2)`
+            // Check for algebraic PEMDAS grouping inside parens: `(2 + 3)`, `(x^2 + 1)`, `(pi/2)`, `(2pi)`
             if allow_math_syntax && !starts_with_unit_or_lisp_form(&items) {
-                let expanded = expand_compact_math_slice(&items);
+                let expanded = expand_math_sequence(&items, tolerant_preview);
+                if expanded.len() == 1 && (items.len() > 1 || expanded[0] != items[0]) {
+                    return Ok(expanded.into_iter().next().unwrap());
+                }
                 if is_algebraic_infix(&expanded)
                     && let Some(converted) = shunting_yard_infix(&expanded, span)
                 {
                     return Ok(converted);
+                }
+                // Preserve Lisp prefix forms like `(+ 2 3)` and `(f x)` while still expanding
+                // compact math arguments like `(+ 2pi 1)` or `(+ 10-5 2)`.
+                if items.len() >= 2 && matches!(items[0].kind, ExprKind::Sym(_)) {
+                    let rewritten = expand_lisp_call_args(&items, tolerant_preview);
+                    return Ok(Expr::new(ExprKind::List(rewritten), span));
                 }
             }
             // Unwrap single-number math grouping `(5)` -> `5`
@@ -370,9 +499,10 @@ fn starts_with_unit_or_lisp_form(items: &[Expr]) -> bool {
     };
     matches!(
         s.as_str(),
-        "u" | "qty" | "to" | "convert" | "conv" | "cv" | "mag" | "quote" | "defun" | "define"
-        | "lambda" | "fn" | "λ" | "let" | "let*" | "setq" | "set!" | "cond" | "if" | "doc"
-        | "apropos" | "const-info" | "element"
+        "u" | "qty" | "to" | "convert" | "conv" | "cv" | "mag" | "defunit" | "quote" | "defun"
+        | "define" | "lambda" | "fn" | "λ" | "let" | "let*" | "setq" | "set!" | "undef"
+        | "reset!" | "cond" | "if" | "when" | "unless" | "begin" | "progn" | "and" | "or"
+        | "doc" | "apropos" | "const-info" | "element" | "env"
     )
 }
 
@@ -383,8 +513,9 @@ fn starts_with_unit_or_lisp_form(items: &[Expr]) -> bool {
 /// - `conv 100 fpm m/s` -> `(conv 100 fpm m/s)`
 /// - `2 + 3 * 4` -> `(+ 2 (* 3 4))` (PEMDAS!)
 /// - `(2 + 3) * 4` -> `(* (+ 2 3) 4)` (PEMDAS!)
+/// - `2(3+4)` / `(2+3)(4+5)` / `2pi` / `10-5` -> implicit multiplication & compact subtraction!
 /// - `(* 5 6)` stays `(* 5 6)` untouched.
-fn group_top_level_lines(forms: &[Expr]) -> Vec<Expr> {
+fn group_top_level_lines(forms: &[Expr], tolerant_preview: bool) -> Vec<Expr> {
     let mut out = Vec::with_capacity(forms.len());
     let mut idx = 0;
 
@@ -407,30 +538,35 @@ fn group_top_level_lines(forms: &[Expr]) -> Vec<Expr> {
         );
 
         if count == 1 {
-            // Also support compact single-token algebraic lines like `2^10`, `2*3+4`, `pi/2`
-            let expanded = expand_compact_math_slice(slice);
+            // Also support compact single-token algebraic lines like `2^10`, `2*3+4`, `pi/2`, `10-5`, `2pi`
+            let expanded = expand_math_sequence(slice, tolerant_preview);
             if expanded.len() >= 3
                 && is_algebraic_infix(&expanded)
                 && let Some(expr) = shunting_yard_infix(&expanded, line_span)
             {
                 out.push(expr);
+            } else if expanded.len() == 1 {
+                out.push(expanded.into_iter().next().unwrap());
             } else {
                 out.push(first.clone());
             }
-        } else if let Some(def_expr) = try_parse_equation_def(slice, line_span) {
+        } else if let Some(def_expr) = try_parse_equation_def(slice, line_span, tolerant_preview) {
             out.push(def_expr);
         } else if starts_with_unit_or_lisp_form(slice) {
             out.push(Expr::new(ExprKind::List(slice.to_vec()), line_span));
         } else {
-            let expanded = expand_compact_math_slice(slice);
-            if is_algebraic_infix(&expanded) {
+            let expanded = expand_math_sequence(slice, tolerant_preview);
+            if expanded.len() == 1 {
+                out.push(expanded.into_iter().next().unwrap());
+            } else if is_algebraic_infix(&expanded) {
                 if let Some(expr) = shunting_yard_infix(&expanded, line_span) {
                     out.push(expr);
                 } else {
                     out.extend_from_slice(slice);
                 }
             } else if should_wrap_bare_prefix(slice) {
-                out.push(Expr::new(ExprKind::List(slice.to_vec()), line_span));
+                let rewritten = expand_lisp_call_args(slice, tolerant_preview);
+                out.push(Expr::new(ExprKind::List(rewritten), line_span));
             } else {
                 // Multiple independent parenthesized forms on one line: `(* 2 3) (+ 4 5)`
                 out.extend_from_slice(slice);
@@ -445,7 +581,11 @@ fn group_top_level_lines(forms: &[Expr]) -> Vec<Expr> {
 /// - `f(x) = x^2 + 2*x + 1` -> `(defun f (x) (+ (+ (expt x 2) (* 2 x)) 1))`
 /// - `hyp(a, b) = sqrt(a^2 + b^2)` -> `(defun hyp (a b) (sqrt (+ (expt a 2) (expt b 2))))`
 /// - `r = 5` -> `(define r 5)`
-fn try_parse_equation_def(slice: &[Expr], line_span: Span) -> Option<Expr> {
+fn try_parse_equation_def(
+    slice: &[Expr],
+    line_span: Span,
+    tolerant_preview: bool,
+) -> Option<Expr> {
     if slice.len() < 3 {
         return None;
     }
@@ -462,7 +602,7 @@ fn try_parse_equation_def(slice: &[Expr], line_span: Span) -> Option<Expr> {
         rhs[0].span.line,
         rhs[0].span.col,
     );
-    let body = finalize_math_expr_slice(rhs, rhs_span);
+    let body = finalize_math_expr_slice(rhs, rhs_span, tolerant_preview);
 
     // Case 1: Function equation `f(x, y) = rhs`
     if let ExprKind::List(lhs_items) = &slice[0].kind
@@ -501,8 +641,9 @@ fn try_parse_equation_def(slice: &[Expr], line_span: Span) -> Option<Expr> {
 }
 
 /// Convert an expression slice (from an equation RHS or a `f(arg1, arg2)` argument) into a single `Expr`,
-/// supporting compact PEMDAS (`x^2 + 2*x + 1`), spaced PEMDAS (`2 + 3 * 4`), and bare prefix (`* x x`).
-fn finalize_math_expr_slice(items: &[Expr], span: Span) -> Expr {
+/// supporting compact PEMDAS (`x^2 + 2*x + 1`), spaced PEMDAS (`2 + 3 * 4`), implicit multiplication,
+/// and bare prefix (`* x x`).
+fn finalize_math_expr_slice(items: &[Expr], span: Span, tolerant_preview: bool) -> Expr {
     if items.is_empty() {
         return Expr::new(ExprKind::List(Vec::new()), span);
     }
@@ -513,7 +654,7 @@ fn finalize_math_expr_slice(items: &[Expr], span: Span) -> Expr {
             Expr::new(ExprKind::List(items.to_vec()), span)
         };
     }
-    let expanded = expand_compact_math_slice(items);
+    let expanded = expand_math_sequence(items, tolerant_preview);
     if expanded.len() == 1 {
         return expanded[0].clone();
     }
@@ -522,23 +663,271 @@ fn finalize_math_expr_slice(items: &[Expr], span: Span) -> Expr {
     {
         return expr;
     }
-    Expr::new(ExprKind::List(items.to_vec()), span)
+    Expr::new(ExprKind::List(expand_lisp_call_args(items, tolerant_preview)), span)
 }
 
-/// Split compact algebraic tokens (`x^2`, `2*x`, `2*x+1`, `pi/2`, `^2`) into separate `Expr` items
-/// while preserving exact rationals (`1/2`, `-3/4`), complex literals (`3+4i`), scientific notation (`1e-5`),
-/// `phys:` constants, and Lisp kebab-case identifiers (`sym-deriv`, `molar-mass`).
-fn expand_compact_math_slice(items: &[Expr]) -> Vec<Expr> {
+/// Expand compact math arguments inside a prefix Lisp call (e.g. `(+ 2pi 1)`, `(+ 10-5 2)`,
+/// `(+ 2(3+4) 1)`) without disturbing normal Lisp prefix calls like `(f x)` or `(+ 2 3)`.
+fn expand_lisp_call_args(items: &[Expr], tolerant_preview: bool) -> Vec<Expr> {
+    if items.len() < 2 {
+        return items.to_vec();
+    }
     let mut out = Vec::with_capacity(items.len());
+    out.push(items[0].clone());
+    let mut i = 1;
+    while i < items.len() {
+        // Check for adjacent value group starting at `i` (e.g. `2(3+4)`, `(2+3)(4+5)`, `√9`)
+        let mut j = i + 1;
+        while j < items.len() && is_adjacent_math_pair(&items[j - 1], &items[j]) {
+            j += 1;
+        }
+        let group = &items[i..j];
+        let g_span = Span::new(
+            group[0].span.off,
+            group[group.len() - 1].span.end().saturating_sub(group[0].span.off),
+            group[0].span.line,
+            group[0].span.col,
+        );
+        let expanded = expand_math_sequence(group, tolerant_preview);
+        if expanded.len() == 1 {
+            out.push(expanded.into_iter().next().unwrap());
+        } else if is_algebraic_infix(&expanded)
+            && let Some(expr) = shunting_yard_infix(&expanded, g_span)
+        {
+            out.push(expr);
+        } else {
+            out.extend_from_slice(group);
+        }
+        i = j;
+    }
+    out
+}
+
+fn is_adjacent_math_pair(prev: &Expr, next: &Expr) -> bool {
+    if prev.span.end() != next.span.off {
+        return false;
+    }
+    if is_unicode_sqrt_sym(prev) && is_value_expr(next) {
+        return true;
+    }
+    can_implicit_mul(prev, next)
+}
+
+fn is_unicode_sqrt_sym(e: &Expr) -> bool {
+    matches!(&e.kind, ExprKind::Sym(s) if s == "sqrt" && e.span.len == 3)
+}
+
+fn is_infix_op_expr(e: &Expr) -> bool {
+    matches!(&e.kind, ExprKind::Sym(s) if infix_prec(s).is_some())
+}
+
+fn is_value_expr(e: &Expr) -> bool {
+    !is_infix_op_expr(e)
+        && matches!(
+            e.kind,
+            ExprKind::Num(_) | ExprKind::Sym(_) | ExprKind::List(_) | ExprKind::EvalVec(_)
+        )
+}
+
+/// True when two immediately adjacent (`prev.span.end() == next.span.off`) expressions
+/// represent implicit multiplication: `2(3+4)`, `(2+3)(4+5)`, `(2+3)x`, `(2+3)2`, `2sin(x)`, `2√9`.
+/// Never triggers when whitespace separates items (so `(f x)` and `(+ 2 3)` stay untouched!).
+fn can_implicit_mul(prev: &Expr, next: &Expr) -> bool {
+    if prev.span.end() != next.span.off || is_infix_op_expr(prev) || is_infix_op_expr(next) {
+        return false;
+    }
+    matches!(
+        (&prev.kind, &next.kind),
+        (ExprKind::Num(_), ExprKind::List(_) | ExprKind::Sym(_))
+            | (ExprKind::List(_), ExprKind::List(_) | ExprKind::Num(_) | ExprKind::Sym(_))
+    )
+}
+
+/// Full algebraic expansion pipeline for an expression sequence:
+/// 1. Splits compact algebraic atoms (`x^2`, `2*x`, `10-5`, `2pi`, `3x`) while preserving
+///    exact rationals (`1/2`), complex literals (`3+4i`), scientific notation (`1e-5`),
+///    radix literals (`0xff`), `phys:` constants, and kebab-case symbols (`sym-deriv`).
+/// 2. Collapses adjacent Unicode square roots (`√9` -> `(sqrt 9)`, `√√16` -> `(sqrt (sqrt 16))`).
+/// 3. Inserts implicit `*` between immediately adjacent expressions (`2(3+4)`, `(2+3)(4+5)`).
+/// 4. In preview mode, strips dangling trailing binary operators (`2 + `, `sin(3 +`).
+fn expand_math_sequence(items: &[Expr], tolerant_preview: bool) -> Vec<Expr> {
+    let mut flat = Vec::with_capacity(items.len());
     for item in items {
         match &item.kind {
             ExprKind::Sym(s) | ExprKind::Num(s) if should_split_compact_math(s) => {
-                split_compact_math_atom(s, item.span, &mut out);
+                split_compact_math_atom(s, item.span, &mut flat);
             }
-            _ => out.push(item.clone()),
+            _ => flat.push(item.clone()),
         }
     }
+
+    // Collapse adjacent Unicode `√` right-to-left: `√9` -> `(sqrt 9)`, `√√16` -> `(sqrt (sqrt 16))`
+    let mut collapsed: Vec<Expr> = Vec::with_capacity(flat.len());
+    for item in flat.into_iter().rev() {
+        if is_unicode_sqrt_sym(&item)
+            && let Some(arg) = collapsed.last()
+            && item.span.end() == arg.span.off
+            && is_value_expr(arg)
+        {
+            let arg = collapsed.pop().unwrap();
+            let sp = Span::new(
+                item.span.off,
+                arg.span.end().saturating_sub(item.span.off),
+                item.span.line,
+                item.span.col,
+            );
+            collapsed.push(Expr::new(ExprKind::List(vec![item, arg]), sp));
+        } else {
+            collapsed.push(item);
+        }
+    }
+    collapsed.reverse();
+
+    // Insert implicit `*` between immediately adjacent expressions (`2(3+4)`, `(2+3)(4+5)`, `2√9`)
+    let mut out: Vec<Expr> = Vec::with_capacity(collapsed.len());
+    for item in collapsed {
+        if let Some(prev) = out.last()
+            && can_implicit_mul(prev, &item)
+        {
+            let mul_span = Span::new(item.span.off, 0, item.span.line, item.span.col);
+            out.push(Expr::new(ExprKind::Sym("*".to_string()), mul_span));
+        }
+        out.push(item);
+    }
+
+    // In tolerant preview mode, strip dangling trailing binary operators (e.g. `2 + `, `5 * `)
+    if tolerant_preview {
+        let is_hof_head = matches!(out.first().map(|e| &e.kind), Some(ExprKind::Sym(s)) if is_hof_symbol(s));
+        if !is_hof_head {
+            while out.len() >= 2
+                && matches!(
+                    out.last().map(|e| &e.kind),
+                    Some(ExprKind::Sym(s)) if infix_prec(s).is_some() || s == "=" || s == ":="
+                )
+            {
+                out.pop();
+            }
+        }
+    }
+
     out
+}
+
+/// Split a leading numeric literal glued directly to an identifier (e.g. `2pi` -> `("2", "pi")`,
+/// `3x` -> `("3", "x")`, `2.5π` -> `("2.5", "π")`, `2e` -> `("2", "e")`), while returning `None`
+/// for pure numbers, radix literals (`0xff`), scientific notation (`1e-5`), and complex literals (`3i`).
+fn split_num_ident_suffix(s: &str) -> Option<(&str, &str)> {
+    if s.len() < 2 || s.starts_with('#') || s.starts_with("phys:") {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut pos = 0;
+    if bytes[0] == b'+' || bytes[0] == b'-' {
+        pos = 1;
+        if pos >= bytes.len() {
+            return None;
+        }
+    }
+    // Never split radix literals: `0x...`, `0b...`, `0o...`
+    if pos + 1 < bytes.len()
+        && bytes[pos] == b'0'
+        && matches!(bytes[pos + 1], b'x' | b'X' | b'b' | b'B' | b'o' | b'O')
+    {
+        return None;
+    }
+    let mut has_digit = false;
+    while pos < bytes.len() && (bytes[pos].is_ascii_digit() || bytes[pos] == b'_') {
+        if bytes[pos].is_ascii_digit() {
+            has_digit = true;
+        }
+        pos += 1;
+    }
+    if pos < bytes.len() && bytes[pos] == b'.' {
+        pos += 1;
+        while pos < bytes.len() && (bytes[pos].is_ascii_digit() || bytes[pos] == b'_') {
+            if bytes[pos].is_ascii_digit() {
+                has_digit = true;
+            }
+            pos += 1;
+        }
+    }
+    if !has_digit {
+        return None;
+    }
+    // Optional scientific exponent (`e5`, `E-5`, `e+10`), ONLY when digits follow!
+    if pos < bytes.len() && matches!(bytes[pos], b'e' | b'E') {
+        let mut exp_pos = pos + 1;
+        if exp_pos < bytes.len() && matches!(bytes[exp_pos], b'+' | b'-') {
+            exp_pos += 1;
+        }
+        let exp_digits_start = exp_pos;
+        while exp_pos < bytes.len() && bytes[exp_pos].is_ascii_digit() {
+            exp_pos += 1;
+        }
+        if exp_pos > exp_digits_start {
+            pos = exp_pos;
+        }
+    }
+    if pos >= bytes.len() {
+        return None;
+    }
+    let num_part = &s[..pos];
+    let rest = &s[pos..];
+    // Preserve imaginary unit literals (`3i`, `2.5i`)
+    if rest == "i" {
+        return None;
+    }
+    let first_ch = rest.chars().next()?;
+    if first_ch.is_alphabetic() || first_ch == '_' {
+        Some((num_part, rest))
+    } else {
+        None
+    }
+}
+
+fn is_binary_minus_in_atom(s: &str, idx: usize, seg_start: usize, has_other_op: bool) -> bool {
+    let bytes = s.as_bytes();
+    if idx <= seg_start || idx + 1 >= bytes.len() {
+        return false;
+    }
+    // Preserve arrow identifiers (`deg->rad`, `list->vec`, `c->k`)
+    if bytes[idx + 1] == b'>' {
+        return false;
+    }
+    let prev = bytes[idx - 1];
+    // Preserve scientific notation exponents (`1e-5`, `2.5E-10`)
+    if matches!(prev, b'e' | b'E')
+        && idx >= seg_start + 2
+        && (bytes[idx - 2].is_ascii_digit() || bytes[idx - 2] == b'.')
+        && bytes[idx + 1].is_ascii_digit()
+    {
+        return false;
+    }
+    // Digit immediately before `-` is always subtraction (`10-5`, `10-x`, `x^2-1`, `3.5-1.2`)
+    if prev.is_ascii_digit() {
+        return true;
+    }
+    let seg = &s[seg_start..idx];
+    let next = bytes[idx + 1];
+    // Single variable or math constant minus a number (`x-1`, `pi-1`, `2*x-1`) while preserving `sym-deriv-1`
+    if (next.is_ascii_digit() || next == b'.')
+        && !seg.contains('-')
+        && (seg.len() == 1
+            || matches!(seg, "pi" | "tau" | "phi" | "ans" | "π" | "τ" | "φ")
+            || has_other_op)
+    {
+        return true;
+    }
+    // Single-letter algebraic difference inside a compound math token (`2*a-b`, `x*y-z`)
+    // while preserving kebab-case identifiers (`euler-gamma*2`, `sym-deriv`)
+    if has_other_op
+        && seg.len() == 1
+        && seg.as_bytes()[0].is_ascii_alphabetic()
+        && next.is_ascii_alphabetic()
+    {
+        return true;
+    }
+    false
 }
 
 fn should_split_compact_math(s: &str) -> bool {
@@ -560,10 +949,15 @@ fn should_split_compact_math(s: &str) -> bool {
             return false;
         }
     }
-    // Check if there is a real binary math operator (`^`, `*`, `/`, or non-exponent `+`)
+    if split_num_ident_suffix(s).is_some() {
+        return true;
+    }
+    // Check if there is a real binary math operator (`^`, `*`, `/`, non-exponent `+`, or binary `-`)
+    let mut has_other_op = false;
     for (idx, &b) in bytes.iter().enumerate() {
         if matches!(b, b'^' | b'*' | b'/') {
-            return true;
+            has_other_op = true;
+            break;
         }
         if b == b'+' && idx > 0 {
             let prev = bytes[idx - 1];
@@ -571,8 +965,17 @@ fn should_split_compact_math(s: &str) -> bool {
                 && idx >= 2
                 && (bytes[idx - 2].is_ascii_digit() || bytes[idx - 2] == b'.');
             if !is_sci_exp {
-                return true;
+                has_other_op = true;
+                break;
             }
+        }
+    }
+    if has_other_op {
+        return true;
+    }
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'-' && is_binary_minus_in_atom(s, idx, 0, false) {
+            return true;
         }
     }
     false
@@ -591,19 +994,45 @@ fn is_exact_rational_literal(s: &str) -> bool {
 
 fn split_compact_math_atom(s: &str, base_span: Span, out: &mut Vec<Expr>) {
     let bytes = s.as_bytes();
+    let exact_byte_len = s.len() == base_span.len;
+    let has_other_op = bytes.iter().enumerate().any(|(idx, &b)| {
+        matches!(b, b'^' | b'*' | b'/')
+            || (b == b'+'
+                && idx > 0
+                && !(matches!(bytes[idx - 1], b'e' | b'E')
+                    && idx >= 2
+                    && (bytes[idx - 2].is_ascii_digit() || bytes[idx - 2] == b'.')))
+    });
     let mut i = 0;
     let mut seg_start = 0;
+
+    let make_span = |off_delta: usize, len: usize| -> Span {
+        if exact_byte_len {
+            Span::new(
+                base_span.off + off_delta,
+                len,
+                base_span.line,
+                base_span.col + off_delta as u32,
+            )
+        } else {
+            base_span
+        }
+    };
 
     let push_seg = |slice: &str, off_delta: usize, out: &mut Vec<Expr>| {
         if slice.is_empty() {
             return;
         }
-        let sp = Span::new(
-            base_span.off + off_delta,
-            slice.len(),
-            base_span.line,
-            base_span.col + off_delta as u32,
-        );
+        if let Some((num_part, id_part)) = split_num_ident_suffix(slice) {
+            let num_sp = make_span(off_delta, num_part.len());
+            let mul_sp = make_span(off_delta + num_part.len(), 0);
+            let id_sp = make_span(off_delta + num_part.len(), id_part.len());
+            out.push(Expr::new(ExprKind::Num(num_part.to_string()), num_sp));
+            out.push(Expr::new(ExprKind::Sym("*".to_string()), mul_sp));
+            out.push(Expr::new(ExprKind::Sym(id_part.to_string()), id_sp));
+            return;
+        }
+        let sp = make_span(off_delta, slice.len());
         let kind = if crate::engine::lexer::looks_like_number(slice) {
             ExprKind::Num(slice.to_string())
         } else {
@@ -622,18 +1051,14 @@ fn split_compact_math_atom(s: &str, base_span: Span, out: &mut Vec<Expr>) {
                     && i >= seg_start + 2
                     && (bytes[i - 2].is_ascii_digit() || bytes[i - 2] == b'.'))
             }
+            b'-' => is_binary_minus_in_atom(s, i, seg_start, has_other_op),
             _ => false,
         };
         if is_op {
             push_seg(&s[seg_start..i], seg_start, out);
             // Handle `**` as single exponent operator
             let op_len = if b == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'*' { 2 } else { 1 };
-            let op_sp = Span::new(
-                base_span.off + i,
-                op_len,
-                base_span.line,
-                base_span.col + i as u32,
-            );
+            let op_sp = make_span(i, op_len);
             out.push(Expr::new(ExprKind::Sym(s[i..i + op_len].to_string()), op_sp));
             i += op_len;
             seg_start = i;
@@ -656,6 +1081,7 @@ fn should_wrap_bare_prefix(items: &[Expr]) -> bool {
 const fn infix_prec(sym: &str) -> Option<(u8, bool)> {
     // Returns (precedence, right_associative)
     match sym.as_bytes() {
+        b"+-" => Some((0, false)),
         b"+" | b"-" => Some((1, false)),
         b"*" | b"/" | b"%" => Some((2, false)),
         b"^" | b"**" => Some((3, true)),

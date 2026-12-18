@@ -1,18 +1,363 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// 🄯 COPYLEFT 2027 william@theesfeld.net — scalk for iOS & iPadOS
+
+import ActivityKit
 import AppIntents
 import Foundation
+import ScalkCore
+import WidgetKit
+#if canImport(UIKit)
+import UIKit
+#endif
 
-/// AppIntent launching scalk directly from Control Center, Lock Screen, Action Button, or Siri.
-/// Compiled into both `ScalkApp` and `ScalkWidgets` so ControlWidget actions open the main app seamlessly.
+// MARK: - Intent Errors
+
+/// Localized errors surfaced cleanly to Siri, Spotlight, and Shortcuts.
+public enum ScalkIntentError: Error, Sendable, CustomLocalizedStringResourceConvertible {
+    case emptyExpression
+    case invalidInput(String)
+    case evaluationFailed(String)
+
+    public var localizedStringResource: LocalizedStringResource {
+        switch self {
+        case .emptyExpression:
+            return "Please provide an expression to calculate."
+        case .invalidInput(let message):
+            return "\(message)"
+        case .evaluationFailed(let message):
+            return "\(message)"
+        }
+    }
+}
+
+// MARK: - Headless ScalkCore FFI Evaluator
+
+private struct HeadlessEvalWireJSON: Decodable, Sendable {
+    let ok: Bool
+    let primary: String?
+    let secondary: String?
+    let secondaryIsExact: Bool?
+    let exact: Bool?
+    let error: String?
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case primary
+        case secondary
+        case secondaryIsExact = "secondary_is_exact"
+        case exact
+        case error
+    }
+}
+
+private struct HeadlessEvalOutcome: Sendable {
+    let ok: Bool
+    let primary: String
+    let secondaryPreview: String?
+    let exact: Bool
+    let error: String?
+}
+
+/// Pure-value, Swift 6 concurrency-safe in-process bridge over `ScalkCore` C FFI.
+/// Compiled into both `ScalkApp` and `ScalkWidgets` with zero shared mutable state.
+private enum ScalkHeadlessCore: Sendable {
+    static func evaluate(expression: String, exactMode: Bool) -> HeadlessEvalOutcome {
+        guard let engine = scalk_engine_new() else {
+            return HeadlessEvalOutcome(
+                ok: false,
+                primary: "",
+                secondaryPreview: nil,
+                exact: exactMode,
+                error: "Unable to initialize the scalk math engine."
+            )
+        }
+        defer { scalk_engine_free(engine) }
+
+        scalk_engine_configure(engine, exactMode, false, 12, 0, true)
+
+        guard let rawPtr = expression.withCString({ scalk_eval_json(engine, $0) }) else {
+            return HeadlessEvalOutcome(
+                ok: false,
+                primary: "",
+                secondaryPreview: nil,
+                exact: exactMode,
+                error: "No response from scalk core."
+            )
+        }
+
+        let jsonString: String = {
+            defer { scalk_string_free(rawPtr) }
+            return String(cString: rawPtr)
+        }()
+
+        guard let data = jsonString.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode(HeadlessEvalWireJSON.self, from: data)
+        else {
+            return HeadlessEvalOutcome(
+                ok: false,
+                primary: "",
+                secondaryPreview: nil,
+                exact: exactMode,
+                error: "Malformed evaluation response from scalk core."
+            )
+        }
+
+        let secondaryPreview: String?
+        if let sec = decoded.secondary, !sec.isEmpty {
+            let prefix = (decoded.secondaryIsExact == true) ? "= " : "≈ "
+            secondaryPreview = "\(prefix)\(sec)"
+        } else {
+            secondaryPreview = nil
+        }
+
+        return HeadlessEvalOutcome(
+            ok: decoded.ok,
+            primary: decoded.primary ?? "",
+            secondaryPreview: secondaryPreview,
+            exact: decoded.exact ?? exactMode,
+            error: decoded.error
+        )
+    }
+
+    static func persistSnapshot(
+        expression: String,
+        outcome: HeadlessEvalOutcome,
+        previous: ScalkWidgetSnapshot
+    ) {
+        let updated = ScalkWidgetSnapshot(
+            expression: expression,
+            primaryResult: outcome.primary,
+            secondaryPreview: outcome.secondaryPreview,
+            notebookName: previous.notebookName,
+            themeBgHex: previous.themeBgHex,
+            themeFgHex: previous.themeFgHex,
+            outputAccentHex: previous.isError ? "#A6E3A1" : previous.outputAccentHex,
+            isDark: previous.isDark,
+            exactMode: previous.exactMode,
+            isError: false,
+            updatedAt: Date()
+        )
+        updated.saveToAppGroup()
+        WidgetCenter.shared.reloadTimelines(ofKind: ScalkAppConstants.widgetKindQuick)
+    }
+
+    static func formatScalar(_ value: Double) -> String {
+        if value.rounded() == value && abs(value) < 1e15 {
+            return String(Int64(value))
+        }
+        return String(value)
+    }
+
+    static func formatUnitToken(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.contains(where: { $0.isWhitespace || $0 == "\"" || $0 == "\\" }) {
+            let escaped = trimmed
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
+            return "\"\(escaped)\""
+        }
+        return trimmed
+    }
+}
+
+// MARK: - Launch Intent (Lock Screen, Control Center, Action Button & Siri)
+
+/// AppIntent launching scalk directly from Lock Screen, Control Center, Action Button, or Siri.
+/// Uses modern iOS 26 `supportedModes` + `authenticationPolicy` so Lock Screen taps prompt Face ID cleanly.
 public struct OpenScalkIntent: AppIntent {
     public static let title: LocalizedStringResource = "Open scalk"
     public static let description = IntentDescription(
         "Launch the scalk exact symbolic and scientific calculator immediately."
     )
-    public static let openAppWhenRun: Bool = true
+    public static let supportedModes: IntentModes = .foreground
+    public static let authenticationPolicy: IntentAuthenticationPolicy = .requiresAuthentication
 
     public init() {}
 
     public func perform() async throws -> some IntentResult {
         .result()
+    }
+}
+
+// MARK: - Headless Siri, Spotlight & Shortcuts Math Intents
+
+/// Evaluates any scalk prefix/infix/symbolic/unit expression directly in-process via `ScalkCore` C FFI
+/// without opening the app UI, updates the shared widget snapshot, and speaks/returns the result.
+public struct EvaluateScalkIntent: AppIntent {
+    public static let title: LocalizedStringResource = "Calculate with scalk"
+    public static let description = IntentDescription(
+        "Evaluate an exact rational, symbolic, scientific, or physical unit expression using scalk without opening the app."
+    )
+    public static let supportedModes: IntentModes = .background
+
+    @Parameter(
+        title: "Expression",
+        description: "A scalk expression such as * 5 6, / 355 226, or cv 100 fpm m/s."
+    )
+    public var expression: String
+
+    public static var parameterSummary: some ParameterSummary {
+        Summary("Calculate \(\.$expression) with scalk")
+    }
+
+    public init() {
+        self.expression = ""
+    }
+
+    public init(expression: String) {
+        self.expression = expression
+    }
+
+    public func perform() async throws -> some IntentResult & ReturnsValue<String> & ProvidesDialog {
+        let trimmed = expression.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw ScalkIntentError.emptyExpression
+        }
+
+        let previous = ScalkWidgetSnapshot.loadFromAppGroup()
+        let outcome = ScalkHeadlessCore.evaluate(expression: trimmed, exactMode: previous.exactMode)
+
+        guard outcome.ok else {
+            throw ScalkIntentError.evaluationFailed(outcome.error ?? "Evaluation failed.")
+        }
+
+        ScalkHeadlessCore.persistSnapshot(
+            expression: trimmed,
+            outcome: outcome,
+            previous: previous
+        )
+
+        let dialogText: String
+        if let secondary = outcome.secondaryPreview, !secondary.isEmpty {
+            dialogText = "\(outcome.primary) (\(secondary))"
+        } else {
+            dialogText = outcome.primary
+        }
+
+        return .result(
+            value: outcome.primary,
+            dialog: IntentDialog(stringLiteral: dialogText)
+        )
+    }
+}
+
+/// Converts physical quantities (SI, Imperial, HVAC, affine temperatures, compound units) in-process via `ScalkCore`.
+public struct ConvertUnitsIntent: AppIntent {
+    public static let title: LocalizedStringResource = "Convert Units with scalk"
+    public static let description = IntentDescription(
+        "Convert a numeric value between physical units (such as fpm to m/s or degF to degC) using scalk."
+    )
+    public static let supportedModes: IntentModes = .background
+
+    @Parameter(title: "Value", description: "Numeric amount to convert.")
+    public var value: Double
+
+    @Parameter(title: "From Unit", description: "Source unit symbol or name (e.g. fpm, degF, psi).")
+    public var fromUnit: String
+
+    @Parameter(title: "To Unit", description: "Target unit symbol or name (e.g. m/s, degC, kPa).")
+    public var toUnit: String
+
+    public static var parameterSummary: some ParameterSummary {
+        Summary("Convert \(\.$value) \(\.$fromUnit) to \(\.$toUnit)")
+    }
+
+    public init() {
+        self.value = 1
+        self.fromUnit = "m"
+        self.toUnit = "ft"
+    }
+
+    public init(value: Double, fromUnit: String, toUnit: String) {
+        self.value = value
+        self.fromUnit = fromUnit
+        self.toUnit = toUnit
+    }
+
+    public func perform() async throws -> some IntentResult & ReturnsValue<String> & ProvidesDialog {
+        guard value.isFinite else {
+            throw ScalkIntentError.invalidInput("Value must be a finite number.")
+        }
+
+        let cleanedFrom = fromUnit.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedTo = toUnit.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanedFrom.isEmpty, !cleanedTo.isEmpty else {
+            throw ScalkIntentError.invalidInput("Both source and target units are required.")
+        }
+
+        let scalarToken = ScalkHeadlessCore.formatScalar(value)
+        let fromToken = ScalkHeadlessCore.formatUnitToken(cleanedFrom)
+        let toToken = ScalkHeadlessCore.formatUnitToken(cleanedTo)
+        let expr = "cv \(scalarToken) \(fromToken) \(toToken)"
+
+        let previous = ScalkWidgetSnapshot.loadFromAppGroup()
+        let outcome = ScalkHeadlessCore.evaluate(expression: expr, exactMode: previous.exactMode)
+
+        guard outcome.ok else {
+            throw ScalkIntentError.evaluationFailed(outcome.error ?? "Unit conversion failed.")
+        }
+
+        ScalkHeadlessCore.persistSnapshot(
+            expression: expr,
+            outcome: outcome,
+            previous: previous
+        )
+
+        let dialogText: String
+        if let secondary = outcome.secondaryPreview, !secondary.isEmpty {
+            dialogText = "\(scalarToken) \(cleanedFrom) is \(outcome.primary) (\(secondary))"
+        } else {
+            dialogText = "\(scalarToken) \(cleanedFrom) is \(outcome.primary)"
+        }
+
+        return .result(
+            value: outcome.primary,
+            dialog: IntentDialog(stringLiteral: dialogText)
+        )
+    }
+}
+
+// MARK: - Interactive Widget & Dynamic Island Intents
+
+/// Copies the latest persisted scalk result to the system pasteboard in the background.
+/// Conforms to `LiveActivityIntent` (a subprotocol of `AppIntent`) so interactive buttons in both
+/// Home Screen widgets and the expanded Dynamic Island / Lock Screen Live Activity execute reliably.
+public struct CopyLatestResultIntent: LiveActivityIntent {
+    public static let title: LocalizedStringResource = "Copy Latest scalk Result"
+    public static let description = IntentDescription(
+        "Copy the most recent scalk calculation result to the clipboard."
+    )
+    public static let supportedModes: IntentModes = .background
+
+    public init() {}
+
+    public func perform() async throws -> some IntentResult {
+        let latest = ScalkWidgetSnapshot.loadFromAppGroup().primaryResult
+        if !latest.isEmpty {
+            #if canImport(UIKit)
+            await MainActor.run {
+                UIPasteboard.general.string = latest
+            }
+            #endif
+        }
+        return .result()
+    }
+}
+
+/// Dismisses active `scalk` Dynamic Island and Lock Screen Live Activities right from the expanded Island.
+public struct UnpinLiveActivityIntent: LiveActivityIntent {
+    public static let title: LocalizedStringResource = "Unpin scalk Live Activity"
+    public static let description = IntentDescription(
+        "End the active scalk Dynamic Island and Lock Screen Live Activity."
+    )
+    public static let supportedModes: IntentModes = .background
+
+    public init() {}
+
+    public func perform() async throws -> some IntentResult {
+        for activity in Activity<ScalkActivityAttributes>.activities {
+            await activity.end(nil, dismissalPolicy: .immediate)
+        }
+        return .result()
     }
 }

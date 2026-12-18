@@ -1,8 +1,13 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// 🄯 COPYLEFT 2027 william@theesfeld.net — scalk for iOS & iPadOS
+
 import ActivityKit
+import AppIntents
 import SwiftUI
 import WidgetKit
 
-/// Dynamic Island & Lock Screen Live Activity displaying the live scalk evaluation.
+/// Dynamic Island & Lock Screen Live Activity displaying the live scalk evaluation
+/// with interactive Copy Result and Unpin buttons.
 struct ScalkLiveActivity: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: ScalkActivityAttributes.self) { context in
@@ -38,21 +43,13 @@ struct ScalkLiveActivity: Widget {
                 }
 
                 DynamicIslandExpandedRegion(.bottom) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(context.state.expression)
-                            .font(.system(.caption, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-
-                        HStack(alignment: .firstTextBaseline, spacing: 6) {
-                            Text("; =>")
+                    let accent = accentColor(for: context.state)
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 6) {
+                            Text(context.state.expression)
                                 .font(.system(.caption, design: .monospaced))
-                                .foregroundStyle(.tertiary)
-                            Text(context.state.primaryResult)
-                                .font(.system(.title3, design: .monospaced).weight(.bold))
-                                .foregroundStyle(accentColor(for: context.state))
+                                .foregroundStyle(.secondary)
                                 .lineLimit(1)
-                                .minimumScaleFactor(0.65)
                             Spacer(minLength: 4)
                             if let secondary = context.state.secondaryPreview, !secondary.isEmpty {
                                 Text(secondary)
@@ -60,6 +57,38 @@ struct ScalkLiveActivity: Widget {
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
                             }
+                        }
+
+                        HStack(alignment: .center, spacing: 6) {
+                            Text("; =>")
+                                .font(.system(.caption, design: .monospaced))
+                                .foregroundStyle(.tertiary)
+                            Text(context.state.primaryResult)
+                                .font(.system(.title3, design: .monospaced).weight(.bold))
+                                .foregroundStyle(accent)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.65)
+                            Spacer(minLength: 4)
+
+                            Button(intent: CopyLatestResultIntent()) {
+                                Label("Copy", systemImage: "doc.on.doc")
+                                    .font(.system(.caption2, design: .monospaced).weight(.semibold))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(accent.opacity(0.18), in: Capsule())
+                                    .foregroundStyle(accent)
+                            }
+                            .buttonStyle(.plain)
+
+                            Button(intent: UnpinLiveActivityIntent()) {
+                                Image(systemName: "pin.slash")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 24, height: 24)
+                                    .background(Color.white.opacity(0.12), in: Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Unpin Live Activity")
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -112,6 +141,27 @@ struct ScalkLiveActivity: Widget {
                     .foregroundStyle(fg.opacity(0.65))
                     .lineLimit(1)
                 Spacer(minLength: 4)
+
+                Button(intent: CopyLatestResultIntent()) {
+                    Label("Copy", systemImage: "doc.on.doc")
+                        .font(.system(.caption2, design: .monospaced).weight(.semibold))
+                        .foregroundStyle(accent)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(accent.opacity(0.14), in: Capsule())
+                }
+                .buttonStyle(.plain)
+
+                Button(intent: UnpinLiveActivityIntent()) {
+                    Image(systemName: "pin.slash")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(fg.opacity(0.7))
+                        .frame(width: 22, height: 22)
+                        .background(fg.opacity(0.12), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Unpin Live Activity")
+
                 Link(destination: ScalkAppConstants.openURL) {
                     Text("Open")
                         .font(.system(.caption2, design: .monospaced).weight(.semibold))

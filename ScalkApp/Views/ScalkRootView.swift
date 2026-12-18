@@ -18,6 +18,7 @@ public struct ScalkRootView: View {
     @Environment(\.colorScheme) private var systemColorScheme
     @Environment(\.colorSchemeContrast) private var systemColorSchemeContrast
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     @State private var showConverterSheet = false
     @State private var showFunctionsSheet = false
@@ -251,6 +252,7 @@ public struct ScalkRootView: View {
                     }
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background { keypadAmbientBackdrop }
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
@@ -285,6 +287,7 @@ public struct ScalkRootView: View {
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .padding(.top, 6)
+                .background { keypadAmbientBackdrop }
             }
         }
     }
@@ -314,25 +317,52 @@ public struct ScalkRootView: View {
             if !store.isScratchpadMode {
                 Divider().overlay(palette.borderSubtle)
 
-                PrefixKeypadView(
-                    store: store,
-                    preferences: preferences,
-                    haptics: haptics,
-                    palette: palette,
-                    showScientificColumn: size.width >= 900,
-                    onOpenConverter: { showConverterSheet = true },
-                    onOpenFunctions: { showFunctionsSheet = true },
-                    onToggleScratchpad: {
-                        withAnimation(.spring(duration: 0.28)) {
-                            store.isScratchpadMode.toggle()
+                VStack(spacing: 0) {
+                    Spacer(minLength: 0)
+                    PrefixKeypadView(
+                        store: store,
+                        preferences: preferences,
+                        haptics: haptics,
+                        palette: palette,
+                        showScientificColumn: size.width >= 900,
+                        onOpenConverter: { showConverterSheet = true },
+                        onOpenFunctions: { showFunctionsSheet = true },
+                        onToggleScratchpad: {
+                            withAnimation(.spring(duration: 0.28)) {
+                                store.isScratchpadMode.toggle()
+                            }
                         }
-                    }
-                )
+                    )
+                    .frame(maxHeight: 480)
+                }
                 .frame(width: size.width >= 900 ? min(500, size.width * 0.46) : min(360, size.width * 0.44))
                 .padding(.vertical, 12)
-                .background(palette.bgChrome.opacity(0.45))
+                .background {
+                    ZStack {
+                        palette.bgChrome.opacity(0.45)
+                        keypadAmbientBackdrop
+                    }
+                }
                 .transition(.move(edge: .trailing).combined(with: .opacity))
             }
+        }
+    }
+
+    @ViewBuilder
+    private var keypadAmbientBackdrop: some View {
+        if !reduceTransparency && !palette.isHighContrast {
+            RadialGradient(
+                colors: [
+                    palette.accent.opacity(palette.isDark ? 0.15 : 0.08),
+                    palette.tokKeyword.opacity(palette.isDark ? 0.06 : 0.03),
+                    Color.clear,
+                ],
+                center: .bottom,
+                startRadius: 16,
+                endRadius: 340
+            )
+            .ignoresSafeArea(edges: .bottom)
+            .allowsHitTesting(false)
         }
     }
 
@@ -350,7 +380,7 @@ public struct ScalkRootView: View {
             },
             onOpenAppearance: { showAppearanceSheet = true },
             onOpenNotebooks: {
-                if horizontalSizeClass == .regular {
+                if showSidebarToggle {
                     withAnimation(.spring(duration: 0.26)) {
                         showIPadSidebar.toggle()
                     }

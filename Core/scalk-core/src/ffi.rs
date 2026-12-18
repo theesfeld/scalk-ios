@@ -8,6 +8,7 @@
 use std::ffi::{CStr, CString, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
+use std::sync::OnceLock;
 
 use serde::Serialize;
 
@@ -20,7 +21,7 @@ use crate::engine::io_export::{
     export_session_csv, export_session_json, export_session_markdown,
 };
 use crate::engine::lexer::{TokKind, tokenize};
-use crate::engine::limits::{MAX_DISPLAY_DIGITS, MIN_DISPLAY_DIGITS};
+use crate::engine::limits::{MAX_DISPLAY_DIGITS, MAX_SAMPLE_POINTS, MIN_DISPLAY_DIGITS};
 use crate::engine::parser::toggle_comment_lines;
 use crate::engine::span::{DiagKind, Diagnostic, Span};
 use crate::engine::units::UNIT_TABLE;
@@ -35,7 +36,7 @@ pub struct ScalkEngine {
 // JSON Response Models (matching locked Swift 6 contract)
 // ---------------------------------------------------------------------------
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct EvalOkJson {
     ok: bool,
     primary: String,
@@ -134,6 +135,14 @@ struct CatalogJson {
 }
 
 #[derive(Serialize)]
+struct UserBindingJson {
+    name: String,
+    kind: &'static str,
+    signature: String,
+    preview: String,
+}
+
+#[derive(Serialize)]
 struct ToggleCommentJson {
     text: String,
     cursor_byte: usize,
@@ -209,9 +218,16 @@ fn unit_category(dim: DimVec, tag: UnitTag) -> &'static str {
     if matches!(tag, UnitTag::AngleRad | UnitTag::AngleDeg) {
         return "Angle";
     }
+    if tag == UnitTag::PowerDbm {
+        return "Power";
+    }
+    if tag == UnitTag::FuelConsumption {
+        return "Fuel Economy";
+    }
     match dim.e {
         [1, 0, 0, 0, 0, 0, 0, 0] => "Length",
         [2, 0, 0, 0, 0, 0, 0, 0] => "Area",
+        [-2, 0, 0, 0, 0, 0, 0, 0] => "Fuel Economy",
         [3, 0, 0, 0, 0, 0, 0, 0] => "Volume",
         [0, 1, 0, 0, 0, 0, 0, 0] => "Mass",
         [0, 0, 1, 0, 0, 0, 0, 0] => "Time",
@@ -337,34 +353,105 @@ fn eval_single_json(engine: &mut Engine, expr: &str) -> String {
     }
 }
 
-fn eval_buffer_json(engine: &mut Engine, buffer: &str) -> String {
-    // Collect comment tokens so comments appear cleanly in tape order alongside evaluated forms.
-    let mut comment_items: Vec<(usize, u32, String)> = tokenize(buffer, true)
-        .unwrap_or_default()
+fn eval_preview_single_json(engine: &mut Engine, expr: &str) -> String {
+    match engine.eval_preview(expr) {
+        Ok(val) => serde_json::to_string(&format_ok(engine, &val))
+            .unwrap_or_else(|_| r#"{"ok":false,"error":"Serialization error","kind":"eval"}"#.to_string()),
+        Err(diag) => serde_json::to_string(&format_err(&diag))
+            .unwrap_or_else(|_| r#"{"ok":false,"error":"Evaluation error","kind":"eval"}"#.to_string()),
+    }
+}
+
+fn build_user_bindings_json(engine: &Engine) -> String {
+    let opts = engine.format_opts();
+    let list: Vec<UserBindingJson> = engine
+        .user_bindings()
         .into_iter()
-        .filter(|t| matches!(t.kind, TokKind::Comment | TokKind::CommentHeading))
-        .filter_map(|t| {
-            let end = t.span.end().min(buffer.len());
-            let start = t.span.off.min(end);
-            let txt = buffer.get(start..end)?.trim().to_string();
-            // Skip managed result comments `; => ` / `; !! `
-            if txt.starts_with("; =>") || txt.starts_with("; !!") {
-                return None;
+        .map(|(name, val)| match &val {
+            Val::Closure(cl) => {
+                let mut params = cl.params.join(", ");
+                if let Some(rest) = &cl.rest_param {
+                    if !params.is_empty() {
+                        params.push_str(", ");
+                    }
+                    params.push_str("...");
+                    params.push_str(rest);
+                }
+                let signature = format!("{name}({params})");
+                let preview = cl
+                    .doc
+                    .clone()
+                    .unwrap_or_else(|| format!("λ({params})"));
+                UserBindingJson {
+                    name,
+                    kind: "function",
+                    signature,
+                    preview,
+                }
             }
-            Some((start, t.span.line, txt))
+            Val::Builtin(b) => UserBindingJson {
+                name: name.clone(),
+                kind: "function",
+                signature: format!("{name}(...)"),
+                preview: format!("#<builtin {b}>"),
+            },
+            _ => {
+                let fmt = val.format_full(opts);
+                let preview = fmt.echo_summary.unwrap_or(fmt.primary);
+                UserBindingJson {
+                    name: name.clone(),
+                    kind: "variable",
+                    signature: name,
+                    preview,
+                }
+            }
         })
         .collect();
+    serde_json::to_string(&list).unwrap_or_else(|_| "[]".to_string())
+}
+
+fn eval_buffer_json(engine: &mut Engine, buffer: &str) -> String {
+    // Single tokenization pass shared between comment extraction and parser (zero double-lexing).
+    let tokens = match tokenize(buffer, true) {
+        Ok(toks) => toks,
+        Err(diag) => {
+            let entry = BufferEntryJson {
+                line: diag.primary.line.max(1),
+                source: buffer.trim().to_string(),
+                is_comment: false,
+                result: Some(EvalResultJson::Err(format_err(&diag))),
+            };
+            let payload = EvalBufferJson { ok: false, entries: vec![entry], ans: None };
+            return serde_json::to_string(&payload)
+                .unwrap_or_else(|_| r#"{"ok":false,"entries":[],"ans":null}"#.to_string());
+        }
+    };
 
     let mut combined: Vec<(usize, BufferEntryJson)> = Vec::new();
-    for (off, line, txt) in comment_items.drain(..) {
-        combined.push((
-            off,
-            BufferEntryJson { line, source: txt, is_comment: true, result: None },
-        ));
+    for t in &tokens {
+        if matches!(t.kind, TokKind::Comment | TokKind::CommentHeading) {
+            let end = t.span.end().min(buffer.len());
+            let start = t.span.off.min(end);
+            if let Some(slice) = buffer.get(start..end) {
+                let txt = slice.trim();
+                // Skip managed result comments `; => ` / `; !! `
+                if !txt.starts_with("; =>") && !txt.starts_with("; !!") {
+                    combined.push((
+                        start,
+                        BufferEntryJson {
+                            line: t.span.line,
+                            source: txt.to_string(),
+                            is_comment: true,
+                            result: None,
+                        },
+                    ));
+                }
+            }
+        }
     }
 
     let mut last_ok: Option<EvalOkJson> = None;
-    match engine.eval_buffer_fresh(buffer) {
+    match engine.eval_buffer_fresh_tokens(&tokens) {
         Ok(outcomes) => {
             for oc in outcomes {
                 let end = oc.span.end().min(buffer.len());
@@ -373,7 +460,7 @@ fn eval_buffer_json(engine: &mut Engine, buffer: &str) -> String {
                 let res = match oc.result {
                     Ok(ref val) => {
                         let ok = format_ok(engine, val);
-                        last_ok = Some(format_ok(engine, val));
+                        last_ok = Some(ok.clone());
                         EvalResultJson::Ok(ok)
                     }
                     Err(ref diag) => EvalResultJson::Err(format_err(diag)),
@@ -413,6 +500,8 @@ fn eval_buffer_json(engine: &mut Engine, buffer: &str) -> String {
     }
 }
 
+static CATALOG_JSON_CACHE: OnceLock<CString> = OnceLock::new();
+
 fn to_c_string(s: String) -> *mut c_char {
     // Strip any interior NUL bytes so CString::new never fails.
     let clean = if s.as_bytes().contains(&0) {
@@ -433,7 +522,7 @@ fn read_c_str<'a>(ptr: *const c_char) -> Option<&'a str> {
 }
 
 // ---------------------------------------------------------------------------
-// Public C ABI Exports (12 Functions)
+// Public C ABI Exports (15 Functions)
 // ---------------------------------------------------------------------------
 
 // SAFETY: Exported C ABI symbol name `scalk_engine_new` is unique across linked objects.
@@ -626,16 +715,106 @@ pub unsafe extern "C" fn scalk_export_csv( // SAFETY: FFI contract documented ab
 // SAFETY: Exported C ABI symbol `scalk_catalog_json`; null-checked and panic-guarded.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn scalk_catalog_json(eng: *const ScalkEngine) -> *mut c_char { // SAFETY: FFI contract documented above.
-    let out = catch_unwind(AssertUnwindSafe(|| {
+    let res = catch_unwind(AssertUnwindSafe(|| {
         if eng.is_null() {
-            return r#"{"units":[],"functions":[],"constants":[],"elements":[]}"#.to_string();
+            return to_c_string(
+                r#"{"units":[],"functions":[],"constants":[],"elements":[]}"#.to_string(),
+            );
         }
         // SAFETY: `eng` is a valid shared pointer returned by `scalk_engine_new` for this call.
         let engine = unsafe { &*eng };
-        build_catalog_json(&engine.inner)
+        let cached = CATALOG_JSON_CACHE.get_or_init(|| {
+            let s = build_catalog_json(&engine.inner);
+            let clean = if s.as_bytes().contains(&0) {
+                s.replace('\0', "")
+            } else {
+                s
+            };
+            CString::new(clean).unwrap_or_else(|_| {
+                CString::new(r#"{"units":[],"functions":[],"constants":[],"elements":[]}"#)
+                    .unwrap_or_default()
+            })
+        });
+        cached.clone().into_raw()
+    }));
+    res.unwrap_or_else(|_| {
+        to_c_string(r#"{"units":[],"functions":[],"constants":[],"elements":[]}"#.to_string())
+    })
+}
+
+/// # Safety
+/// `eng` must be null or valid from `scalk_engine_new`; `expr` must be null or a valid NUL-terminated UTF-8 C string.
+// SAFETY: Exported C ABI symbol `scalk_eval_preview_json`; null-checked and panic-guarded.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn scalk_eval_preview_json( // SAFETY: FFI contract documented above.
+    eng: *mut ScalkEngine,
+    expr: *const c_char,
+) -> *mut c_char {
+    let out = catch_unwind(AssertUnwindSafe(|| {
+        if eng.is_null() {
+            return r#"{"ok":false,"error":"Null engine handle","kind":"eval"}"#.to_string();
+        }
+        let Some(src) = read_c_str(expr) else {
+            return r#"{"ok":false,"error":"Invalid UTF-8 or null expression","kind":"syntax"}"#.to_string();
+        };
+        // SAFETY: `eng` is a valid, uniquely accessed pointer returned by `scalk_engine_new`.
+        let engine = unsafe { &mut *eng };
+        eval_preview_single_json(&mut engine.inner, src)
     }))
-    .unwrap_or_else(|_| r#"{"units":[],"functions":[],"constants":[],"elements":[]}"#.to_string());
+    .unwrap_or_else(|_| {
+        r#"{"ok":false,"error":"Internal panic during preview evaluation","kind":"eval"}"#.to_string()
+    });
     to_c_string(out)
+}
+
+/// # Safety
+/// `eng` must be null or a valid, exclusively-borrowed pointer from `scalk_engine_new`.
+// SAFETY: Exported C ABI symbol `scalk_list_user_bindings_json`; null-checked and panic-guarded.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn scalk_list_user_bindings_json(eng: *mut ScalkEngine) -> *mut c_char { // SAFETY: FFI contract documented above.
+    let out = catch_unwind(AssertUnwindSafe(|| {
+        if eng.is_null() {
+            return "[]".to_string();
+        }
+        // SAFETY: `eng` is a valid, uniquely accessed pointer returned by `scalk_engine_new`.
+        let engine = unsafe { &*eng };
+        build_user_bindings_json(&engine.inner)
+    }))
+    .unwrap_or_else(|_| "[]".to_string());
+    to_c_string(out)
+}
+
+/// # Safety
+/// `eng` must be null or valid from `scalk_engine_new`; `expr` and `var_name` must be null or valid
+/// NUL-terminated UTF-8 C strings; `out_y` must be null or point to writable storage for at least
+/// `count.min(512)` `double` values.
+// SAFETY: Exported C ABI symbol `scalk_sample_fn_f64`; null-checked, bounded, and panic-guarded.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn scalk_sample_fn_f64( // SAFETY: FFI contract documented above.
+    eng: *mut ScalkEngine,
+    expr: *const c_char,
+    var_name: *const c_char,
+    x_min: f64,
+    x_max: f64,
+    count: usize,
+    out_y: *mut f64,
+) -> usize {
+    catch_unwind(AssertUnwindSafe(|| {
+        if eng.is_null() || expr.is_null() || out_y.is_null() || count == 0 {
+            return 0;
+        }
+        let Some(src) = read_c_str(expr) else {
+            return 0;
+        };
+        let var = read_c_str(var_name).unwrap_or("x");
+        let n = count.min(MAX_SAMPLE_POINTS);
+        // SAFETY: `eng` is a valid, uniquely accessed pointer returned by `scalk_engine_new`.
+        let engine = unsafe { &mut *eng };
+        // SAFETY: `out_y` is non-null and caller guarantees capacity for at least `n <= count` `f64`s.
+        let out_slice = unsafe { std::slice::from_raw_parts_mut(out_y, n) };
+        engine.inner.sample_fn_f64(src, var, x_min, x_max, out_slice)
+    }))
+    .unwrap_or(0)
 }
 
 /// # Safety

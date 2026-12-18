@@ -126,6 +126,15 @@ public final class AppPreferences {
     public static let minDisplayDigits: Int = 1
     public static let maxDisplayDigits: Int = 50
     public static let defaultDisplayDigits: Int = 15
+    public static let customizableMacroKeyIDs: [String] = ["^", "*", "-", "/", "()", "0"]
+    public static let defaultKeyMacros: [String: String] = [
+        "^": "sqrt ",
+        "*": "pi ",
+        "-": "+- ",
+        "/": "mod ",
+        "()": "[ ]",
+        "0": "10^"
+    ]
 
     private enum Keys {
         static let theme = "scalk.pref.theme"
@@ -140,6 +149,8 @@ public final class AppPreferences {
         static let hapticsEnabled = "scalk.pref.hapticsEnabled"
         static let pinDynamicIsland = "scalk.pref.pinDynamicIsland"
         static let showBaseConversions = "scalk.pref.showBaseConversions"
+        static let showGhostPreview = "scalk.pref.showGhostPreview"
+        static let customKeyMacros = "scalk.pref.customKeyMacros"
     }
 
     @ObservationIgnored private let defaults: UserDefaults
@@ -210,6 +221,15 @@ public final class AppPreferences {
 
     public var showBaseConversions: Bool {
         didSet { persist(showBaseConversions, forKey: Keys.showBaseConversions) }
+    }
+
+    public var showGhostPreview: Bool {
+        didSet { persist(showGhostPreview, forKey: Keys.showGhostPreview) }
+    }
+
+    /// Optional per-key long-press macro overrides keyed by key ID (`"^"`, `"*"`, `"-"`, `"/"`, `"()"`, `"0"`).
+    public var customKeyMacros: [String: String] {
+        didSet { persistJSON(customKeyMacros, forKey: Keys.customKeyMacros) }
     }
 
     /// Most recently persisted Widget & Dynamic Island state (ignored by SwiftUI observation to prevent double re-renders).
@@ -292,6 +312,19 @@ public final class AppPreferences {
             self.showBaseConversions = false
         }
 
+        if resolvedDefaults.object(forKey: Keys.showGhostPreview) != nil {
+            self.showGhostPreview = resolvedDefaults.bool(forKey: Keys.showGhostPreview)
+        } else {
+            self.showGhostPreview = true
+        }
+
+        if let macroData = resolvedDefaults.data(forKey: Keys.customKeyMacros),
+           let decodedMacros = try? JSONDecoder().decode([String: String].self, from: macroData) {
+            self.customKeyMacros = decodedMacros
+        } else {
+            self.customKeyMacros = [:]
+        }
+
         self.sharedState = AppGroupSharedState.load(from: resolvedDefaults)
         self.isBootstrapping = false
     }
@@ -330,6 +363,27 @@ public final class AppPreferences {
             outputAccent: outputAccent,
             customOutputHex: customOutputHex.isEmpty ? nil : customOutputHex
         )
+    }
+
+    /// Returns the user's custom long-press macro snippet for `keyID`, or `nil` when using the default.
+    public func macro(for keyID: String) -> String? {
+        guard let value = customKeyMacros[keyID], !value.isEmpty else {
+            return nil
+        }
+        return value
+    }
+
+    /// Sets or clears (`nil` / empty string) a custom long-press macro snippet for `keyID`.
+    public func setMacro(_ snippet: String?, for keyID: String) {
+        if let snippet, !snippet.isEmpty {
+            customKeyMacros[keyID] = snippet
+        } else {
+            customKeyMacros.removeValue(forKey: keyID)
+        }
+    }
+
+    public func resetKeyMacros() {
+        customKeyMacros = [:]
     }
 
     /// Select a built-in adaptive output accent preset and clear any custom hex override.
@@ -403,10 +457,20 @@ public final class AppPreferences {
         formatMode = 0
         hapticsEnabled = true
         pinDynamicIsland = false
+        showBaseConversions = false
+        showGhostPreview = true
+        customKeyMacros = [:]
     }
 
     private func persist(_ value: Any, forKey key: String) {
         guard !isBootstrapping else { return }
         defaults.set(value, forKey: key)
+    }
+
+    private func persistJSON<T: Encodable>(_ value: T, forKey key: String) {
+        guard !isBootstrapping else { return }
+        if let data = try? JSONEncoder().encode(value) {
+            defaults.set(data, forKey: key)
+        }
     }
 }

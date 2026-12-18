@@ -2,13 +2,41 @@
 // 🄯 COPYLEFT 2027 william@theesfeld.net — scalk for iOS & iPadOS
 
 import Foundation
+import os
 import SwiftUI
 
 /// Pure-Swift iterative syntax highlighter for `scalk` expressions (prefix, PEMDAS,
-/// Lisp S-expressions, equations, unit conversions, and `;` / `#` / `//` comments).
+/// Lisp S-expressions, equations, unit conversions, and `;` / `#` / `//` comments)
+/// with a Swift 6 concurrency-safe bounded cache.
 public enum ScalkSyntaxHighlighter: Sendable {
+    private struct CacheKey: Hashable, Sendable {
+        let source: String
+        let bgCanvasHex: String
+        let accentHex: String
+        let isHighContrast: Bool
+        let fontChoice: ScalkFontChoice
+        let fontSizeBits: UInt64
+        let isCommentLine: Bool
+    }
+
+    private struct CacheState: Sendable {
+        var entries: [CacheKey: AttributedString] = [:]
+        var insertionOrder: [CacheKey] = []
+    }
+
+    private static let maxCacheEntries = 512
+    private static let cacheLock = OSAllocatedUnfairLock(initialState: CacheState())
+
+    /// Clears the syntax highlighting cache (useful for memory pressure or tests).
+    public static func clearCache() {
+        cacheLock.withLock { state in
+            state.entries.removeAll(keepingCapacity: false)
+            state.insertionOrder.removeAll(keepingCapacity: false)
+        }
+    }
+
     private static let keywords: Set<String> = [
-        "defun", "define", "setq", "set!", "lambda", "fn", "let", "let*",
+        "defun", "define", "defunit", "setq", "set!", "lambda", "fn", "let", "let*",
         "if", "cond", "when", "unless", "and", "or", "not", "begin", "progn",
         "quote", "eval", "doc", "apropos", "env", "reset!",
     ]
@@ -21,9 +49,9 @@ public enum ScalkSyntaxHighlighter: Sendable {
         "abs", "sign", "floor", "ceil", "round", "trunc", "frac",
         "min", "max", "clamp", "mod", "rem", "quot",
         "gcd", "lcm", "fact", "factorial", "fib", "prime?", "factor", "nCr", "nPr", "ncr", "npr",
-        "sum", "prod", "mean", "median", "var", "variance", "stdev", "linreg",
-        "det", "inv", "solve", "transpose", "trace", "dot", "cross", "norm", "mat*",
-        "deriv", "integrate", "newton", "root", "sym-deriv", "simplify", "expand", "taylor",
+        "sum", "prod", "mean", "median", "var", "variance", "stdev", "linreg", "pmt",
+        "det", "inv", "solve", "solve-eq", "solve-linear", "transpose", "trace", "dot", "cross", "norm", "mat*",
+        "deriv", "integrate", "newton", "root", "sym-deriv", "sym-integrate", "simplify", "expand", "taylor",
         "fft", "ifft", "element", "molar-mass", "formula-counts",
         "ans", "pi", "tau", "e", "phi", "i", "inf",
     ]
@@ -46,7 +74,8 @@ public enum ScalkSyntaxHighlighter: Sendable {
         "+", "-", "*", "/", "^", "=", "<", ">", "!", "×", "÷", "−",
     ]
 
-    /// Produces a syntax-highlighted `AttributedString` matching the active `ScalkPalette`.
+    /// Produces a syntax-highlighted `AttributedString` matching the active `ScalkPalette`,
+    /// backed by a bounded Swift 6 concurrency-safe cache.
     public static func highlight(
         _ source: String,
         palette: ScalkPalette,
@@ -56,6 +85,53 @@ public enum ScalkSyntaxHighlighter: Sendable {
     ) -> AttributedString {
         guard !source.isEmpty else { return AttributedString("") }
 
+        let key = CacheKey(
+            source: source,
+            bgCanvasHex: palette.bgCanvasHex,
+            accentHex: palette.accentHex,
+            isHighContrast: palette.isHighContrast,
+            fontChoice: fontChoice,
+            fontSizeBits: Double(fontSize).bitPattern,
+            isCommentLine: isCommentLine
+        )
+
+        if let cached = cacheLock.withLock({ $0.entries[key] }) {
+            return cached
+        }
+
+        let computed = computeHighlight(
+            source,
+            palette: palette,
+            fontChoice: fontChoice,
+            fontSize: fontSize,
+            isCommentLine: isCommentLine
+        )
+
+        cacheLock.withLock { state in
+            if state.entries[key] == nil {
+                if state.entries.count >= maxCacheEntries {
+                    let evictCount = max(1, maxCacheEntries / 4)
+                    let drop = state.insertionOrder.prefix(evictCount)
+                    for oldKey in drop {
+                        state.entries.removeValue(forKey: oldKey)
+                    }
+                    state.insertionOrder.removeFirst(min(evictCount, state.insertionOrder.count))
+                }
+                state.entries[key] = computed
+                state.insertionOrder.append(key)
+            }
+        }
+
+        return computed
+    }
+
+    private static func computeHighlight(
+        _ source: String,
+        palette: ScalkPalette,
+        fontChoice: ScalkFontChoice,
+        fontSize: CGFloat,
+        isCommentLine: Bool
+    ) -> AttributedString {
         let trimmed = source.trimmingCharacters(in: .whitespaces)
         if isCommentLine || isFullLineComment(trimmed) {
             var attr = AttributedString(source)

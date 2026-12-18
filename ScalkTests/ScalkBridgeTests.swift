@@ -253,8 +253,50 @@ struct ScalkBridgeTests {
         prefs.formatMode = 9
         #expect(prefs.formatMode == 3)
         #expect(prefs.showBaseConversions == false)
+        #expect(prefs.showGhostPreview == true)
         prefs.showBaseConversions = true
+        prefs.showGhostPreview = false
+        prefs.setMacro("cv fpm m/s", for: "^")
         let reloaded = AppPreferences(defaults: defaults)
         #expect(reloaded.showBaseConversions == true)
+        #expect(reloaded.showGhostPreview == false)
+        #expect(reloaded.macro(for: "^") == "cv fpm m/s")
+    }
+
+    @Test("v2.0 FFI: non-mutating evalPreview, userBindings, and sampleFunction")
+    func v2BridgeFeatures() {
+        let bridge = ScalkBridge()
+
+        // Preview auto-closes parens, supports Unicode & compact subtraction, and does not mutate state
+        let preview = bridge.evalPreview("(* 6 7")
+        #expect(preview.ok)
+        #expect(preview.primary == "42")
+
+        let sub = bridge.evalPreview("10-5")
+        #expect(sub.ok)
+        #expect(sub.primary == "5")
+
+        let unicode = bridge.evalPreview("× 4 9")
+        #expect(unicode.ok)
+        #expect(unicode.primary == "36")
+
+        let blocked = bridge.evalPreview("secret_var = 999")
+        #expect(!blocked.ok)
+
+        // User bindings & function sampling for inline Swift Charts
+        let defFn = bridge.eval("f(x) = x^2")
+        #expect(defFn.ok)
+        let defVar = bridge.eval("rate = 0.0725")
+        #expect(defVar.ok)
+
+        let bindings = bridge.userBindings()
+        #expect(bindings.contains(where: { $0.name == "f" && $0.isFunction }))
+        #expect(bindings.contains(where: { $0.name == "rate" && !$0.isFunction }))
+
+        let points = bridge.sampleFunction(expr: "f", variable: "x", xMin: -2.0, xMax: 2.0, count: 5)
+        #expect(points.count == 5)
+        #expect(abs((points[0].y ?? -1) - 4.0) < 1e-6)
+        #expect(abs((points[2].y ?? -1) - 0.0) < 1e-6)
+        #expect(abs((points[4].y ?? -1) - 4.0) < 1e-6)
     }
 }

@@ -870,6 +870,17 @@ fn format_qty(q: &Quantity, opts: FormatOpts) -> FormattedValue {
 }
 
 pub fn quantity_display_magnitude(q: &Quantity, prec: u32) -> Val {
+    if q.tag == UnitTag::PowerDbm {
+        // Logarithmic power in dBm: `10 * log10(P_W / 1 mW) = 10 * log10(P_W) + 30`
+        let Some(p_w) = q.mag.to_float(prec) else {
+            return Val::Float(Float::with_val(prec, crate::engine::big::float::Special::Nan));
+        };
+        if p_w <= 0 {
+            return Val::Float(Float::with_val(prec, crate::engine::big::float::Special::Nan));
+        }
+        let p_mw = p_w * Float::with_val(prec, 1000);
+        return Val::Float(Float::with_val(prec, 10) * p_mw.log10());
+    }
     // canonical -> display: `(mag / disp_scale) - disp_offset`
     let scaled = scale_val_div(&q.mag, &q.disp_scale, prec);
     if let Some(off) = &q.disp_offset {
@@ -946,12 +957,19 @@ pub fn sub_rat_from_val(v: &Val, off: &Rational, prec: u32) -> Val {
 }
 
 pub fn make_quantity_from_unit(val: Val, pu: &ParsedUnit, prec: u32) -> Val {
-    let shifted = if let Some(off) = &pu.offset {
-        add_rat_to_val(&val, off, prec)
+    let canonical = if pu.tag == UnitTag::PowerDbm {
+        // dBm -> canonical SI Watts: `10^((dBm - 30) / 10)` W
+        let dbm = val.to_float(prec).unwrap_or_else(|| Float::with_val(prec, 0));
+        let exp = (dbm - Float::with_val(prec, 30)) / 10;
+        Val::Float(Float::with_val(prec, 10).pow(exp))
     } else {
-        val
+        let shifted = if let Some(off) = &pu.offset {
+            add_rat_to_val(&val, off, prec)
+        } else {
+            val
+        };
+        scale_val_mul(&shifted, &pu.scale, prec)
     };
-    let canonical = scale_val_mul(&shifted, &pu.scale, prec);
     Val::Qty(Quantity {
         mag: Box::new(canonical),
         dim: pu.dim,

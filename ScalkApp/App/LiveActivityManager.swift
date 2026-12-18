@@ -6,6 +6,8 @@ import Foundation
 import Observation
 
 /// Manages the ActivityKit Dynamic Island & Lock Screen Live Activity for `scalk`.
+/// Observes `activityUpdates` and `activityStateUpdates` so Lock Screen dismissal updates `isActive`
+/// immediately, and serializes all updates/endings in a single queued task.
 @Observable
 @MainActor
 public final class LiveActivityManager {
@@ -13,12 +15,17 @@ public final class LiveActivityManager {
 
     public private(set) var isActive: Bool = false
 
+    @ObservationIgnored private var pendingOperationTask: Task<Void, Never>?
+    @ObservationIgnored private var activityUpdatesTask: Task<Void, Never>?
+    @ObservationIgnored private var stateObserverTasks: [String: Task<Void, Never>] = [:]
+
     public var isSupported: Bool {
         ActivityAuthorizationInfo().areActivitiesEnabled
     }
 
     public init() {
-        self.isActive = !Activity<ScalkActivityAttributes>.activities.isEmpty
+        self.isActive = Self.hasRunningActivities()
+        startObservingActivities()
     }
 
     public func startOrUpdate(
@@ -30,9 +37,9 @@ public final class LiveActivityManager {
             return
         }
 
-        if !Activity<ScalkActivityAttributes>.activities.isEmpty {
+        if Self.hasRunningActivities() {
             isActive = true
-            Task {
+            enqueue {
                 await Self.updateAllActivities(state: state)
             }
             return
@@ -41,32 +48,86 @@ public final class LiveActivityManager {
         let attributes = ScalkActivityAttributes(notebookName: notebookName)
         let content = ActivityContent(state: state, staleDate: nil)
         do {
-            _ = try Activity<ScalkActivityAttributes>.request(
+            let activity = try Activity<ScalkActivityAttributes>.request(
                 attributes: attributes,
                 content: content,
                 pushType: nil
             )
             isActive = true
+            observeState(of: activity)
         } catch {
-            isActive = !Activity<ScalkActivityAttributes>.activities.isEmpty
+            refreshActiveState()
         }
     }
 
     public func updateIfActive(state: ScalkActivityAttributes.ContentState) {
-        guard !Activity<ScalkActivityAttributes>.activities.isEmpty else {
+        guard Self.hasRunningActivities() else {
             isActive = false
             return
         }
         isActive = true
-        Task {
+        enqueue {
             await Self.updateAllActivities(state: state)
         }
     }
 
     public func stopAll() {
         isActive = false
-        Task {
+        enqueue {
             await Self.endAllActivities()
+        }
+    }
+
+    // MARK: - Observation & Serialized Task Queue
+
+    private func startObservingActivities() {
+        for activity in Activity<ScalkActivityAttributes>.activities {
+            observeState(of: activity)
+        }
+
+        activityUpdatesTask?.cancel()
+        activityUpdatesTask = Task { @MainActor [weak self] in
+            for await activity in Activity<ScalkActivityAttributes>.activityUpdates {
+                guard let self, !Task.isCancelled else { break }
+                self.observeState(of: activity)
+                self.refreshActiveState()
+            }
+        }
+    }
+
+    private func observeState(of activity: Activity<ScalkActivityAttributes>) {
+        let id = activity.id
+        guard stateObserverTasks[id] == nil else { return }
+
+        stateObserverTasks[id] = Task { @MainActor [weak self] in
+            for await state in activity.activityStateUpdates {
+                guard let self, !Task.isCancelled else { break }
+                self.refreshActiveState()
+                if state == .ended || state == .dismissed {
+                    self.stateObserverTasks.removeValue(forKey: id)
+                    break
+                }
+            }
+            self?.stateObserverTasks.removeValue(forKey: id)
+            self?.refreshActiveState()
+        }
+    }
+
+    private func refreshActiveState() {
+        isActive = Self.hasRunningActivities()
+    }
+
+    private func enqueue(_ operation: @escaping @Sendable () async -> Void) {
+        let previous = pendingOperationTask
+        pendingOperationTask = Task {
+            await previous?.value
+            await operation()
+        }
+    }
+
+    private static func hasRunningActivities() -> Bool {
+        Activity<ScalkActivityAttributes>.activities.contains { activity in
+            activity.activityState == .active || activity.activityState == .stale
         }
     }
 
@@ -74,7 +135,8 @@ public final class LiveActivityManager {
         state: ScalkActivityAttributes.ContentState
     ) async {
         let content = ActivityContent(state: state, staleDate: nil)
-        for activity in Activity<ScalkActivityAttributes>.activities {
+        for activity in Activity<ScalkActivityAttributes>.activities
+        where activity.activityState == .active || activity.activityState == .stale {
             await activity.update(content)
         }
     }

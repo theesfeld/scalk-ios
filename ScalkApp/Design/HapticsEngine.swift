@@ -2,7 +2,6 @@
 // 🄯 COPYLEFT 2027 william@theesfeld.net — scalk for iOS & iPadOS
 
 import Foundation
-import Observation
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -24,20 +23,20 @@ public enum ScalkKeyHapticStyle: Sendable {
 }
 
 /// Main-actor tactile feedback coordinator strictly respecting `AppPreferences.hapticsEnabled`.
-@Observable
+/// Lazily allocates UIKit feedback generators on demand and avoids post-tap `.prepare()` battery drain.
 @MainActor
 public final class HapticsEngine {
-    @ObservationIgnored private weak var preferences: AppPreferences?
-    @ObservationIgnored private let fallbackEnabled: @MainActor () -> Bool
+    private weak var preferences: AppPreferences?
+    private let fallbackEnabled: @MainActor () -> Bool
 
     #if canImport(UIKit)
-    @ObservationIgnored private let lightImpact = UIImpactFeedbackGenerator(style: .light)
-    @ObservationIgnored private let mediumImpact = UIImpactFeedbackGenerator(style: .medium)
-    @ObservationIgnored private let rigidImpact = UIImpactFeedbackGenerator(style: .rigid)
-    @ObservationIgnored private let softImpact = UIImpactFeedbackGenerator(style: .soft)
-    @ObservationIgnored private let heavyImpact = UIImpactFeedbackGenerator(style: .heavy)
-    @ObservationIgnored private let notification = UINotificationFeedbackGenerator()
-    @ObservationIgnored private let selection = UISelectionFeedbackGenerator()
+    private lazy var lightImpact = UIImpactFeedbackGenerator(style: .light)
+    private lazy var mediumImpact = UIImpactFeedbackGenerator(style: .medium)
+    private lazy var rigidImpact = UIImpactFeedbackGenerator(style: .rigid)
+    private lazy var softImpact = UIImpactFeedbackGenerator(style: .soft)
+    private lazy var heavyImpact = UIImpactFeedbackGenerator(style: .heavy)
+    private lazy var notification = UINotificationFeedbackGenerator()
+    private lazy var selection = UISelectionFeedbackGenerator()
     #endif
 
     public init(preferences: AppPreferences) {
@@ -54,14 +53,11 @@ public final class HapticsEngine {
         preferences?.hapticsEnabled ?? fallbackEnabled()
     }
 
-    /// Pre-warm Taptic Engine generators for zero-latency rapid keypad entry.
+    /// Lightweight pre-warm hook for imminent keypad input (avoids eagerly instantiating all generators).
     public func prepare() {
         guard isEnabled else { return }
         #if canImport(UIKit)
         lightImpact.prepare()
-        mediumImpact.prepare()
-        rigidImpact.prepare()
-        notification.prepare()
         #endif
     }
 
@@ -88,7 +84,6 @@ public final class HapticsEngine {
         guard isEnabled else { return }
         #if canImport(UIKit)
         lightImpact.impactOccurred()
-        lightImpact.prepare()
         #endif
     }
 
@@ -97,7 +92,6 @@ public final class HapticsEngine {
         guard isEnabled else { return }
         #if canImport(UIKit)
         lightImpact.impactOccurred(intensity: 0.85)
-        lightImpact.prepare()
         #endif
     }
 
@@ -106,7 +100,6 @@ public final class HapticsEngine {
         guard isEnabled else { return }
         #if canImport(UIKit)
         mediumImpact.impactOccurred()
-        mediumImpact.prepare()
         #endif
     }
 
@@ -115,16 +108,14 @@ public final class HapticsEngine {
         guard isEnabled else { return }
         #if canImport(UIKit)
         softImpact.impactOccurred(intensity: 0.9)
-        softImpact.prepare()
         #endif
     }
 
-    /// Firm rigid click for Evaluate (`=`).
+    /// Clean single firm rigid click for Evaluate (`=`).
     public func equalsTap() {
         guard isEnabled else { return }
         #if canImport(UIKit)
         rigidImpact.impactOccurred()
-        rigidImpact.prepare()
         #endif
     }
 
@@ -133,7 +124,14 @@ public final class HapticsEngine {
         guard isEnabled else { return }
         #if canImport(UIKit)
         heavyImpact.impactOccurred(intensity: 0.85)
-        heavyImpact.prepare()
+        #endif
+    }
+
+    /// Subtle light selection tick for live drag-to-scrub number adjustments.
+    public func scrubTick() {
+        guard isEnabled else { return }
+        #if canImport(UIKit)
+        selection.selectionChanged()
         #endif
     }
 
@@ -142,7 +140,6 @@ public final class HapticsEngine {
         guard isEnabled else { return }
         #if canImport(UIKit)
         notification.notificationOccurred(.success)
-        notification.prepare()
         #endif
     }
 
@@ -151,7 +148,6 @@ public final class HapticsEngine {
         guard isEnabled else { return }
         #if canImport(UIKit)
         notification.notificationOccurred(.error)
-        notification.prepare()
         #endif
     }
 
@@ -160,7 +156,6 @@ public final class HapticsEngine {
         guard isEnabled else { return }
         #if canImport(UIKit)
         notification.notificationOccurred(.warning)
-        notification.prepare()
         #endif
     }
 
@@ -169,7 +164,6 @@ public final class HapticsEngine {
         guard isEnabled else { return }
         #if canImport(UIKit)
         selection.selectionChanged()
-        selection.prepare()
         #endif
     }
 }

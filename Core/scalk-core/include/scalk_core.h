@@ -24,7 +24,18 @@ void scalk_engine_configure(
 );
 
 char *scalk_eval_json(ScalkEngine *eng, const char *expr);
+char *scalk_eval_preview_json(ScalkEngine *eng, const char *expr);
 char *scalk_eval_buffer_json(ScalkEngine *eng, const char *buffer);
+char *scalk_list_user_bindings_json(ScalkEngine *eng);
+size_t scalk_sample_fn_f64(
+    ScalkEngine *eng,
+    const char *expr,
+    const char *var_name,
+    double x_min,
+    double x_max,
+    size_t count,
+    double *out_y
+);
 char *scalk_export_markdown(ScalkEngine *eng, const char *buffer, const char *source_name);
 char *scalk_export_session_json(ScalkEngine *eng, const char *buffer, const char *source_name);
 char *scalk_export_csv(ScalkEngine *eng, const char *buffer);

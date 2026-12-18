@@ -1516,10 +1516,28 @@ impl IntoFloat for f32 {
     }
 }
 
+static PI_256: std::sync::OnceLock<Float> = std::sync::OnceLock::new();
+static E_256: std::sync::OnceLock<Float> = std::sync::OnceLock::new();
+
+/// Cached 256-bit Euler's number `e` (fast path for default precision, computes at `prec` otherwise).
+pub fn const_e(prec: u32) -> Float {
+    if prec == 256 {
+        return E_256.get_or_init(|| Float::with_val(256, 1).exp()).clone();
+    }
+    Float::with_val(prec, 1).exp()
+}
+
 impl IntoFloat for float::Constant {
     fn into_float(self, prec: u32) -> Float {
         match self {
-            float::Constant::Pi => wrap_bin(BinFloat::pi((prec as usize).max(2)), prec),
+            float::Constant::Pi => {
+                if prec == 256 {
+                    return PI_256
+                        .get_or_init(|| wrap_bin(BinFloat::pi(256), 256))
+                        .clone();
+                }
+                wrap_bin(BinFloat::pi((prec as usize).max(2)), prec)
+            }
             float::Constant::Log2 => {
                 let two = Float::with_val(prec.saturating_add(16), 2);
                 Float::with_val(prec, two.ln())

@@ -264,6 +264,7 @@ pub const BUILTIN_DOCS: &[BuiltinDoc] = &[
     BuiltinDoc { name: "cv", sig: "(cv val from [to] target) | (cv qty target)", summary: "Short alias for conv/convert — convert units (fpm/cfm/gpm/psi/inH2O, compound & English names)", cat: DocCat::Units },
     BuiltinDoc { name: "conv", sig: "(conv val from [to] target) | (conv qty target)", summary: "Convert units (supports SI, Imperial, fpm/cfm/gpm/psi/inH2O, compound & English names)", cat: DocCat::Units },
     BuiltinDoc { name: "convert", sig: "(convert val from [to] target) | (convert qty target)", summary: "Full alias for conv/cv — convert quantities across units", cat: DocCat::Units },
+    BuiltinDoc { name: "defunit", sig: "(defunit name val unit) | (defunit name qty)", summary: "Define a custom session unit (e.g. (defunit smoot 1.7018 m))", cat: DocCat::Units },
     BuiltinDoc { name: "si", sig: "(si qty)", summary: "Reduce quantity to coherent SI unit", cat: DocCat::Units },
     BuiltinDoc { name: "si-base", sig: "(si-base qty)", summary: "Reduce quantity strictly to SI base units", cat: DocCat::Units },
     BuiltinDoc { name: "mag", sig: "(mag qty [unit])", summary: "Extract scalar magnitude (optionally converting first)", cat: DocCat::Units },
@@ -924,6 +925,14 @@ pub fn call_builtin(
         | "hex" | "bin" | "oct" | "radix" | "sci" | "eng" | "fix" => {
             eval_bitwise_and_format(name, args, ctx, fmt_opts, span)
         }
+        "error" => {
+            check_arity(name, args, 1, span)?;
+            let msg = match &args[0] {
+                Val::Str(s) | Val::Sym(s) => s.clone(),
+                other => other.format_full(fmt_opts).primary,
+            };
+            Err(Diagnostic::domain(span, msg))
+        }
         // Collections, Strings & Predicates
         _ => eval_collections_and_preds(name, args, ctx, span),
     }
@@ -1224,17 +1233,14 @@ fn eval_stats(op: &str, args: &[Val], ctx: NumCtx, span: Span) -> EvalResult<Val
 }
 
 fn sort_reals(xs: &mut [Val], span: Span) -> EvalResult<()> {
-    for i in 1..xs.len() {
-        let mut j = i;
-        while j > 0 {
-            if xs[j].cmp_real(&xs[j - 1], span)? == Some(Ordering::Less) {
-                xs.swap(j, j - 1);
-                j -= 1;
-            } else {
-                break;
-            }
-        }
+    if xs.len() <= 1 {
+        return Ok(());
     }
+    // Validate comparability upfront so `sort_by` always sees a total weak ordering.
+    for x in xs.iter() {
+        x.cmp_real(&xs[0], span)?;
+    }
+    xs.sort_by(|a, b| a.cmp_real(b, span).ok().flatten().unwrap_or(Ordering::Equal));
     Ok(())
 }
 
