@@ -105,34 +105,44 @@ jobs:
         id: asc_key
         shell: sh
         env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_PRIVATE_KEY_P8: ${{ secrets.ASC_PRIVATE_KEY_P8 }}
         run: |
           set -eu
-          KEY_PATH="${RUNNER_TEMP}/AuthKey_${ASC_KEY_ID}.p8"
+          CLEAN_TEAM="$(printf '%s' "$APPLE_TEAM_ID" | tr -d '[:space:]')"
+          CLEAN_KEY_ID="$(printf '%s' "$ASC_KEY_ID" | tr -d '[:space:]')"
+          CLEAN_ISSUER="$(printf '%s' "$ASC_ISSUER_ID" | tr -d '[:space:]')"
+          KEY_PATH="${RUNNER_TEMP}/AuthKey_${CLEAN_KEY_ID}.p8"
           umask 077
           case "$ASC_PRIVATE_KEY_P8" in
             *"BEGIN PRIVATE KEY"*)
-              printf '%s\n' "$ASC_PRIVATE_KEY_P8" > "$KEY_PATH"
+              printf '%s\n' "$ASC_PRIVATE_KEY_P8" | tr -d '\r' > "$KEY_PATH"
               ;;
             *)
-              printf '%s' "$ASC_PRIVATE_KEY_P8" | (base64 -d 2>/dev/null || base64 -D) > "$KEY_PATH"
+              printf '%s' "$ASC_PRIVATE_KEY_P8" | tr -d '[:space:]' | (base64 -d 2>/dev/null || base64 -D) > "$KEY_PATH"
               ;;
           esac
           chmod 600 "$KEY_PATH"
+          openssl pkey -in "$KEY_PATH" -noout >/dev/null 2>&1 || {
+            echo "ERROR: ASC_PRIVATE_KEY_P8 is not a valid PEM private key." >&2
+            exit 1
+          }
           printf 'key_path=%s\n' "$KEY_PATH" >> "$GITHUB_OUTPUT"
+          printf 'team_id=%s\n' "$CLEAN_TEAM" >> "$GITHUB_OUTPUT"
+          printf 'key_id=%s\n' "$CLEAN_KEY_ID" >> "$GITHUB_OUTPUT"
+          printf 'issuer_id=%s\n' "$CLEAN_ISSUER" >> "$GITHUB_OUTPUT"
 
-      - name: Archive Release build for iOS
+      - name: Archive Release build for iOS & embed App Group entitlements
         shell: sh
         env:
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
-          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
-          KEY_PATH: ${{ steps.asc_key.outputs.key_path }}
+          APPLE_TEAM_ID: ${{ steps.asc_key.outputs.team_id }}
           MARKETING_VERSION: ${{ steps.version.outputs.marketing_version }}
           BUILD_NUMBER: ${{ steps.version.outputs.build_number }}
         run: |
           set -eu
+          # 1. Build unsigned Release archive (Apple Cloud Signing signs during export + upload)
           xcodebuild archive \
             -project scalk.xcodeproj \
             -scheme ScalkApp \
@@ -140,20 +150,24 @@ jobs:
             -destination "generic/platform=iOS" \
             -archivePath "${RUNNER_TEMP}/scalk.xcarchive" \
             DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
-            CODE_SIGN_STYLE=Automatic \
             MARKETING_VERSION="$MARKETING_VERSION" \
             CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
-            -allowProvisioningUpdates \
-            -authenticationKeyPath "$KEY_PATH" \
-            -authenticationKeyID "$ASC_KEY_ID" \
-            -authenticationKeyIssuerID "$ASC_ISSUER_ID"
+            CODE_SIGNING_ALLOWED=NO
 
-      - name: Export & Upload to TestFlight
+          # 2. Ad-hoc embed App Group entitlements onto Widget extension + main app so
+          #    Apple Cloud Signing preserves group.com.theesfeld.scalk during -exportArchive
+          APP_BUNDLE="${RUNNER_TEMP}/scalk.xcarchive/Products/Applications/scalk.app"
+          if [ -d "$APP_BUNDLE/PlugIns/ScalkWidgets.appex" ]; then
+            codesign --entitlements ScalkWidgets/ScalkWidgets.entitlements --force --sign "-" "$APP_BUNDLE/PlugIns/ScalkWidgets.appex"
+          fi
+          codesign --entitlements ScalkApp/Scalk.entitlements --force --sign "-" "$APP_BUNDLE"
+
+      - name: Export & Upload to TestFlight (Apple Cloud Signing)
         shell: sh
         env:
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
-          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          APPLE_TEAM_ID: ${{ steps.asc_key.outputs.team_id }}
+          ASC_ISSUER_ID: ${{ steps.asc_key.outputs.issuer_id }}
+          ASC_KEY_ID: ${{ steps.asc_key.outputs.key_id }}
           KEY_PATH: ${{ steps.asc_key.outputs.key_path }}
         run: |
           set -eu
