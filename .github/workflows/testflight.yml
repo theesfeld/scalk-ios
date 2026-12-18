@@ -25,7 +25,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Validate required signing secrets
+      - name: Validate required signing secrets & App Store Connect API preflight
         shell: sh
         env:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
@@ -41,6 +41,59 @@ jobs:
               exit 1
             fi
           done
+
+          CLEAN_TEAM="$(printf '%s' "$APPLE_TEAM_ID" | tr -d '[:space:]')"
+          CLEAN_KEY_ID="$(printf '%s' "$ASC_KEY_ID" | tr -d '[:space:]')"
+          CLEAN_ISSUER="$(printf '%s' "$ASC_ISSUER_ID" | tr -d '[:space:]')"
+          echo "Secret shape check: team_len=$(printf '%s' "$CLEAN_TEAM" | wc -c | tr -d ' '), key_id_len=$(printf '%s' "$CLEAN_KEY_ID" | wc -c | tr -d ' '), issuer_len=$(printf '%s' "$CLEAN_ISSUER" | wc -c | tr -d ' ')"
+
+          PRE_KEY="${RUNNER_TEMP}/preflight.p8"
+          trap 'rm -f "$PRE_KEY" "${RUNNER_TEMP}/asc_resp.json"' EXIT
+          umask 077
+          case "$ASC_PRIVATE_KEY_P8" in
+            *"BEGIN PRIVATE KEY"*)
+              printf '%s\n' "$ASC_PRIVATE_KEY_P8" | tr -d '\r' > "$PRE_KEY"
+              ;;
+            *)
+              printf '%s' "$ASC_PRIVATE_KEY_P8" | tr -d '[:space:]' | (base64 -d 2>/dev/null || base64 -D) > "$PRE_KEY"
+              ;;
+          esac
+          chmod 600 "$PRE_KEY"
+          openssl pkey -in "$PRE_KEY" -noout >/dev/null 2>&1 || {
+            echo "ERROR: ASC_PRIVATE_KEY_P8 is not a valid PEM private key." >&2
+            exit 1
+          }
+
+          b64u() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+          NOW="$(date +%s)"
+          EXP="$((NOW + 300))"
+          HDR="$(printf '{"alg":"ES256","kid":"%s","typ":"JWT"}' "$CLEAN_KEY_ID" | b64u)"
+          PAY="$(printf '{"iss":"%s","iat":%s,"exp":%s,"aud":"appstoreconnect-v1"}' "$CLEAN_ISSUER" "$NOW" "$EXP" | b64u)"
+          SIG_HEX="$(printf '%s.%s' "$HDR" "$PAY" | openssl dgst -sha256 -sign "$PRE_KEY" | openssl asn1parse -inform DER | awk -F: '/INTEGER/{print $4}' | while read -r h; do
+            h="${h#00}"
+            while [ "${#h}" -lt 64 ]; do h="0$h"; done
+            printf '%s' "$h"
+          done)"
+          SIG="$(printf '%s' "$SIG_HEX" | xxd -r -p | b64u)"
+          JWT="${HDR}.${PAY}.${SIG}"
+
+          asc_probe() {
+            LABEL="$1"
+            URL="$2"
+            HTTP_CODE="$(curl -g -sS -o "${RUNNER_TEMP}/asc_resp.json" -w '%{http_code}' -H "Authorization: Bearer ${JWT}" "$URL")"
+            echo "ASC API [$LABEL] -> HTTP $HTTP_CODE"
+            if [ "$HTTP_CODE" -ge 400 ]; then
+              jq -r '.errors[]? | "  error: status=\(.status) code=\(.code) title=\(.title) detail=\(.detail)"' "${RUNNER_TEMP}/asc_resp.json" 2>/dev/null || cat "${RUNNER_TEMP}/asc_resp.json"
+            else
+              jq -r 'if .data then "  count=\(.data | length) items=\([.data[].attributes | (.bundleId // .identifier // .name // .certificateType // "ok")] | join(", "))" else "  ok" end' "${RUNNER_TEMP}/asc_resp.json" 2>/dev/null || true
+            fi
+          }
+
+          asc_probe "apps" "https://api.appstoreconnect.apple.com/v1/apps?filter[bundleId]=com.theesfeld.scalk"
+          asc_probe "bundleIds" "https://api.appstoreconnect.apple.com/v1/bundleIds?filter[identifier]=com.theesfeld.scalk"
+          asc_probe "certificates" "https://api.appstoreconnect.apple.com/v1/certificates?limit=10"
+          asc_probe "profiles" "https://api.appstoreconnect.apple.com/v1/profiles?limit=10"
+          rm -f "$PRE_KEY" "${RUNNER_TEMP}/asc_resp.json"
 
       - name: Resolve marketing version & build number
         id: version
