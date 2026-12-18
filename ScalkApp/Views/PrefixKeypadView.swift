@@ -170,6 +170,7 @@ public struct PrefixKeypadView: View {
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(Capsule())
         }
         .buttonStyle(ScalkPressButtonStyle())
         .scalkGlassPill(palette: palette, tint: tint.opacity(0.14), isActive: false, interactive: true)
@@ -220,6 +221,7 @@ public struct PrefixKeypadView: View {
                         .padding(.trailing, 9)
                 }
             }
+            .contentShape(Capsule())
         } primaryAction: {
             haptics.utilityTap()
             store.insertAns()
@@ -355,6 +357,7 @@ public struct PrefixKeypadView: View {
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.7)
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .contentShape(RoundedRectangle(cornerRadius: isCompactVertical ? 12 : 16, style: .continuous))
                         }
                         .buttonStyle(ScalkPressButtonStyle())
                         .scalkGlassKey(
@@ -383,6 +386,7 @@ public struct PrefixKeypadView: View {
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(RoundedRectangle(cornerRadius: keyCornerRadius, style: .continuous))
         }
         .buttonStyle(ScalkPressButtonStyle())
         .scalkGlassKey(palette: palette, cornerRadius: keyCornerRadius, tint: nil, interactive: true)
@@ -475,6 +479,7 @@ public struct PrefixKeypadView: View {
                         .lineLimit(1)
                         .minimumScaleFactor(0.7)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .contentShape(RoundedRectangle(cornerRadius: keyCornerRadius, style: .continuous))
                 }
                 .buttonStyle(ScalkPressButtonStyle())
                 .scalkGlassKey(palette: palette, cornerRadius: keyCornerRadius, tint: palette.accent.opacity(0.16), interactive: true)
@@ -636,6 +641,7 @@ public struct PrefixKeypadView: View {
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(RoundedRectangle(cornerRadius: keyCornerRadius, style: .continuous))
         }
         .buttonStyle(ScalkPressButtonStyle())
         .scalkGlassKey(palette: palette, cornerRadius: keyCornerRadius, tint: palette.accent.opacity(0.12), interactive: true)
@@ -657,6 +663,7 @@ public struct PrefixKeypadView: View {
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(RoundedRectangle(cornerRadius: keyCornerRadius, style: .continuous))
         }
         .buttonStyle(ScalkPressButtonStyle())
         .scalkGlassKey(palette: palette, cornerRadius: keyCornerRadius, tint: palette.accent.opacity(0.82), interactive: true)
@@ -817,6 +824,7 @@ private struct ScalkDualActionKey<Label: View>: View {
 private struct ScalkPressButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
+            .contentShape(Rectangle())
             .scaleEffect(configuration.isPressed ? 0.94 : 1.0)
             .animation(.easeOut(duration: 0.08), value: configuration.isPressed)
     }
