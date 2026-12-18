@@ -30,18 +30,16 @@ public final class LiveActivityManager {
             return
         }
 
-        let content = ActivityContent(state: state, staleDate: nil)
-        let existing = Activity<ScalkActivityAttributes>.activities
-
-        if let active = existing.first {
+        if !Activity<ScalkActivityAttributes>.activities.isEmpty {
             isActive = true
             Task {
-                await active.update(content)
+                await Self.updateAllActivities(state: state)
             }
             return
         }
 
         let attributes = ScalkActivityAttributes(notebookName: notebookName)
+        let content = ActivityContent(state: state, staleDate: nil)
         do {
             _ = try Activity<ScalkActivityAttributes>.request(
                 attributes: attributes,
@@ -55,27 +53,35 @@ public final class LiveActivityManager {
     }
 
     public func updateIfActive(state: ScalkActivityAttributes.ContentState) {
-        let existing = Activity<ScalkActivityAttributes>.activities
-        guard !existing.isEmpty else {
+        guard !Activity<ScalkActivityAttributes>.activities.isEmpty else {
             isActive = false
             return
         }
         isActive = true
-        let content = ActivityContent(state: state, staleDate: nil)
-        for activity in existing {
-            Task {
-                await activity.update(content)
-            }
+        Task {
+            await Self.updateAllActivities(state: state)
         }
     }
 
     public func stopAll() {
-        let existing = Activity<ScalkActivityAttributes>.activities
         isActive = false
-        for activity in existing {
-            Task {
-                await activity.end(nil, dismissalPolicy: .immediate)
-            }
+        Task {
+            await Self.endAllActivities()
+        }
+    }
+
+    nonisolated private static func updateAllActivities(
+        state: ScalkActivityAttributes.ContentState
+    ) async {
+        let content = ActivityContent(state: state, staleDate: nil)
+        for activity in Activity<ScalkActivityAttributes>.activities {
+            await activity.update(content)
+        }
+    }
+
+    nonisolated private static func endAllActivities() async {
+        for activity in Activity<ScalkActivityAttributes>.activities {
+            await activity.end(nil, dismissalPolicy: .immediate)
         }
     }
 }
