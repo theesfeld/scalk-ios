@@ -25,6 +25,7 @@ public struct ScalkRootView: View {
     @State private var showAppearanceSheet = false
     @State private var showNotebooksSheet = false
     @State private var showHelpSheet = false
+    @State private var showAboutSheet = false
     @State private var showIPadSidebar = false
 
     // File Import / Export state
@@ -160,6 +161,16 @@ public struct ScalkRootView: View {
         .sheet(isPresented: $showHelpSheet) {
             HelpReferenceSheet(
                 store: store,
+                preferences: preferences,
+                haptics: haptics,
+                palette: palette
+            )
+            .presentationDetents([.large])
+            .presentationDragIndicator(.visible)
+            .presentationBackground(palette.bgCanvas)
+        }
+        .sheet(isPresented: $showAboutSheet) {
+            AboutSheet(
                 preferences: preferences,
                 haptics: haptics,
                 palette: palette
@@ -380,6 +391,7 @@ public struct ScalkRootView: View {
                 }
             },
             onOpenHelp: { showHelpSheet = true },
+            onOpenAbout: { showAboutSheet = true },
             onOpenConverter: { showConverterSheet = true },
             onImportFile: { showFileImporter = true },
             onExportFormat: triggerExport(format:)

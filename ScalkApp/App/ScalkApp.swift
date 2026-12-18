@@ -79,9 +79,12 @@ private struct ScalkSceneView: View {
             switch newPhase {
             case .active:
                 store.handleSceneBecameActive(preferences: preferences)
-            case .inactive, .background:
+            case .inactive:
                 store.flushPersistence()
                 store.flushLiveActivityIfActive()
+            case .background:
+                store.flushPersistence()
+                store.handleSceneDidEnterBackground(preferences: preferences)
             @unknown default:
                 break
             }

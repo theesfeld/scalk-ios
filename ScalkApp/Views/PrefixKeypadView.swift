@@ -4,10 +4,11 @@
 import SwiftUI
 
 /// Bottom Tactile iOS 26 Liquid Glass Prefix Keypad (`GlassEffectContainer` + `.glassEffect`).
-/// Supports portrait 6-row flagship thumb-spacebar layout (`0` spanning 2 cols, `␣` spanning 3 cols,
-/// `⌫` in the thumb zone), deterministic zero-lag long-press alternates (overridable via custom
-/// key macros), scoped swipe-down collapse on the handle + utility strip, and expanded 6-row
-/// Scientific prefix columns in landscape/iPadOS.
+/// Supports portrait 6-row flagship thumb-spacebar layout (`0` spanning 2 cols, `␣` spanning 3 cols
+/// with hold-and-slide cursor trackpad, `⌫` in the thumb zone, `=` hold-to-evaluate-and-copy),
+/// exact 1-column right-aligned `ans` utility pill, deterministic zero-lag long-press alternates
+/// (overridable via custom key macros), swipe-down collapse on the handle + deliberate slow
+/// swipe-down anywhere on the keypad, and expanded 6-row Scientific prefix columns in landscape/iPadOS.
 public struct PrefixKeypadView: View {
     @Bindable var store: ScalkSessionStore
     let preferences: AppPreferences
@@ -95,11 +96,21 @@ public struct PrefixKeypadView: View {
             .simultaneousGesture(
                 DragGesture(minimumDistance: 20)
                     .onChanged { value in
+                        guard !store.isCursorScrubbing else {
+                            if dragOffset != 0 { dragOffset = 0 }
+                            return
+                        }
                         if value.translation.height > 0 && abs(value.translation.height) > abs(value.translation.width) * 1.5 {
                             dragOffset = value.translation.height
                         }
                     }
                     .onEnded { value in
+                        guard !store.isCursorScrubbing else {
+                            withAnimation(.spring(duration: 0.24)) {
+                                dragOffset = 0
+                            }
+                            return
+                        }
                         let isVerticalDown = value.translation.height > 0 &&
                             abs(value.translation.height) > abs(value.translation.width) * 1.5
                         let shouldCollapse = isVerticalDown &&
@@ -126,6 +137,40 @@ public struct PrefixKeypadView: View {
                         .layoutPriority(1.6)
                 }
             }
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 28)
+                    .onChanged { value in
+                        guard !store.isCursorScrubbing else {
+                            if dragOffset != 0 { dragOffset = 0 }
+                            return
+                        }
+                        let dx = value.translation.width
+                        let dy = value.translation.height
+                        if dy > 16 && dy > abs(dx) * 2.0 {
+                            dragOffset = dy
+                        }
+                    }
+                    .onEnded { value in
+                        guard !store.isCursorScrubbing else {
+                            withAnimation(.spring(duration: 0.24)) {
+                                dragOffset = 0
+                            }
+                            return
+                        }
+                        let dx = value.translation.width
+                        let dy = value.translation.height
+                        let isStrictlyVerticalDown = dy > 78 && dy > abs(dx) * 2.0
+                        let isDeliberatePace = abs(value.predictedEndTranslation.height - dy) < 180 || dy > 110
+                        let shouldCollapse = isStrictlyVerticalDown && isDeliberatePace
+                        withAnimation(.spring(duration: 0.28)) {
+                            dragOffset = 0
+                        }
+                        if shouldCollapse {
+                            haptics.utilityTap()
+                            onToggleScratchpad()
+                        }
+                    }
+            )
         }
         .padding(.horizontal, isCompactVertical ? 10 : 14)
         .padding(.bottom, isCompactVertical ? 6 : 10)
@@ -133,21 +178,30 @@ public struct PrefixKeypadView: View {
         .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
     }
 
-    // MARK: - Slim 3-Pill Utility Strip (cv, fx, ans — stretched cleanly across row)
+    // MARK: - Slim 3-Pill Utility Strip (cv, fx share 3 cols; ans exact 1-col right-aligned)
 
     private var utilityPillStrip: some View {
-        HStack(spacing: gridSpacing) {
-            utilityPill(title: "cv", tint: palette.tokUnit, accessibilityLabel: "Unit Converter") {
-                haptics.utilityTap()
-                onOpenConverter()
-            }
+        GeometryReader { geo in
+            let totalWidth = geo.size.width
+            let ansWidth = max(0, (totalWidth - 3 * gridSpacing) / 4)
+            let sharedWidth = max(0, (totalWidth - ansWidth - 2 * gridSpacing) / 2)
 
-            utilityPill(title: "fx", tint: palette.tokBuiltin, accessibilityLabel: "Functions & Templates") {
-                haptics.utilityTap()
-                onOpenFunctions()
-            }
+            HStack(spacing: gridSpacing) {
+                utilityPill(title: "cv", tint: palette.tokUnit, accessibilityLabel: "Unit Converter") {
+                    haptics.utilityTap()
+                    onOpenConverter()
+                }
+                .frame(width: sharedWidth, height: utilityStripHeight)
 
-            ansUtilityPill
+                utilityPill(title: "fx", tint: palette.tokBuiltin, accessibilityLabel: "Functions & Templates") {
+                    haptics.utilityTap()
+                    onOpenFunctions()
+                }
+                .frame(width: sharedWidth, height: utilityStripHeight)
+
+                ansUtilityPill
+                    .frame(width: ansWidth, height: utilityStripHeight)
+            }
         }
         .frame(height: utilityStripHeight)
     }
@@ -170,6 +224,7 @@ public struct PrefixKeypadView: View {
         .buttonStyle(ScalkPressButtonStyle())
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .scalkGlassPill(palette: palette, tint: tint.opacity(0.14), isActive: false, interactive: true)
+        .contentShape(Capsule())
         .accessibilityLabel(accessibilityLabel)
     }
 
@@ -224,11 +279,12 @@ public struct PrefixKeypadView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .scalkGlassPill(palette: palette, tint: palette.ok.opacity(0.14), isActive: false, interactive: true)
+        .contentShape(Capsule())
         .accessibilityLabel("Insert ans, hold for user variables and functions")
     }
 
     private func insertBinding(_ binding: ScalkUserBinding) {
-        if let last = store.inputText.last, !last.isWhitespace, last != "(", last != "[", last != "^" {
+        if let last = characterBeforeCursor, !last.isWhitespace, last != "(", last != "[", last != "^" {
             store.appendToken(" ")
         }
         if binding.isFunction {
@@ -626,53 +682,87 @@ public struct PrefixKeypadView: View {
         .accessibilityLabel("Backspace, hold to clear current input")
     }
 
-    /// Wide 3-column thumb Spacebar (`␣`) — makes `* 5 ␣ 6 =` zero-hunt and effortless!
+    /// Wide 3-column thumb Spacebar (`␣`): tap inserts space at cursor; hold (>= 0.26s) and slide
+    /// left/right activates tactile cursor trackpad scrubbing.
     private var spaceKey: some View {
-        Button {
-            haptics.spaceTap()
-            store.insertSpace()
-        } label: {
-            Text("␣")
-                .font(ScalkFonts.keypadFont(choice: preferences.fontChoice, size: isCompactVertical ? 19 : 24, weight: .semibold))
-                .foregroundStyle(palette.fgPrimary)
-                .lineLimit(1)
-                .minimumScaleFactor(0.7)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .contentShape(RoundedRectangle(cornerRadius: keyCornerRadius, style: .continuous))
-        }
-        .buttonStyle(ScalkPressButtonStyle())
-        .scalkGlassKey(palette: palette, cornerRadius: keyCornerRadius, tint: palette.accent.opacity(0.12), interactive: true)
-        .accessibilityLabel("Spacebar separator")
+        ScalkSpacebarKey(
+            cornerRadius: keyCornerRadius,
+            palette: palette,
+            fontChoice: preferences.fontChoice,
+            fontSize: isCompactVertical ? 19 : 24,
+            onTap: {
+                haptics.spaceTap()
+                store.insertSpace()
+            },
+            onBeginScrubbing: {
+                store.isCursorScrubbing = true
+                haptics.selectionChanged()
+            },
+            onMoveCursor: { delta in
+                if store.moveCursor(by: delta) {
+                    haptics.selectionChanged()
+                }
+            },
+            onEndScrubbing: {
+                store.isCursorScrubbing = false
+            }
+        )
     }
 
     private var equalsKey: some View {
-        Button {
-            guard let result = store.evaluateCurrentInput() else { return }
-            if result.ok {
-                haptics.equalsTap()
-            } else {
-                haptics.evalError()
+        let fgColor = palette.isDark ? palette.bgCanvas : Color.white
+        return ScalkDualActionKey(
+            cornerRadius: keyCornerRadius,
+            palette: palette,
+            tint: palette.accent.opacity(0.82),
+            minimumLongPressDuration: 0.35,
+            longPressActionName: "Evaluate and Copy Answer",
+            onTap: {
+                guard let result = store.evaluateCurrentInput() else { return }
+                if result.ok {
+                    haptics.equalsTap()
+                } else {
+                    haptics.evalError()
+                }
+            },
+            onLongPress: {
+                guard let result = store.evaluateAndCopyCurrentInput() else {
+                    haptics.evalWarning()
+                    return
+                }
+                if result.ok {
+                    haptics.evalSuccess()
+                } else {
+                    haptics.evalError()
+                }
             }
-        } label: {
+        ) {
             Text("=")
                 .font(ScalkFonts.keypadFont(choice: preferences.fontChoice, size: equalsFontSize, weight: .bold))
-                .foregroundStyle(palette.isDark ? palette.bgCanvas : Color.white)
+                .foregroundStyle(fgColor)
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .contentShape(RoundedRectangle(cornerRadius: keyCornerRadius, style: .continuous))
+                .overlay(alignment: .topTrailing) {
+                    cornerBadge("copy", color: fgColor.opacity(0.78))
+                }
         }
-        .buttonStyle(ScalkPressButtonStyle())
-        .scalkGlassKey(palette: palette, cornerRadius: keyCornerRadius, tint: palette.accent.opacity(0.82), interactive: true)
-        .accessibilityLabel("Evaluate")
+        .accessibilityLabel("Evaluate, hold to evaluate and copy answer")
     }
 
     // MARK: - Helpers
 
-    private func cornerBadge(_ text: String) -> some View {
+    private var characterBeforeCursor: Character? {
+        let clamped = min(max(store.cursorOffset, 0), store.inputText.count)
+        guard clamped > 0 else { return nil }
+        let idx = store.inputText.index(store.inputText.startIndex, offsetBy: clamped - 1)
+        return store.inputText[idx]
+    }
+
+    private func cornerBadge(_ text: String, color: Color? = nil) -> some View {
         Text(text)
             .font(.system(size: isCompactVertical ? 8.5 : 10, weight: .semibold, design: .monospaced))
-            .foregroundStyle(palette.fgMuted.opacity(0.68))
+            .foregroundStyle(color ?? palette.fgMuted.opacity(0.68))
             .lineLimit(1)
             .minimumScaleFactor(0.7)
             .padding(.top, isCompactVertical ? 3 : 5)
@@ -695,7 +785,7 @@ public struct PrefixKeypadView: View {
 
     private func insertAlternateSnippet(_ snippet: String, leadingSpaceIfNeeded: Bool) {
         if leadingSpaceIfNeeded,
-           let last = store.inputText.last,
+           let last = characterBeforeCursor,
            !last.isWhitespace,
            last != "(",
            last != "[",
@@ -709,10 +799,10 @@ public struct PrefixKeypadView: View {
     private func insertSmartBrackets() {
         let openCount = store.inputText.filter { $0 == "[" }.count
         let closeCount = store.inputText.filter { $0 == "]" }.count
-        if openCount > closeCount, let last = store.inputText.last, last != "[", !last.isWhitespace {
+        if openCount > closeCount, let last = characterBeforeCursor, last != "[", !last.isWhitespace {
             store.appendToken("]")
         } else {
-            if let last = store.inputText.last, !last.isWhitespace, last != "[", last != "(" {
+            if let last = characterBeforeCursor, !last.isWhitespace, last != "[", last != "(" {
                 store.appendToken(" [")
             } else {
                 store.appendToken("[")
@@ -781,7 +871,8 @@ private struct ScalkDualActionKey<Label: View>: View {
                             return
                         }
 
-                        if !didFireLongPress, isPressed, !isInsideHitBounds(value.location) {
+                        let movedTooFar = abs(value.translation.width) > 28 || abs(value.translation.height) > 28
+                        if !didFireLongPress, isPressed, (!isInsideHitBounds(value.location) || movedTooFar) {
                             isPressed = false
                             longPressTask?.cancel()
                             longPressTask = nil
@@ -814,6 +905,170 @@ private struct ScalkDualActionKey<Label: View>: View {
             .accessibilityAction(named: longPressActionName) {
                 onLongPress()
             }
+    }
+}
+
+// MARK: - Spacebar Hold + Slide Cursor Trackpad Key
+
+/// Wide 3-column thumb Spacebar supporting zero-lag full-bounds taps to insert `" "` and
+/// hold (>= 0.26s) + horizontal slide to scrub the input cursor left/right in ~12 pt steps.
+private struct ScalkSpacebarKey: View {
+    let cornerRadius: CGFloat
+    let palette: ScalkPalette
+    let fontChoice: ScalkFontChoice
+    let fontSize: CGFloat
+    let onTap: @MainActor () -> Void
+    let onBeginScrubbing: @MainActor () -> Void
+    let onMoveCursor: @MainActor (Int) -> Void
+    let onEndScrubbing: @MainActor () -> Void
+
+    private static let holdDuration: Double = 0.26
+    private static let stepWidth: CGFloat = 12
+
+    @State private var isPressed = false
+    @State private var isTrackingTouch = false
+    @State private var isScrubbing = false
+    @State private var holdTask: Task<Void, Never>?
+    @State private var keySize: CGSize = .zero
+    @State private var lastTouchX: CGFloat = 0
+    @State private var scrubAnchorX: CGFloat = 0
+
+    private func isInsideHitBounds(_ location: CGPoint) -> Bool {
+        guard keySize.width > 0, keySize.height > 0 else { return true }
+        let slop: CGFloat = 24
+        return CGRect(origin: .zero, size: keySize).insetBy(dx: -slop, dy: -slop).contains(location)
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        HStack(spacing: isScrubbing ? 10 : 0) {
+            if isScrubbing {
+                Text("‹")
+                    .font(ScalkFonts.keypadFont(choice: fontChoice, size: max(14, fontSize - 5), weight: .bold))
+                    .foregroundStyle(palette.accent)
+                    .transition(.opacity.combined(with: .scale(scale: 0.8)))
+            }
+
+            Text("␣")
+                .font(ScalkFonts.keypadFont(choice: fontChoice, size: fontSize, weight: .semibold))
+                .foregroundStyle(isScrubbing ? palette.accent : palette.fgPrimary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+
+            if isScrubbing {
+                Text("›")
+                    .font(ScalkFonts.keypadFont(choice: fontChoice, size: max(14, fontSize - 5), weight: .bold))
+                    .foregroundStyle(palette.accent)
+                    .transition(.opacity.combined(with: .scale(scale: 0.8)))
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .scaleEffect(isPressed && !isScrubbing ? 0.96 : 1.0)
+        .animation(.easeOut(duration: 0.08), value: isPressed)
+        .animation(.easeOut(duration: 0.14), value: isScrubbing)
+        .scalkGlassKey(
+            palette: palette,
+            cornerRadius: cornerRadius,
+            tint: palette.accent.opacity(isScrubbing ? 0.30 : 0.12),
+            interactive: true
+        )
+        .overlay {
+            if isScrubbing {
+                shape
+                    .strokeBorder(palette.accent.opacity(0.75), lineWidth: 1.5)
+                    .allowsHitTesting(false)
+            }
+        }
+        .contentShape(shape)
+        .onGeometryChange(for: CGSize.self) { proxy in
+            proxy.size
+        } action: { newSize in
+            keySize = newSize
+        }
+        .gesture(
+            DragGesture(minimumDistance: 0, coordinateSpace: .local)
+                .onChanged { value in
+                    lastTouchX = value.location.x
+
+                    if !isTrackingTouch {
+                        isTrackingTouch = true
+                        isPressed = true
+                        isScrubbing = false
+                        scrubAnchorX = value.location.x
+                        holdTask?.cancel()
+                        let duration = Self.holdDuration
+                        holdTask = Task { @MainActor in
+                            try? await Task.sleep(for: .seconds(duration))
+                            guard !Task.isCancelled, isTrackingTouch, isPressed, !isScrubbing else {
+                                return
+                            }
+                            isScrubbing = true
+                            isPressed = false
+                            scrubAnchorX = lastTouchX
+                            onBeginScrubbing()
+                        }
+                        return
+                    }
+
+                    if isScrubbing {
+                        let dx = value.location.x - scrubAnchorX
+                        let steps = Int((dx / Self.stepWidth).rounded(.towardZero))
+                        if steps != 0 {
+                            scrubAnchorX += CGFloat(steps) * Self.stepWidth
+                            onMoveCursor(steps)
+                        }
+                        return
+                    }
+
+                    let movedVertically = abs(value.translation.height) > 22
+                    if isPressed && (!isInsideHitBounds(value.location) || movedVertically) {
+                        isPressed = false
+                        holdTask?.cancel()
+                        holdTask = nil
+                    }
+                }
+                .onEnded { value in
+                    holdTask?.cancel()
+                    holdTask = nil
+
+                    if isScrubbing {
+                        isScrubbing = false
+                        isTrackingTouch = false
+                        isPressed = false
+                        onEndScrubbing()
+                        return
+                    }
+
+                    let shouldFireTap = isTrackingTouch && isPressed && isInsideHitBounds(value.location)
+                    isTrackingTouch = false
+                    isPressed = false
+                    if shouldFireTap {
+                        onTap()
+                    }
+                }
+        )
+        .onDisappear {
+            holdTask?.cancel()
+            holdTask = nil
+            if isScrubbing {
+                onEndScrubbing()
+            }
+            isScrubbing = false
+            isTrackingTouch = false
+            isPressed = false
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityLabel("Spacebar separator, hold and slide to move cursor")
+        .accessibilityAction {
+            onTap()
+        }
+        .accessibilityAction(named: "Move Cursor Left") {
+            onMoveCursor(-1)
+        }
+        .accessibilityAction(named: "Move Cursor Right") {
+            onMoveCursor(1)
+        }
     }
 }
 

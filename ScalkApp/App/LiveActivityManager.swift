@@ -4,6 +4,9 @@
 import ActivityKit
 import Foundation
 import Observation
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// Manages the ActivityKit Dynamic Island & Lock Screen Live Activity for `scalk`.
 /// Observes `activityUpdates` and `activityStateUpdates` so Lock Screen swipe-dismissal and
@@ -21,6 +24,10 @@ public final class LiveActivityManager {
     @ObservationIgnored private var activityUpdatesTask: Task<Void, Never>?
     @ObservationIgnored private var stateObserverTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var isStoppingLocally = false
+    @ObservationIgnored private var autoDismissTask: Task<Void, Never>?
+    #if canImport(UIKit)
+    @ObservationIgnored private var autoDismissBackgroundTaskID: UIBackgroundTaskIdentifier = .invalid
+    #endif
 
     public var isSupported: Bool {
         ActivityAuthorizationInfo().areActivitiesEnabled
@@ -36,6 +43,7 @@ public final class LiveActivityManager {
         state: ScalkActivityAttributes.ContentState,
         staleDate: Date?
     ) {
+        cancelScheduledAutoDismiss()
         guard isSupported else {
             isActive = false
             return
@@ -112,11 +120,79 @@ public final class LiveActivityManager {
     }
 
     public func stopAll() {
+        cancelScheduledAutoDismiss()
         isStoppingLocally = true
         isActive = false
         enqueue {
             await Self.endAllActivities()
         }
+    }
+
+    /// Schedules an automatic fade-out dismissal of active Live Activities after `seconds`
+    /// (default 15s) using an iOS background task so the activity ends cleanly after switching apps.
+    public func scheduleAutoDismiss(after seconds: TimeInterval = 15) {
+        cancelScheduledAutoDismiss()
+        guard isActive || Self.hasRunningActivities() else { return }
+
+        let delay = max(0, seconds)
+
+        #if canImport(UIKit)
+        autoDismissBackgroundTaskID = UIApplication.shared.beginBackgroundTask(
+            withName: "scalk.island.autofade"
+        ) { [weak self] in
+            Task { @MainActor in
+                guard let self else { return }
+                self.isStoppingLocally = true
+                self.isActive = false
+                self.autoDismissTask?.cancel()
+                self.autoDismissTask = nil
+                await Self.endAllActivities()
+                self.endAutoDismissBackgroundTask()
+            }
+        }
+        #endif
+
+        autoDismissTask = Task { @MainActor [weak self] in
+            if delay > 0 {
+                try? await Task.sleep(for: .seconds(delay))
+            }
+            guard !Task.isCancelled, let self else {
+                self?.endAutoDismissBackgroundTask()
+                return
+            }
+            await self.pendingOperationTask?.value
+            guard !Task.isCancelled else {
+                self.endAutoDismissBackgroundTask()
+                return
+            }
+            self.isStoppingLocally = true
+            self.isActive = false
+            await Self.endAllActivities()
+            guard !Task.isCancelled else {
+                self.endAutoDismissBackgroundTask()
+                return
+            }
+            self.refreshActiveState()
+            self.autoDismissTask = nil
+            self.endAutoDismissBackgroundTask()
+        }
+    }
+
+    /// Cancels any pending auto-fade timer and ends its associated iOS background task cleanly.
+    public func cancelScheduledAutoDismiss() {
+        autoDismissTask?.cancel()
+        autoDismissTask = nil
+        endAutoDismissBackgroundTask()
+    }
+
+    private func endAutoDismissBackgroundTask() {
+        #if canImport(UIKit)
+        if autoDismissBackgroundTaskID != .invalid {
+            let taskID = autoDismissBackgroundTaskID
+            autoDismissBackgroundTaskID = .invalid
+            UIApplication.shared.endBackgroundTask(taskID)
+        }
+        #endif
     }
 
     // MARK: - Observation & Serialized Task Queue

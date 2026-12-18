@@ -647,4 +647,190 @@ struct ScalkBridgeTests {
         #expect(next.primaryResult == "0.508 m/s")
         #expect(next.alternateCopyLabel == "Copy #")
     }
+
+    @Test("Session store cursor navigation clamps cleanly and reports movement accurately")
+    @MainActor
+    func sessionStoreCursorNavigation() {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("scalk-cursor-nav-tests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let io = ScalkDocumentIO(baseDirectory: tempDir)
+        let store = ScalkSessionStore(bridge: ScalkBridge(), documentIO: io)
+
+        #expect(store.cursorOffset == 0)
+        #expect(store.moveCursor(by: -1) == false)
+        #expect(store.moveCursor(by: 1) == false)
+        #expect(store.moveCursor(by: 0) == false)
+
+        store.appendOperator("*")
+        store.appendToken("5")
+        store.insertSpace()
+        store.appendToken("6")
+        #expect(store.inputText == "* 5 6")
+        #expect(store.cursorOffset == 5)
+
+        // At end: moving right is a no-op returning false
+        #expect(store.moveCursor(by: 1) == false)
+        #expect(store.cursorOffset == 5)
+
+        // Step left and clamp bounds
+        #expect(store.moveCursor(by: -1) == true)
+        #expect(store.cursorOffset == 4)
+        #expect(store.moveCursor(by: -2) == true)
+        #expect(store.cursorOffset == 2)
+        #expect(store.moveCursor(by: -10) == true)
+        #expect(store.cursorOffset == 0)
+        #expect(store.moveCursor(by: -1) == false)
+
+        // Explicit setCursorOffset clamps to 0...inputText.count
+        store.setCursorOffset(999)
+        #expect(store.cursorOffset == 5)
+        store.setCursorOffset(-42)
+        #expect(store.cursorOffset == 0)
+        store.setCursorOffset(3)
+        #expect(store.cursorOffset == 3)
+
+        // Direct external inputText replacement syncs cursorOffset to end, clearInput resets to 0
+        store.inputText = "+ 10 20"
+        #expect(store.cursorOffset == 7)
+        store.clearInput()
+        #expect(store.cursorOffset == 0)
+    }
+
+    @Test("Session store supports mid-string cursor insert and mid-string backspace")
+    @MainActor
+    func sessionStoreMidStringCursorEditing() {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("scalk-cursor-edit-tests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let io = ScalkDocumentIO(baseDirectory: tempDir)
+        let store = ScalkSessionStore(bridge: ScalkBridge(), documentIO: io)
+
+        // Mid-string digit insert: `* 5| 6` -> `* 50| 6`
+        store.inputText = "* 5 6"
+        store.setCursorOffset(3)
+        store.appendToken("0")
+        #expect(store.inputText == "* 50 6")
+        #expect(store.cursorOffset == 4)
+
+        // Mid-string backspace deletes char immediately before cursor: `* 50| 6` -> `* 5| 6`
+        store.backspace()
+        #expect(store.inputText == "* 5 6")
+        #expect(store.cursorOffset == 3)
+
+        // Mid-string auto-spaced operator backspace: `* |5 6` -> `|5 6`
+        store.setCursorOffset(2)
+        store.backspace()
+        #expect(store.inputText == "5 6")
+        #expect(store.cursorOffset == 0)
+
+        // Backspace at offset 0 is a safe no-op
+        store.backspace()
+        #expect(store.inputText == "5 6")
+        #expect(store.cursorOffset == 0)
+
+        // Prepending operator at cursor 0 restores `* 5 6`
+        store.appendOperator("×")
+        #expect(store.inputText == "* 5 6")
+        #expect(store.cursorOffset == 2)
+
+        // Mid-string space + operand insert: `* 5| 6` -> space -> `7` -> `* 5 7 6`
+        store.setCursorOffset(3)
+        store.insertSpace()
+        #expect(store.inputText == "* 5  6")
+        #expect(store.cursorOffset == 4)
+        store.appendToken("7")
+        #expect(store.inputText == "* 5 7 6")
+        #expect(store.cursorOffset == 5)
+
+        // Mid-string insertAns and insertSnippet respect character before cursor
+        store.inputText = "(+  1)"
+        store.setCursorOffset(3)
+        store.insertAns()
+        #expect(store.inputText == "(+ ans 1)")
+        #expect(store.cursorOffset == 6)
+
+        store.inputText = "* 5 6"
+        store.setCursorOffset(3)
+        store.insertSnippet("42")
+        #expect(store.inputText == "* 5 42 6")
+        #expect(store.cursorOffset == 6)
+
+        // Mid-string smart parens at start & end
+        store.inputText = "+ 1 2"
+        store.setCursorOffset(0)
+        store.insertSmartParens()
+        #expect(store.inputText == "(+ 1 2")
+        #expect(store.cursorOffset == 1)
+        store.setCursorOffset(store.inputText.count)
+        store.insertSmartParens()
+        #expect(store.inputText == "(+ 1 2)")
+        #expect(store.cursorOffset == 7)
+
+        // Evaluating resets cursorOffset to 0
+        let evalRes = store.evaluateCurrentInput()
+        #expect(evalRes?.ok == true)
+        #expect(evalRes?.primary == "3")
+        #expect(store.inputText.isEmpty)
+        #expect(store.cursorOffset == 0)
+    }
+
+    @Test("evaluateAndCopyCurrentInput evaluates & copies, or copies lastResult when input is empty")
+    @MainActor
+    func sessionStoreEvaluateAndCopyCurrentInput() {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("scalk-eval-copy-tests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let io = ScalkDocumentIO(baseDirectory: tempDir)
+        let store = ScalkSessionStore(bridge: ScalkBridge(), documentIO: io)
+
+        // Empty input with no prior result returns nil calmly
+        let initialEmpty = store.evaluateAndCopyCurrentInput()
+        #expect(initialEmpty == nil)
+        #expect(store.entries.isEmpty)
+
+        // Non-empty valid input evaluates, clears input/cursor, and copies answer
+        store.inputText = "* 6 7"
+        let res = store.evaluateAndCopyCurrentInput()
+        #expect(res?.ok == true)
+        #expect(res?.primary == "42")
+        #expect(store.inputText.isEmpty)
+        #expect(store.cursorOffset == 0)
+        #expect(store.statusMessage == "Copied 42")
+        #expect(store.entries.count == 1)
+
+        // Empty input with valid lastResult copies lastResult directly without duplicating tape entries
+        store.showStatus("Ready")
+        let copiedLast = store.evaluateAndCopyCurrentInput()
+        #expect(copiedLast?.ok == true)
+        #expect(copiedLast?.primary == "42")
+        #expect(store.statusMessage == "Copied 42")
+        #expect(store.entries.count == 1)
+
+        // Whitespace-only input clears whitespace and copies lastResult
+        store.inputText = "   "
+        let copiedWhitespace = store.evaluateAndCopyCurrentInput()
+        #expect(copiedWhitespace?.primary == "42")
+        #expect(store.inputText.isEmpty)
+        #expect(store.cursorOffset == 0)
+        #expect(store.statusMessage == "Copied 42")
+
+        // Failing expression returns error without copying
+        store.showStatus("Before error")
+        store.inputText = "(/ 1 0)"
+        let errRes = store.evaluateAndCopyCurrentInput()
+        #expect(errRes?.ok == false)
+        #expect(store.statusMessage == "Before error")
+        #expect(store.inputText == "(/ 1 0)")
+
+        // Unit conversion evaluates & sets Copied status with formatted primary
+        store.inputText = "cv 100 fpm m/s"
+        let unitRes = store.evaluateAndCopyCurrentInput()
+        #expect(unitRes?.ok == true)
+        #expect(unitRes?.primary == "127/250 m/s")
+        #expect(store.statusMessage == "Copied 127/250 m/s")
+    }
 }

@@ -354,7 +354,7 @@ public final class AppPreferences {
            let parsedIslandMode = ScalkDynamicIslandMode(rawValue: rawIslandMode) {
             self.dynamicIslandMode = parsedIslandMode
         } else {
-            self.dynamicIslandMode = .manual
+            self.dynamicIslandMode = .auto
         }
 
         if resolvedDefaults.object(forKey: Keys.showDecimalPreview) != nil {
@@ -568,7 +568,7 @@ public final class AppPreferences {
         formatMode = 0
         hapticsEnabled = true
         pinDynamicIsland = false
-        dynamicIslandMode = .manual
+        dynamicIslandMode = .auto
         showDecimalPreview = true
         showHexPreview = false
         showOctalPreview = false

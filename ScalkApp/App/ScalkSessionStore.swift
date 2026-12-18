@@ -81,7 +81,24 @@ public final class ScalkSessionStore {
     public private(set) var notebooks: [ScalkNotebook]
     public private(set) var activeNotebookID: UUID
     public private(set) var entries: [TapeEntry] = []
-    public var inputText: String = ""
+    public var inputText: String = "" {
+        didSet {
+            guard !isUpdatingInputTextInternally else { return }
+            let endOffset = inputText.count
+            if cursorOffset != endOffset {
+                cursorOffset = endOffset
+            }
+        }
+    }
+    public var cursorOffset: Int = 0 {
+        didSet {
+            let clamped = min(max(cursorOffset, 0), inputText.count)
+            if clamped != cursorOffset {
+                cursorOffset = clamped
+            }
+        }
+    }
+    public var isCursorScrubbing: Bool = false
     public var bufferText: String = "" {
         didSet {
             guard !isSyncingBuffer else { return }
@@ -102,6 +119,7 @@ public final class ScalkSessionStore {
     public private(set) var lastSyncDate: Date?
 
     @ObservationIgnored private var isSyncingBuffer = false
+    @ObservationIgnored private var isUpdatingInputTextInternally = false
 
     public var isLiveActivityPinned: Bool {
         liveActivity.isActive
@@ -205,58 +223,85 @@ public final class ScalkSessionStore {
         catalog = bridge.catalog()
     }
 
-    // MARK: - Keypad Input Helpers
+    // MARK: - Keypad Input Helpers & Cursor Editing
 
-    /// Appends a keypad digit, symbol, or tapped snippet with smart spacing so distinct tokens
-    /// (e.g. `ans` + `5`, `5` + `30`, `5` + `pi`, `(+ 1 2)` + `5`) never glue together while
-    /// multi-digit numbers (`56`), decimals (`5.2`), fractions (`5/2`), and exponents (`10^3`) stay seamless.
+    /// Moves the input cursor to `offset`, clamped to `0...inputText.count`.
+    public func setCursorOffset(_ offset: Int) {
+        let clamped = min(max(offset, 0), inputText.count)
+        if cursorOffset != clamped {
+            cursorOffset = clamped
+        }
+    }
+
+    /// Moves the input cursor by `delta` characters, returning `true` iff the cursor actually moved.
+    @discardableResult
+    public func moveCursor(by delta: Int) -> Bool {
+        guard delta != 0 else { return false }
+        let current = clampedCursorOffset
+        let next = min(max(current + delta, 0), inputText.count)
+        guard next != current else { return false }
+        cursorOffset = next
+        return true
+    }
+
+    /// Inserts a keypad digit, symbol, or tapped snippet at `cursorOffset` with smart spacing so
+    /// distinct tokens (e.g. `ans` + `5`, `5` + `30`, `5` + `pi`, `(+ 1 2)` + `5`) never glue
+    /// together while multi-digit numbers (`56`), decimals (`5.2`), fractions (`5/2`), and
+    /// exponents (`10^3`) stay seamless.
     public func appendToken(_ token: String) {
         guard !token.isEmpty else { return }
         dismissUndo()
 
+        let (prefix, suffix, _) = splitInputAtCursor()
+
         if token == " " {
-            if !inputText.isEmpty, inputText.last?.isWhitespace == false {
-                inputText.append(" ")
+            if !prefix.isEmpty, prefix.last?.isWhitespace == false {
+                setInputTextAtCursor(prefix + " " + suffix, cursor: prefix.count + 1)
             }
             if lastError != nil { lastError = nil }
             return
         }
 
-        var toAppend = token
-        if let first = toAppend.first, first.isWhitespace {
-            if inputText.isEmpty || inputText.last?.isWhitespace == true {
-                toAppend = String(toAppend.drop(while: { $0.isWhitespace }))
+        var toInsert = token
+        if let first = toInsert.first, first.isWhitespace {
+            if prefix.isEmpty || prefix.last?.isWhitespace == true {
+                toInsert = String(toInsert.drop(while: { $0.isWhitespace }))
             }
-            guard !toAppend.isEmpty else {
+            guard !toInsert.isEmpty else {
                 if lastError != nil { lastError = nil }
                 return
             }
-        } else if shouldInsertSpaceBeforeToken(toAppend) {
-            inputText.append(" ")
+        } else if shouldInsertSpaceBeforeToken(toInsert, precedingText: prefix) {
+            toInsert = " " + toInsert
         }
 
-        inputText.append(toAppend)
+        setInputTextAtCursor(prefix + toInsert + suffix, cursor: prefix.count + toInsert.count)
         if lastError != nil {
             lastError = nil
         }
     }
 
-    /// Inserts a standalone value or expression snippet (such as a tapped tape result), always
-    /// separating it from preceding operands with a space so tokens never glue together.
+    /// Inserts a standalone value or expression snippet (such as a tapped tape result) at
+    /// `cursorOffset`, always separating it from preceding operands with a space so tokens never glue.
     public func insertSnippet(_ snippet: String) {
         let trimmedLeading = String(snippet.drop(while: { $0.isWhitespace }))
         guard !trimmedLeading.isEmpty else { return }
         dismissUndo()
-        if let last = inputText.last, !last.isWhitespace, last != "(", last != "[", last != "{" {
-            inputText.append(" ")
+        let (prefix, suffix, _) = splitInputAtCursor()
+        let leadingSpace: String
+        if let last = prefix.last, !last.isWhitespace, last != "(", last != "[", last != "{" {
+            leadingSpace = " "
+        } else {
+            leadingSpace = ""
         }
-        inputText.append(trimmedLeading)
+        let inserted = leadingSpace + trimmedLeading
+        setInputTextAtCursor(prefix + inserted + suffix, cursor: prefix.count + inserted.count)
         if lastError != nil {
             lastError = nil
         }
     }
 
-    /// Inserts a prefix operator with automatic trailing space so `* 5 6` flows naturally.
+    /// Inserts a prefix operator at `cursorOffset` with automatic trailing space so `* 5 6` flows naturally.
     public func appendOperator(_ op: String) {
         dismissUndo()
         let normalized: String
@@ -269,11 +314,15 @@ public final class ScalkSessionStore {
         default: normalized = op.trimmingCharacters(in: .whitespaces)
         }
 
-        if let last = inputText.last, !last.isWhitespace, last != "(", last != "[" {
-            inputText.append(" ")
+        let (prefix, suffix, _) = splitInputAtCursor()
+        let leadingSpace: String
+        if let last = prefix.last, !last.isWhitespace, last != "(", last != "[" {
+            leadingSpace = " "
+        } else {
+            leadingSpace = ""
         }
-        inputText.append(normalized)
-        inputText.append(" ")
+        let inserted = leadingSpace + normalized + " "
+        setInputTextAtCursor(prefix + inserted + suffix, cursor: prefix.count + inserted.count)
         if lastError != nil {
             lastError = nil
         }
@@ -281,16 +330,20 @@ public final class ScalkSessionStore {
 
     public func insertSmartParens() {
         dismissUndo()
+        let (prefix, suffix, _) = splitInputAtCursor()
         let openCount = inputText.filter { $0 == "(" }.count
         let closeCount = inputText.filter { $0 == ")" }.count
-        if openCount > closeCount, let last = inputText.last, last != "(", !last.isWhitespace {
-            inputText.append(")")
+        let inserted: String
+        if openCount > closeCount, let last = prefix.last, last != "(", !last.isWhitespace {
+            inserted = ")"
         } else {
-            if let last = inputText.last, !last.isWhitespace, last != "(", last != "[" {
-                inputText.append(" ")
+            if let last = prefix.last, !last.isWhitespace, last != "(", last != "[" {
+                inserted = " ("
+            } else {
+                inserted = "("
             }
-            inputText.append("(")
         }
+        setInputTextAtCursor(prefix + inserted + suffix, cursor: prefix.count + inserted.count)
         if lastError != nil {
             lastError = nil
         }
@@ -298,10 +351,15 @@ public final class ScalkSessionStore {
 
     public func insertAns() {
         dismissUndo()
-        if let last = inputText.last, !last.isWhitespace, last != "(", last != "[" {
-            inputText.append(" ")
+        let (prefix, suffix, _) = splitInputAtCursor()
+        let leadingSpace: String
+        if let last = prefix.last, !last.isWhitespace, last != "(", last != "[" {
+            leadingSpace = " "
+        } else {
+            leadingSpace = ""
         }
-        inputText.append("ans")
+        let inserted = leadingSpace + "ans"
+        setInputTextAtCursor(prefix + inserted + suffix, cursor: prefix.count + inserted.count)
         if lastError != nil {
             lastError = nil
         }
@@ -309,18 +367,22 @@ public final class ScalkSessionStore {
 
     public func insertSpace() {
         dismissUndo()
-        if inputText.isEmpty || inputText.last == " " {
+        let (prefix, suffix, _) = splitInputAtCursor()
+        if prefix.isEmpty || prefix.last == " " {
             return
         }
-        inputText.append(" ")
+        setInputTextAtCursor(prefix + " " + suffix, cursor: prefix.count + 1)
     }
 
-    /// Deletes one logical unit from `inputText`: if the input ends with a prefix operator plus its
-    /// auto-inserted trailing space (e.g. `"+ "`, `"(+ "`, `"5 + "`), removes both in a single tap.
+    /// Deletes one logical unit immediately before `cursorOffset`: if the text before the cursor
+    /// ends with a standalone prefix operator plus its auto-inserted trailing space (e.g. `"+ "`,
+    /// `"(+ "`, `"5 + "`), removes both in a single tap.
     public func backspace() {
-        guard !inputText.isEmpty else { return }
-        if inputText.hasSuffix(" ") {
-            let withoutTrailingSpace = inputText.dropLast()
+        let (prefix, suffix, offset) = splitInputAtCursor()
+        guard !prefix.isEmpty else { return }
+
+        if prefix.hasSuffix(" ") {
+            let withoutTrailingSpace = prefix.dropLast()
             if let opChar = withoutTrailingSpace.last, Self.isAutoSpacedOperator(opChar) {
                 let beforeOp = withoutTrailingSpace.dropLast()
                 let isStandaloneOperator = beforeOp.isEmpty
@@ -328,7 +390,8 @@ public final class ScalkSessionStore {
                     || beforeOp.last == "("
                     || beforeOp.last == "["
                 if isStandaloneOperator {
-                    inputText.removeLast(2)
+                    let newPrefix = String(beforeOp)
+                    setInputTextAtCursor(newPrefix + suffix, cursor: max(0, offset - 2))
                     if lastError != nil {
                         lastError = nil
                     }
@@ -336,14 +399,16 @@ public final class ScalkSessionStore {
                 }
             }
         }
-        inputText.removeLast()
+
+        let newPrefix = String(prefix.dropLast())
+        setInputTextAtCursor(newPrefix + suffix, cursor: max(0, offset - 1))
         if lastError != nil {
             lastError = nil
         }
     }
 
     public func clearInput() {
-        inputText = ""
+        setInputTextAtCursor("", cursor: 0)
         if lastError != nil {
             lastError = nil
         }
@@ -499,7 +564,7 @@ public final class ScalkSessionStore {
         let expr = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !expr.isEmpty else {
             if !inputText.isEmpty {
-                inputText = ""
+                setInputTextAtCursor("", cursor: 0)
                 clearPreview()
             }
             if lastError != nil {
@@ -509,8 +574,34 @@ public final class ScalkSessionStore {
         }
         let res = evaluateExpression(expr)
         if res.ok {
-            inputText = ""
+            setInputTextAtCursor("", cursor: 0)
             clearPreview()
+        }
+        return res
+    }
+
+    /// Evaluates the current input and copies the answer to the clipboard on success, or copies
+    /// `lastResult` directly when the input bar is empty.
+    @discardableResult
+    public func evaluateAndCopyCurrentInput() -> ScalkEvalResult? {
+        let trimmed = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            if !inputText.isEmpty {
+                setInputTextAtCursor("", cursor: 0)
+                clearPreview()
+            }
+            if let last = lastResult, last.ok {
+                let payload = last.copyAscii.isEmpty ? last.primary : last.copyAscii
+                copyText(payload, label: "Copied \(last.primary)")
+                return last
+            }
+            return nil
+        }
+
+        guard let res = evaluateCurrentInput() else { return nil }
+        if res.ok {
+            let payload = res.copyAscii.isEmpty ? res.primary : res.copyAscii
+            copyText(payload, label: "Copied \(res.primary)")
         }
         return res
     }
@@ -1027,6 +1118,7 @@ public final class ScalkSessionStore {
 
     public func handleSceneBecameActive(preferences: AppPreferences) {
         lastPreferences = preferences
+        liveActivity.cancelScheduledAutoDismiss()
         let externalTs = UserDefaults.standard.double(forKey: ScalkAppConstants.islandUserDismissedKey)
         if externalTs > lastObservedExternalDismissTimestamp {
             lastObservedExternalDismissTimestamp = externalTs
@@ -1036,6 +1128,15 @@ public final class ScalkSessionStore {
         liveActivity.endIfStale()
         if !liveActivity.isActive && preferences.pinDynamicIsland {
             preferences.pinDynamicIsland = false
+        }
+    }
+
+    public func handleSceneDidEnterBackground(preferences: AppPreferences) {
+        lastPreferences = preferences
+        if liveActivity.isActive
+            && preferences.dynamicIslandMode == .auto
+            && !preferences.pinDynamicIsland {
+            liveActivity.scheduleAutoDismiss(after: ScalkDynamicIslandMode.auto.staleIntervalSeconds)
         }
     }
 
@@ -1278,8 +1379,26 @@ public final class ScalkSessionStore {
         }
     }
 
-    private func shouldInsertSpaceBeforeToken(_ token: String) -> Bool {
-        guard let last = inputText.last, let first = token.first else { return false }
+    private var clampedCursorOffset: Int {
+        min(max(cursorOffset, 0), inputText.count)
+    }
+
+    private func splitInputAtCursor() -> (prefix: String, suffix: String, offset: Int) {
+        let offset = clampedCursorOffset
+        let idx = inputText.index(inputText.startIndex, offsetBy: offset)
+        return (String(inputText[..<idx]), String(inputText[idx...]), offset)
+    }
+
+    private func setInputTextAtCursor(_ text: String, cursor: Int) {
+        let clamped = min(max(cursor, 0), text.count)
+        isUpdatingInputTextInternally = true
+        inputText = text
+        isUpdatingInputTextInternally = false
+        cursorOffset = clamped
+    }
+
+    private func shouldInsertSpaceBeforeToken(_ token: String, precedingText: String) -> Bool {
+        guard let last = precedingText.last, let first = token.first else { return false }
         if last.isWhitespace || first.isWhitespace { return false }
         if last == "(" || last == "[" || last == "{" || last == "'" || last == "\"" { return false }
         if first == ")" || first == "]" || first == "}" || first == "," || first == ";" { return false }
@@ -1292,7 +1411,7 @@ public final class ScalkSessionStore {
                 if last == ")" || last == "]" || last == "}" {
                     return true
                 }
-                if Self.endsWithIdentifierWord(inputText) && !Self.endsWithScientificExponentPrefix(inputText) {
+                if Self.endsWithIdentifierWord(precedingText) && !Self.endsWithScientificExponentPrefix(precedingText) {
                     return true
                 }
                 return false

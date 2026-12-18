@@ -40,7 +40,7 @@ public enum ScalkDynamicIslandMode: String, CaseIterable, Identifiable, Codable,
     public var staleIntervalSeconds: TimeInterval {
         switch self {
         case .manual: return 45 * 60
-        case .auto: return 15 * 60
+        case .auto: return 15
         case .off: return 0
         }
     }
@@ -48,9 +48,9 @@ public enum ScalkDynamicIslandMode: String, CaseIterable, Identifiable, Codable,
     public var summaryText: String {
         switch self {
         case .manual:
-            return "Tap the pin icon in the top bar to hold an answer in the Dynamic Island (dims after 45 min)."
+            return "Hold any answer (or open λ scalk ▾) to pin it in the Dynamic Island (dims after 45 min)."
         case .auto:
-            return "Shows your latest answer when switching apps after a calculation (dims after 15 min)."
+            return "Shows your latest answer in the Dynamic Island for ~15 seconds when you switch apps, then fades away."
         case .off:
             return "Dynamic Island Live Activity is turned off."
         }

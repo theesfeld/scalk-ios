@@ -14,12 +14,43 @@ public struct ScratchpadTapeView: View {
     let onOpenAppearance: @MainActor () -> Void
     let onOpenNotebooks: @MainActor () -> Void
     let onOpenHelp: @MainActor () -> Void
+    let onOpenAbout: @MainActor () -> Void
     let onOpenConverter: @MainActor () -> Void
     let onImportFile: @MainActor () -> Void
     let onExportFormat: @MainActor (ScalkExportFormat) -> Void
 
     @FocusState private var isScratchpadFocused: Bool
     @State private var scrollToBottomTrigger: Int = 0
+
+    public init(
+        store: ScalkSessionStore,
+        preferences: AppPreferences,
+        haptics: HapticsEngine,
+        palette: ScalkPalette,
+        showSidebarToggle: Bool,
+        onToggleSidebar: @escaping @MainActor () -> Void,
+        onOpenAppearance: @escaping @MainActor () -> Void,
+        onOpenNotebooks: @escaping @MainActor () -> Void,
+        onOpenHelp: @escaping @MainActor () -> Void,
+        onOpenAbout: @escaping @MainActor () -> Void = {},
+        onOpenConverter: @escaping @MainActor () -> Void,
+        onImportFile: @escaping @MainActor () -> Void,
+        onExportFormat: @escaping @MainActor (ScalkExportFormat) -> Void
+    ) {
+        self._store = Bindable(wrappedValue: store)
+        self._preferences = Bindable(wrappedValue: preferences)
+        self.haptics = haptics
+        self.palette = palette
+        self.showSidebarToggle = showSidebarToggle
+        self.onToggleSidebar = onToggleSidebar
+        self.onOpenAppearance = onOpenAppearance
+        self.onOpenNotebooks = onOpenNotebooks
+        self.onOpenHelp = onOpenHelp
+        self.onOpenAbout = onOpenAbout
+        self.onOpenConverter = onOpenConverter
+        self.onImportFile = onImportFile
+        self.onExportFormat = onExportFormat
+    }
 
     private struct StarterHint: Identifiable, Sendable {
         let label: String
@@ -93,6 +124,13 @@ public struct ScratchpadTapeView: View {
                     onOpenHelp()
                 } label: {
                     Label("Quick Guide & Help", systemImage: "questionmark.circle")
+                }
+
+                Button {
+                    haptics.utilityTap()
+                    onOpenAbout()
+                } label: {
+                    Label("About scalk", systemImage: "info.circle")
                 }
 
                 if store.isLiveActivitySupported && preferences.dynamicIslandMode != .off {
@@ -180,59 +218,37 @@ public struct ScratchpadTapeView: View {
 
             Spacer(minLength: 4)
 
-            HStack(spacing: 2) {
-                // Compact 1-tap Dynamic Island Pin button (only when a valid answer exists or already pinned)
-                if store.isLiveActivitySupported
-                    && preferences.dynamicIslandMode != .off
-                    && (store.hasValidTapeAnswer || store.isLiveActivityPinned) {
-                    Button {
-                        haptics.selectionChanged()
-                        store.toggleLiveActivity(preferences: preferences, palette: palette)
-                    } label: {
-                        Image(systemName: store.isLiveActivityPinned ? "pin.fill" : "pin")
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(store.isLiveActivityPinned ? palette.ok : palette.fgMuted.opacity(0.75))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 6)
-                            .background(
-                                Capsule().fill(
-                                    store.isLiveActivityPinned
-                                        ? palette.ok.opacity(0.18)
-                                        : Color.clear
-                                )
-                            )
-                            .frame(minWidth: 38, minHeight: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(store.isLiveActivityPinned ? "Dismiss Dynamic Island" : "Pin answer to Dynamic Island")
-                    .transition(.scale.combined(with: .opacity))
-                }
-
-                // Very small, unobtrusive Keyboard / Scratchpad Editor toggle on far right
+            // Clear, unmistakable Keypad return pill ONLY while in full Scratchpad Editor mode
+            if store.isScratchpadMode {
                 Button {
                     haptics.utilityTap()
+                    isScratchpadFocused = false
                     withAnimation(.spring(duration: 0.28)) {
-                        store.isScratchpadMode.toggle()
-                    }
-                    if store.isScratchpadMode {
-                        isScratchpadFocused = true
-                    } else {
-                        isScratchpadFocused = false
+                        store.isScratchpadMode = false
                     }
                 } label: {
-                    Image(systemName: store.isScratchpadMode ? "keyboard.chevron.compact.down" : "keyboard")
-                        .font(.system(size: 13.5, weight: .medium))
-                        .foregroundStyle(store.isScratchpadMode ? palette.accent : palette.fgMuted.opacity(0.78))
-                        .frame(minWidth: 38, minHeight: 44)
-                        .contentShape(Rectangle())
+                    HStack(spacing: 4) {
+                        Image(systemName: "chevron.up")
+                            .font(.system(size: 11, weight: .bold))
+                        Text("Keypad")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .foregroundStyle(palette.accent)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 7)
+                    .background(Capsule().fill(palette.accent.opacity(0.16)))
+                    .overlay(
+                        Capsule().strokeBorder(palette.accent.opacity(0.45), lineWidth: 1)
+                    )
+                    .frame(minHeight: 44)
+                    .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(store.isScratchpadMode ? "Show Prefix Keypad" : "Open Full Keyboard Scratchpad")
+                .accessibilityLabel("Return to Calculator Keypad")
+                .transition(.scale(scale: 0.92).combined(with: .opacity))
             }
         }
-        .animation(.spring(duration: 0.24), value: store.isLiveActivityPinned)
-        .animation(.easeOut(duration: 0.18), value: store.hasValidTapeAnswer)
+        .animation(.spring(duration: 0.24), value: store.isScratchpadMode)
     }
 
     // MARK: - Live Scrollable Scratchpad Tape
@@ -529,15 +545,21 @@ public struct ScratchpadTapeView: View {
                             store.isScratchpadMode = false
                         }
                     } label: {
-                        Image(systemName: "keyboard.chevron.compact.down")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(palette.fgPrimary)
-                            .frame(minWidth: 44, minHeight: 36)
-                            .contentShape(Capsule())
+                        HStack(spacing: 4) {
+                            Image(systemName: "chevron.up")
+                                .font(.system(size: 11, weight: .bold))
+                            Text("Keypad")
+                                .font(.caption.weight(.bold))
+                        }
+                        .foregroundStyle(palette.accent)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .frame(minHeight: 36)
+                        .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
-                    .scalkGlassPill(palette: palette, isActive: false, interactive: true)
-                    .accessibilityLabel("Show Prefix Keypad")
+                    .scalkGlassPill(palette: palette, tint: palette.accent.opacity(0.18), isActive: false, interactive: true)
+                    .accessibilityLabel("Return to Calculator Keypad")
                 }
             }
         }
@@ -609,40 +631,78 @@ private struct LiveInputBarView: View {
                 .foregroundStyle(palette.accent)
                 .padding(.leading, 12)
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 1) {
-                    if store.inputText.isEmpty {
-                        Text("Tap keys or * 5 ␣ 6 =")
-                            .scalkMonoFont(preferences.fontChoice, size: inputFontSize, relativeTo: .body)
-                            .foregroundStyle(palette.fgMuted.opacity(0.6))
-                            .fixedSize(horizontal: true, vertical: false)
-                    } else {
-                        Text(
-                            ScalkSyntaxHighlighter.highlight(
-                                store.inputText,
-                                palette: palette,
-                                fontChoice: preferences.fontChoice,
-                                fontSize: inputFontSize + 2
-                            )
-                        )
-                        .fixedSize(horizontal: true, vertical: false)
-                    }
+            ScrollViewReader { scrollProxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: store.inputText.isEmpty ? 1 : 0) {
+                        if store.inputText.isEmpty {
+                            Text("Tap keys or * 5 ␣ 6 =")
+                                .scalkMonoFont(preferences.fontChoice, size: inputFontSize, relativeTo: .body)
+                                .foregroundStyle(palette.fgMuted.opacity(0.6))
+                                .fixedSize(horizontal: true, vertical: false)
 
-                    BlinkingCaretView(color: palette.accent, height: inputFontSize + 5)
+                            BlinkingCaretView(
+                                color: palette.accent,
+                                height: inputFontSize + 5,
+                                isSolid: store.isCursorScrubbing
+                            )
+                            .id("live-input-caret")
+                        } else {
+                            let text = store.inputText
+                            let clampedCursor = min(max(store.cursorOffset, 0), text.count)
+                            let splitIdx = text.index(text.startIndex, offsetBy: clampedCursor)
+                            let prefixText = String(text[..<splitIdx])
+                            let suffixText = String(text[splitIdx...])
+
+                            if !prefixText.isEmpty {
+                                Text(
+                                    ScalkSyntaxHighlighter.highlight(
+                                        prefixText,
+                                        palette: palette,
+                                        fontChoice: preferences.fontChoice,
+                                        fontSize: inputFontSize + 2
+                                    )
+                                )
+                                .fixedSize(horizontal: true, vertical: false)
+                            }
+
+                            BlinkingCaretView(
+                                color: palette.accent,
+                                height: inputFontSize + 5,
+                                isSolid: store.isCursorScrubbing
+                            )
+                            .id("live-input-caret")
+
+                            if !suffixText.isEmpty {
+                                Text(
+                                    ScalkSyntaxHighlighter.highlight(
+                                        suffixText,
+                                        palette: palette,
+                                        fontChoice: preferences.fontChoice,
+                                        fontSize: inputFontSize + 2
+                                    )
+                                )
+                                .fixedSize(horizontal: true, vertical: false)
+                            }
+                        }
+                    }
+                    .padding(.vertical, 10)
+                    .onGeometryChange(for: CGFloat.self) { proxy in
+                        proxy.size.width
+                    } action: { newWidth in
+                        contentWidth = newWidth
+                    }
                 }
-                .padding(.vertical, 10)
+                .scrollDisabled(!isInputOverflowing)
+                .defaultScrollAnchor(.trailing)
                 .onGeometryChange(for: CGFloat.self) { proxy in
                     proxy.size.width
                 } action: { newWidth in
-                    contentWidth = newWidth
+                    scrollViewportWidth = newWidth
                 }
-            }
-            .scrollDisabled(!isInputOverflowing)
-            .defaultScrollAnchor(.trailing)
-            .onGeometryChange(for: CGFloat.self) { proxy in
-                proxy.size.width
-            } action: { newWidth in
-                scrollViewportWidth = newWidth
+                .onChange(of: store.cursorOffset) { _, _ in
+                    guard isInputOverflowing else { return }
+                    scrollProxy.scrollTo("live-input-caret", anchor: .center)
+                }
             }
 
             if let ghost = formattedGhostAnswer, let preview = store.previewResult {
@@ -676,7 +736,22 @@ private struct LiveInputBarView: View {
         }
         .animation(.easeOut(duration: 0.14), value: formattedGhostAnswer)
         .scalkGlassSurface(palette: palette, cornerRadius: 16, tint: palette.bgActiveLine.opacity(0.12))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(
+                    store.isCursorScrubbing ? palette.accent.opacity(0.85) : Color.clear,
+                    lineWidth: store.isCursorScrubbing ? 1.5 : 0
+                )
+        )
+        .animation(.easeOut(duration: 0.14), value: store.isCursorScrubbing)
         .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .onTapGesture {
+            let endOffset = store.inputText.count
+            if store.cursorOffset != endOffset {
+                haptics.selectionChanged()
+            }
+            store.setCursorOffset(endOffset)
+        }
         .simultaneousGesture(
             DragGesture(minimumDistance: 24)
                 .onEnded { value in
@@ -1459,6 +1534,17 @@ private struct TapeRowCardView: View {
                 Label("Copy Scalar (\(res.copyScalar))", systemImage: "number")
             }
         }
+        if store.isLiveActivitySupported && preferences.dynamicIslandMode != .off {
+            Button {
+                haptics.selectionChanged()
+                store.toggleLiveActivity(preferences: preferences, palette: palette)
+            } label: {
+                Label(
+                    store.isLiveActivityPinned ? "Dismiss Dynamic Island" : "Pin to Dynamic Island",
+                    systemImage: store.isLiveActivityPinned ? "pin.slash" : "pin"
+                )
+            }
+        }
 
         Divider()
 
@@ -1959,6 +2045,7 @@ private struct ScrubTarget: Sendable, Equatable {
 private struct BlinkingCaretView: View {
     let color: Color
     let height: CGFloat
+    var isSolid: Bool = false
 
     @State private var isDimmed = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -1967,13 +2054,13 @@ private struct BlinkingCaretView: View {
         RoundedRectangle(cornerRadius: 1.5)
             .fill(color)
             .frame(width: 2.5, height: height)
-            .opacity(reduceMotion ? 1.0 : (isDimmed ? 0.2 : 1.0))
+            .opacity((reduceMotion || isSolid) ? 1.0 : (isDimmed ? 0.2 : 1.0))
             .onAppear {
                 guard !reduceMotion else { return }
                 isDimmed = true
             }
             .animation(
-                reduceMotion ? nil : .easeInOut(duration: 0.55).repeatForever(autoreverses: true),
+                (reduceMotion || isSolid) ? nil : .easeInOut(duration: 0.55).repeatForever(autoreverses: true),
                 value: isDimmed
             )
             .accessibilityHidden(true)
