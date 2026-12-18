@@ -204,10 +204,12 @@ jobs:
             echo "--- Xcode Distribution Failure Diagnostics ---" >&2
             DIST_LOG_DIR="$(ls -td "${TMPDIR:-/tmp}"/ScalkApp_*.xcdistributionlogs 2>/dev/null | head -n 1 || true)"
             if [ -n "$DIST_LOG_DIR" ] && [ -d "$DIST_LOG_DIR" ]; then
-              for LOGF in "$DIST_LOG_DIR/IDEDistribution.critical.log" "$DIST_LOG_DIR/IDEDistribution.standard.log"; do
+              for LOGF in "$DIST_LOG_DIR/IDEDistribution.critical.log" "$DIST_LOG_DIR/IDEDistribution.standard.log" "$DIST_LOG_DIR/IDEDistribution.verbose.log"; do
                 if [ -f "$LOGF" ]; then
                   echo "=== $(basename "$LOGF") ===" >&2
-                  grep -iE "error|fail|status|auth|token|profile|cert|team|bundle|group|permission|forbidden|unauthorized|expired|reason|detail|code" "$LOGF" | tail -n 80 >&2 || true
+                  grep -iE "Authentication failed|HTTP|statusCode|resultCode|userString|resultString|NSLocalized|DVTDeveloper|AppStoreConnect|Team|certificate|profile|forbidden|unauthorized|401|403|404|409|422|error|errors" "$LOGF" \
+                    | grep -ivE "Authorization:|Bearer |BEGIN PRIVATE KEY|x-apple-gs-token|IDEDistributionContext:" \
+                    | tail -n 100 >&2 || true
                 fi
               done
             fi
