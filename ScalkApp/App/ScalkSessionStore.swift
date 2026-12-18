@@ -91,9 +91,10 @@ public final class ScalkSessionStore {
         let loaded = documentIO.loadNotebooks()
         if loaded.isEmpty {
             let initial = ScalkNotebook(title: "Scratchpad", bufferText: "")
-            self.notebooks = [initial]
+            let initialList = [initial]
+            self.notebooks = initialList
             self.activeNotebookID = initial.id
-            documentIO.saveNotebooks(self.notebooks)
+            documentIO.saveNotebooks(initialList)
         } else {
             self.notebooks = loaded
             self.activeNotebookID = loaded[0].id
