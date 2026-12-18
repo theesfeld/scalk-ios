@@ -736,7 +736,7 @@ fn lookup_alias_expr(tok: &str) -> Option<&'static str> {
         "nsec" | "nanosecond" | "nanoseconds" => Some("ns"),
         "mins" | "minute" | "minutes" => Some("min"),
         "hr" | "hrs" | "hour" | "hours" => Some("h"),
-        "days" => Some("day"),
+        "d" | "days" => Some("day"),
         "wks" | "week" | "weeks" => Some("wk"),
         "month" | "months" => Some("mo"),
         "yrs" | "year" | "years" => Some("yr"),
@@ -1191,6 +1191,51 @@ pub fn prettify_unit_label(ascii: &str) -> String {
         i += ch.len_utf8();
     }
     out
+}
+
+/// Fast check whether `raw` parses as a valid built-in unit expression (used by parser
+/// to recognize compound inline units like `25m/s`, `9.8m/s^2`, `100km/h`, `10m^2`).
+pub fn is_valid_unit_str(raw: &str) -> bool {
+    parse_unit_expr(raw, 64, Span::default()).is_ok()
+}
+
+/// Returns true when a quantity's display unit is an SI (or SI-prefixed) unit suitable
+/// for automatic SI prefix scaling in global Engineering mode (`FormatMode::Eng`).
+pub fn is_si_eng_scalable(disp_ascii: &str, dim: DimVec, tag: UnitTag) -> bool {
+    if !matches!(tag, UnitTag::None | UnitTag::AngleRad | UnitTag::InlineMeterOrMin) {
+        return false;
+    }
+    if dim.is_zero() && tag != UnitTag::AngleRad {
+        return false;
+    }
+    let si_base = coherent_si_symbol(dim, false);
+    if si_base.contains('/') || si_base.contains('*') || si_base.contains('^') {
+        return false;
+    }
+    // Check if disp_ascii is empty, matches SI base, matches coherent SI symbol, or is an SI-prefixed variant of it
+    if disp_ascii.is_empty()
+        || disp_ascii == si_base
+        || disp_ascii == dim.format_si_base(false)
+    {
+        return true;
+    }
+    let target_base = if dim == DimVec::MASS { "g" } else { si_base.as_str() };
+    if disp_ascii == target_base {
+        return true;
+    }
+    let norm = normalize_unit_str(disp_ascii);
+    if norm == target_base || norm == si_base {
+        return true;
+    }
+    for pref in PREFIX_TABLE {
+        if pref.pow2 == 0
+            && let Some(rest) = norm.strip_prefix(pref.sym)
+            && rest == target_base
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Find the best coherent SI derived unit name for a given dimension (used by `(si qty)`).

@@ -309,6 +309,120 @@ public struct ScalkToggleCommentResult: Codable, Sendable, Hashable {
     }
 }
 
+public struct ScalkPlotFeaturePoint: Identifiable, Codable, Hashable, Sendable {
+    public var id: String { "\(kind ?? "pt")_\(x)" }
+    public let x: Double
+    public let y: Double
+    public let kind: String?
+
+    enum CodingKeys: String, CodingKey {
+        case x
+        case y
+        case kind
+    }
+
+    public init(x: Double, y: Double, kind: String? = nil) {
+        self.x = x
+        self.y = y
+        self.kind = kind
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.x = try c.decodeIfPresent(Double.self, forKey: .x) ?? 0
+        self.y = try c.decodeIfPresent(Double.self, forKey: .y) ?? 0
+        self.kind = try c.decodeIfPresent(String.self, forKey: .kind)
+    }
+}
+
+public typealias ScalkFnPoint = ScalkPlotFeaturePoint
+
+public struct ScalkPlotSample: Identifiable, Codable, Hashable, Sendable {
+    public var id: String { "\(x)_\(y)" }
+    public let x: Double
+    public let y: Double
+
+    enum CodingKeys: String, CodingKey {
+        case x
+        case y
+    }
+
+    public init(x: Double, y: Double) {
+        self.x = x
+        self.y = y
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.x = try c.decodeIfPresent(Double.self, forKey: .x) ?? 0
+        self.y = try c.decodeIfPresent(Double.self, forKey: .y) ?? 0
+    }
+}
+
+public struct ScalkFnAnalysis: Codable, Hashable, Sendable {
+    public let ok: Bool
+    public let roots: [ScalkPlotFeaturePoint]
+    public let extrema: [ScalkPlotFeaturePoint]
+    public let yIntercept: Double?
+    public let integral: Double?
+    public let derivSamples: [ScalkPlotSample]
+
+    public static let empty = ScalkFnAnalysis(
+        ok: false,
+        roots: [],
+        extrema: [],
+        yIntercept: nil,
+        integral: nil,
+        derivSamples: []
+    )
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case roots
+        case extrema
+        case yIntercept = "y_intercept"
+        case integral
+        case derivSamples = "deriv_samples"
+    }
+
+    public init(
+        ok: Bool,
+        roots: [ScalkPlotFeaturePoint] = [],
+        extrema: [ScalkPlotFeaturePoint] = [],
+        yIntercept: Double? = nil,
+        integral: Double? = nil,
+        derivSamples: [ScalkPlotSample] = []
+    ) {
+        self.ok = ok
+        self.roots = roots
+        self.extrema = extrema
+        self.yIntercept = yIntercept
+        self.integral = integral
+        self.derivSamples = derivSamples
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        let rawRoots = try c.decodeIfPresent([ScalkPlotFeaturePoint].self, forKey: .roots) ?? []
+        self.roots = rawRoots.filter { $0.x.isFinite && $0.y.isFinite }
+        let rawExtrema = try c.decodeIfPresent([ScalkPlotFeaturePoint].self, forKey: .extrema) ?? []
+        self.extrema = rawExtrema.filter { $0.x.isFinite && $0.y.isFinite }
+        if let y0 = try c.decodeIfPresent(Double.self, forKey: .yIntercept), y0.isFinite {
+            self.yIntercept = y0
+        } else {
+            self.yIntercept = nil
+        }
+        if let area = try c.decodeIfPresent(Double.self, forKey: .integral), area.isFinite {
+            self.integral = area
+        } else {
+            self.integral = nil
+        }
+        let rawDeriv = try c.decodeIfPresent([ScalkPlotSample].self, forKey: .derivSamples) ?? []
+        self.derivSamples = rawDeriv.filter { $0.x.isFinite && $0.y.isFinite }
+    }
+}
+
 // MARK: - Thread-Safe Swift 6 Rust FFI Bridge
 
 /// Lock-protected, `Sendable` wrapper over the pure-Rust `scalk-core` C ABI (`ScalkCore.xcframework`).
@@ -554,6 +668,59 @@ public final class ScalkBridge: @unchecked Sendable {
         return points
     }
 
+    /// Analyzes a 1-variable expression or user function over `[xMin, xMax]` via `scalk_analyze_fn_json`,
+    /// returning real roots, local extrema, y-intercept, definite integral, and derivative curve samples.
+    public func analyzeFunction(
+        expr: String,
+        variable: String = "x",
+        xMin: Double,
+        xMax: Double,
+        count: Int = 120
+    ) -> ScalkFnAnalysis {
+        let trimmed = expr.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              xMin.isFinite,
+              xMax.isFinite,
+              xMax > xMin
+        else {
+            return .empty
+        }
+        let clampedCount = min(max(count, 2), 512)
+        let jsonString: String?
+        do {
+            lock.lock()
+            defer { lock.unlock() }
+            if let engine {
+                let raw = trimmed.withCString { cExpr in
+                    variable.withCString { cVar in
+                        scalk_analyze_fn_json(
+                            engine,
+                            cExpr,
+                            cVar,
+                            xMin,
+                            xMax,
+                            size_t(clampedCount)
+                        )
+                    }
+                }
+                if let raw {
+                    jsonString = Self.consumeCString(raw)
+                } else {
+                    jsonString = nil
+                }
+            } else {
+                jsonString = nil
+            }
+        }
+        guard let jsonString,
+              let data = jsonString.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode(ScalkFnAnalysis.self, from: data)
+        else {
+            return .empty
+        }
+        return decoded
+    }
+
     public func exportMarkdown(buffer: String, sourceName: String) -> String {
         lock.lock()
         defer { lock.unlock() }
@@ -647,6 +814,18 @@ public final class ScalkBridge: @unchecked Sendable {
     ) async -> [(x: Double, y: Double?)] {
         await Task.detached(priority: .userInitiated) { [self] in
             self.sampleFunction(expr: expr, variable: variable, xMin: xMin, xMax: xMax, count: count)
+        }.value
+    }
+
+    public func analyzeFunctionAsync(
+        expr: String,
+        variable: String = "x",
+        xMin: Double,
+        xMax: Double,
+        count: Int = 120
+    ) async -> ScalkFnAnalysis {
+        await Task.detached(priority: .userInitiated) { [self] in
+            self.analyzeFunction(expr: expr, variable: variable, xMin: xMin, xMax: xMax, count: count)
         }.value
     }
 

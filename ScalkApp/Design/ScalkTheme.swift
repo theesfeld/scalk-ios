@@ -1107,6 +1107,24 @@ private struct ScalkGlassKeyModifier<S: InsettableShape>: ViewModifier {
             let resolved: Glass = interactive ? base.interactive() : base
             content
                 .glassEffect(resolved, in: shape)
+                .overlay {
+                    if !palette.isDark {
+                        shape
+                            .strokeBorder(
+                                LinearGradient(
+                                    stops: [
+                                        .init(color: Color.white.opacity(0.78), location: 0.0),
+                                        .init(color: Color.white.opacity(0.18), location: 0.42),
+                                        .init(color: palette.borderSubtle.opacity(0.55), location: 1.0)
+                                    ],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                ),
+                                lineWidth: 0.85
+                            )
+                            .allowsHitTesting(false)
+                    }
+                }
         }
     }
 }
@@ -1152,6 +1170,24 @@ private struct ScalkGlassPillModifier: ViewModifier {
             let resolved: Glass = interactive ? base.interactive() : base
             content
                 .glassEffect(resolved, in: shape)
+                .overlay {
+                    if !palette.isDark {
+                        shape
+                            .strokeBorder(
+                                LinearGradient(
+                                    stops: [
+                                        .init(color: Color.white.opacity(0.75), location: 0.0),
+                                        .init(color: Color.white.opacity(0.16), location: 0.42),
+                                        .init(color: palette.borderSubtle.opacity(0.50), location: 1.0)
+                                    ],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                ),
+                                lineWidth: 0.8
+                            )
+                            .allowsHitTesting(false)
+                    }
+                }
         }
     }
 }

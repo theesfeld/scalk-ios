@@ -219,16 +219,19 @@ public struct PrefixKeypadView: View {
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .contentShape(Capsule())
         }
-        .buttonStyle(ScalkPressButtonStyle())
+        .buttonStyle(
+            ScalkPressButtonStyle(
+                glass: .pill(palette: palette, tint: tint.opacity(0.14), isActive: false),
+                haptics: haptics
+            )
+        )
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .scalkGlassPill(palette: palette, tint: tint.opacity(0.14), isActive: false, interactive: true)
         .contentShape(Capsule())
         .accessibilityLabel(accessibilityLabel)
     }
 
-    /// `ans` pill: tap inserts `ans`; hold opens a menu of `ans` + all `store.userBindings`.
+    /// `ans` pill: tap inserts `ans`; hold opens a menu of `ans`, quick variable binding, + all `store.userBindings`.
     private var ansUtilityPill: some View {
         Menu {
             Button {
@@ -236,6 +239,16 @@ public struct PrefixKeypadView: View {
                 store.insertAns()
             } label: {
                 Label("ans (Previous Answer)", systemImage: "arrow.turn.down.left")
+            }
+
+            Button {
+                if store.bindNextVariable(fromInputOrLastAnswer: true) != nil {
+                    haptics.evalSuccess()
+                } else {
+                    haptics.evalWarning()
+                }
+            } label: {
+                Label("Store as Variable", systemImage: "x.squareroot")
             }
 
             if !store.userBindings.isEmpty {
@@ -412,13 +425,17 @@ public struct PrefixKeypadView: View {
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                                 .contentShape(RoundedRectangle(cornerRadius: isCompactVertical ? 12 : 16, style: .continuous))
                         }
-                        .buttonStyle(ScalkPressButtonStyle())
-                        .scalkGlassKey(
-                            palette: palette,
-                            cornerRadius: isCompactVertical ? 12 : 16,
-                            tint: palette.bgSurface.opacity(0.22),
-                            interactive: true
+                        .buttonStyle(
+                            ScalkPressButtonStyle(
+                                glass: .key(
+                                    palette: palette,
+                                    cornerRadius: isCompactVertical ? 12 : 16,
+                                    tint: palette.bgSurface.opacity(0.22)
+                                ),
+                                haptics: haptics
+                            )
                         )
+                        .contentShape(RoundedRectangle(cornerRadius: isCompactVertical ? 12 : 16, style: .continuous))
                         .accessibilityLabel(item.hint)
                     }
                 }
@@ -441,8 +458,13 @@ public struct PrefixKeypadView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .contentShape(RoundedRectangle(cornerRadius: keyCornerRadius, style: .continuous))
         }
-        .buttonStyle(ScalkPressButtonStyle())
-        .scalkGlassKey(palette: palette, cornerRadius: keyCornerRadius, tint: nil, interactive: true)
+        .buttonStyle(
+            ScalkPressButtonStyle(
+                glass: .key(palette: palette, cornerRadius: keyCornerRadius, tint: nil),
+                haptics: haptics
+            )
+        )
+        .contentShape(RoundedRectangle(cornerRadius: keyCornerRadius, style: .continuous))
         .accessibilityLabel(digit)
     }
 
@@ -452,6 +474,7 @@ public struct PrefixKeypadView: View {
         return ScalkDualActionKey(
             cornerRadius: keyCornerRadius,
             palette: palette,
+            haptics: haptics,
             tint: nil,
             minimumLongPressDuration: 0.35,
             longPressActionName: "Insert \(custom ?? "10^")",
@@ -463,7 +486,7 @@ public struct PrefixKeypadView: View {
                 haptics.operatorTap()
                 store.appendToken(custom ?? "10^")
             }
-        ) {
+        ) { isBlooming in
             Text("0")
                 .font(ScalkFonts.keypadFont(choice: preferences.fontChoice, size: digitFontSize, weight: .medium))
                 .foregroundStyle(palette.fgPrimary)
@@ -471,7 +494,7 @@ public struct PrefixKeypadView: View {
                 .minimumScaleFactor(0.7)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .overlay(alignment: .topTrailing) {
-                    cornerBadge(corner)
+                    cornerBadge(corner, isBlooming: isBlooming)
                 }
         }
         .accessibilityLabel("0, hold for \(custom ?? "10 to the power")")
@@ -496,6 +519,7 @@ public struct PrefixKeypadView: View {
                 ScalkDualActionKey(
                     cornerRadius: keyCornerRadius,
                     palette: palette,
+                    haptics: haptics,
                     tint: palette.accent.opacity(0.16),
                     minimumLongPressDuration: 0.35,
                     longPressActionName: "Insert \(alternate.trimmingCharacters(in: .whitespaces))",
@@ -507,7 +531,7 @@ public struct PrefixKeypadView: View {
                         haptics.utilityTap()
                         insertAlternateSnippet(alternate, leadingSpaceIfNeeded: custom == nil && spaceBeforeAlternate)
                     }
-                ) {
+                ) { isBlooming in
                     Text(symbol)
                         .font(ScalkFonts.keypadFont(choice: preferences.fontChoice, size: operatorFontSize, weight: .semibold))
                         .foregroundStyle(palette.accent)
@@ -516,7 +540,7 @@ public struct PrefixKeypadView: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .overlay(alignment: .topTrailing) {
                             if let corner {
-                                cornerBadge(corner)
+                                cornerBadge(corner, isBlooming: isBlooming)
                             }
                         }
                 }
@@ -534,8 +558,13 @@ public struct PrefixKeypadView: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .contentShape(RoundedRectangle(cornerRadius: keyCornerRadius, style: .continuous))
                 }
-                .buttonStyle(ScalkPressButtonStyle())
-                .scalkGlassKey(palette: palette, cornerRadius: keyCornerRadius, tint: palette.accent.opacity(0.16), interactive: true)
+                .buttonStyle(
+                    ScalkPressButtonStyle(
+                        glass: .key(palette: palette, cornerRadius: keyCornerRadius, tint: palette.accent.opacity(0.16)),
+                        haptics: haptics
+                    )
+                )
+                .contentShape(RoundedRectangle(cornerRadius: keyCornerRadius, style: .continuous))
                 .accessibilityLabel(accessibility)
             }
         }
@@ -547,6 +576,7 @@ public struct PrefixKeypadView: View {
         return ScalkDualActionKey(
             cornerRadius: keyCornerRadius,
             palette: palette,
+            haptics: haptics,
             tint: palette.warn.opacity(0.14),
             minimumLongPressDuration: 0.45,
             longPressActionName: "Clear Tape",
@@ -571,7 +601,7 @@ public struct PrefixKeypadView: View {
                 haptics.destructiveTap()
                 store.clearTapeWithUndo()
             }
-        ) {
+        ) { _ in
             Text(label)
                 .font(ScalkFonts.keypadFont(choice: preferences.fontChoice, size: utilityKeyFontSize, weight: .bold))
                 .foregroundStyle(palette.warn)
@@ -588,6 +618,7 @@ public struct PrefixKeypadView: View {
         return ScalkDualActionKey(
             cornerRadius: keyCornerRadius,
             palette: palette,
+            haptics: haptics,
             tint: palette.tokKeyword.opacity(0.12),
             minimumLongPressDuration: 0.35,
             longPressActionName: "Insert \(custom ?? "square brackets")",
@@ -603,7 +634,7 @@ public struct PrefixKeypadView: View {
                     insertSmartBrackets()
                 }
             }
-        ) {
+        ) { isBlooming in
             Text("( )")
                 .font(ScalkFonts.keypadFont(choice: preferences.fontChoice, size: isCompactVertical ? 16 : 19, weight: .semibold))
                 .foregroundStyle(palette.tokKeyword)
@@ -611,7 +642,7 @@ public struct PrefixKeypadView: View {
                 .minimumScaleFactor(0.7)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .overlay(alignment: .topTrailing) {
-                    cornerBadge(corner)
+                    cornerBadge(corner, isBlooming: isBlooming)
                 }
         }
         .accessibilityLabel("Smart Parentheses, hold for \(custom ?? "square brackets")")
@@ -623,6 +654,7 @@ public struct PrefixKeypadView: View {
         return ScalkDualActionKey(
             cornerRadius: keyCornerRadius,
             palette: palette,
+            haptics: haptics,
             tint: nil,
             minimumLongPressDuration: 0.35,
             longPressActionName: "Insert \(custom ?? "fraction slash")",
@@ -634,7 +666,7 @@ public struct PrefixKeypadView: View {
                 haptics.operatorTap()
                 store.appendToken(custom ?? "/")
             }
-        ) {
+        ) { isBlooming in
             Text(".")
                 .font(ScalkFonts.keypadFont(choice: preferences.fontChoice, size: operatorFontSize, weight: .bold))
                 .foregroundStyle(palette.fgPrimary)
@@ -642,7 +674,7 @@ public struct PrefixKeypadView: View {
                 .minimumScaleFactor(0.7)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .overlay(alignment: .topTrailing) {
-                    cornerBadge(corner)
+                    cornerBadge(corner, isBlooming: isBlooming)
                 }
         }
         .accessibilityLabel("Decimal point, hold for \(custom ?? "exact fraction slash")")
@@ -654,6 +686,7 @@ public struct PrefixKeypadView: View {
         return ScalkDualActionKey(
             cornerRadius: keyCornerRadius,
             palette: palette,
+            haptics: haptics,
             tint: palette.warn.opacity(0.12),
             minimumLongPressDuration: 0.38,
             longPressActionName: "Clear current input",
@@ -673,7 +706,7 @@ public struct PrefixKeypadView: View {
                 haptics.utilityTap()
                 store.clearInput()
             }
-        ) {
+        ) { _ in
             Image(systemName: "delete.left.fill")
                 .font(.system(size: isCompactVertical ? 17 : 20, weight: .semibold))
                 .foregroundStyle(hasInput ? palette.warn : palette.fgMuted)
@@ -688,6 +721,7 @@ public struct PrefixKeypadView: View {
         ScalkSpacebarKey(
             cornerRadius: keyCornerRadius,
             palette: palette,
+            haptics: haptics,
             fontChoice: preferences.fontChoice,
             fontSize: isCompactVertical ? 19 : 24,
             onTap: {
@@ -714,6 +748,7 @@ public struct PrefixKeypadView: View {
         return ScalkDualActionKey(
             cornerRadius: keyCornerRadius,
             palette: palette,
+            haptics: haptics,
             tint: palette.accent.opacity(0.82),
             minimumLongPressDuration: 0.35,
             longPressActionName: "Evaluate and Copy Answer",
@@ -736,7 +771,7 @@ public struct PrefixKeypadView: View {
                     haptics.evalError()
                 }
             }
-        ) {
+        ) { isBlooming in
             Text("=")
                 .font(ScalkFonts.keypadFont(choice: preferences.fontChoice, size: equalsFontSize, weight: .bold))
                 .foregroundStyle(fgColor)
@@ -744,7 +779,12 @@ public struct PrefixKeypadView: View {
                 .minimumScaleFactor(0.7)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .overlay(alignment: .topTrailing) {
-                    cornerBadge("copy", color: fgColor.opacity(0.78))
+                    cornerBadge(
+                        "copy",
+                        color: fgColor.opacity(0.78),
+                        bloomBackdrop: fgColor,
+                        isBlooming: isBlooming
+                    )
                 }
         }
         .accessibilityLabel("Evaluate, hold to evaluate and copy answer")
@@ -759,10 +799,26 @@ public struct PrefixKeypadView: View {
         return store.inputText[idx]
     }
 
-    private func cornerBadge(_ text: String, color: Color? = nil) -> some View {
+    private func cornerBadge(
+        _ text: String,
+        color: Color? = nil,
+        bloomBackdrop: Color? = nil,
+        isBlooming: Bool = false
+    ) -> some View {
         Text(text)
-            .font(.system(size: isCompactVertical ? 8.5 : 10, weight: .semibold, design: .monospaced))
-            .foregroundStyle(color ?? palette.fgMuted.opacity(0.68))
+            .font(.system(size: isCompactVertical ? 8.5 : 10, weight: isBlooming ? .bold : .semibold, design: .monospaced))
+            .foregroundStyle(isBlooming ? palette.accent : (color ?? palette.fgMuted.opacity(0.68)))
+            .padding(.horizontal, isBlooming && bloomBackdrop != nil ? 4 : 0)
+            .padding(.vertical, isBlooming && bloomBackdrop != nil ? 1 : 0)
+            .background {
+                if isBlooming, let bloomBackdrop {
+                    Capsule()
+                        .fill(bloomBackdrop)
+                }
+            }
+            .shadow(color: isBlooming ? palette.accent.opacity(0.55) : .clear, radius: isBlooming ? 4 : 0)
+            .scaleEffect(isBlooming ? 1.28 : 1.0, anchor: .topTrailing)
+            .animation(.spring(duration: 0.16, bounce: 0.25), value: isBlooming)
             .lineLimit(1)
             .minimumScaleFactor(0.7)
             .padding(.top, isCompactVertical ? 3 : 5)
@@ -819,17 +875,20 @@ public struct PrefixKeypadView: View {
 private struct ScalkDualActionKey<Label: View>: View {
     let cornerRadius: CGFloat
     let palette: ScalkPalette
+    let haptics: HapticsEngine
     let tint: Color?
     let minimumLongPressDuration: Double
     let longPressActionName: String
     let onTap: @MainActor () -> Void
     let onLongPress: @MainActor () -> Void
-    @ViewBuilder let label: () -> Label
+    @ViewBuilder let label: (_ isAlternateBlooming: Bool) -> Label
 
     @State private var isPressed = false
     @State private var isTrackingTouch = false
     @State private var didFireLongPress = false
+    @State private var isAlternateBlooming = false
     @State private var longPressTask: Task<Void, Never>?
+    @State private var bloomTask: Task<Void, Never>?
     @State private var keySize: CGSize = .zero
 
     private func isInsideHitBounds(_ location: CGPoint) -> Bool {
@@ -838,12 +897,23 @@ private struct ScalkDualActionKey<Label: View>: View {
         return CGRect(origin: .zero, size: keySize).insetBy(dx: -slop, dy: -slop).contains(location)
     }
 
+    private func triggerAlternateBloom() {
+        bloomTask?.cancel()
+        isAlternateBlooming = true
+        bloomTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(240))
+            guard !Task.isCancelled else { return }
+            isAlternateBlooming = false
+            bloomTask = nil
+        }
+    }
+
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        label()
-            .scaleEffect(isPressed ? 0.94 : 1.0)
-            .animation(.easeOut(duration: 0.08), value: isPressed)
+        label(isAlternateBlooming)
             .scalkGlassKey(palette: palette, cornerRadius: cornerRadius, tint: tint, interactive: true)
+            .scaleEffect(isPressed ? 0.95 : 1.0)
+            .animation(.spring(duration: 0.14, bounce: 0.18), value: isPressed)
             .contentShape(shape)
             .onGeometryChange(for: CGSize.self) { proxy in
                 proxy.size
@@ -857,6 +927,7 @@ private struct ScalkDualActionKey<Label: View>: View {
                             isTrackingTouch = true
                             isPressed = true
                             didFireLongPress = false
+                            haptics.prepareForKeyPress()
                             longPressTask?.cancel()
                             let duration = minimumLongPressDuration
                             longPressTask = Task { @MainActor in
@@ -866,6 +937,7 @@ private struct ScalkDualActionKey<Label: View>: View {
                                 }
                                 didFireLongPress = true
                                 isPressed = false
+                                triggerAlternateBloom()
                                 onLongPress()
                             }
                             return
@@ -893,9 +965,12 @@ private struct ScalkDualActionKey<Label: View>: View {
             .onDisappear {
                 longPressTask?.cancel()
                 longPressTask = nil
+                bloomTask?.cancel()
+                bloomTask = nil
                 isTrackingTouch = false
                 isPressed = false
                 didFireLongPress = false
+                isAlternateBlooming = false
             }
             .accessibilityElement(children: .combine)
             .accessibilityAddTraits(.isButton)
@@ -903,6 +978,7 @@ private struct ScalkDualActionKey<Label: View>: View {
                 onTap()
             }
             .accessibilityAction(named: longPressActionName) {
+                triggerAlternateBloom()
                 onLongPress()
             }
     }
@@ -915,6 +991,7 @@ private struct ScalkDualActionKey<Label: View>: View {
 private struct ScalkSpacebarKey: View {
     let cornerRadius: CGFloat
     let palette: ScalkPalette
+    let haptics: HapticsEngine
     let fontChoice: ScalkFontChoice
     let fontSize: CGFloat
     let onTap: @MainActor () -> Void
@@ -963,8 +1040,6 @@ private struct ScalkSpacebarKey: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .scaleEffect(isPressed && !isScrubbing ? 0.96 : 1.0)
-        .animation(.easeOut(duration: 0.08), value: isPressed)
         .animation(.easeOut(duration: 0.14), value: isScrubbing)
         .scalkGlassKey(
             palette: palette,
@@ -979,6 +1054,8 @@ private struct ScalkSpacebarKey: View {
                     .allowsHitTesting(false)
             }
         }
+        .scaleEffect(isPressed && !isScrubbing ? 0.95 : 1.0)
+        .animation(.spring(duration: 0.14, bounce: 0.18), value: isPressed)
         .contentShape(shape)
         .onGeometryChange(for: CGSize.self) { proxy in
             proxy.size
@@ -995,6 +1072,7 @@ private struct ScalkSpacebarKey: View {
                         isPressed = true
                         isScrubbing = false
                         scrubAnchorX = value.location.x
+                        haptics.prepareForKeyPress()
                         holdTask?.cancel()
                         let duration = Self.holdDuration
                         holdTask = Task { @MainActor in
@@ -1072,12 +1150,47 @@ private struct ScalkSpacebarKey: View {
     }
 }
 
-/// Crisp micro-scale button press style complementing iOS 26 Liquid Glass `.interactive()`.
+private enum ScalkPressGlassStyle: Sendable {
+    case key(palette: ScalkPalette, cornerRadius: CGFloat, tint: Color?)
+    case pill(palette: ScalkPalette, tint: Color?, isActive: Bool)
+}
+
+/// Whole-key Liquid Glass spring compression button style complementing iOS 26 `.interactive()`.
 private struct ScalkPressButtonStyle: ButtonStyle {
+    let glass: ScalkPressGlassStyle
+    let haptics: HapticsEngine?
+
+    init(glass: ScalkPressGlassStyle, haptics: HapticsEngine? = nil) {
+        self.glass = glass
+        self.haptics = haptics
+    }
+
+    @MainActor
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .contentShape(Rectangle())
-            .scaleEffect(configuration.isPressed ? 0.94 : 1.0)
-            .animation(.easeOut(duration: 0.08), value: configuration.isPressed)
+        Group {
+            switch glass {
+            case .key(let palette, let cornerRadius, let tint):
+                let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                configuration.label
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .scalkGlassKey(palette: palette, cornerRadius: cornerRadius, tint: tint, interactive: true)
+                    .scaleEffect(configuration.isPressed ? 0.95 : 1.0)
+                    .animation(.spring(duration: 0.14, bounce: 0.18), value: configuration.isPressed)
+                    .contentShape(shape)
+
+            case .pill(let palette, let tint, let isActive):
+                configuration.label
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .scalkGlassPill(palette: palette, tint: tint, isActive: isActive, interactive: true)
+                    .scaleEffect(configuration.isPressed ? 0.95 : 1.0)
+                    .animation(.spring(duration: 0.14, bounce: 0.18), value: configuration.isPressed)
+                    .contentShape(Capsule())
+            }
+        }
+        .onChange(of: configuration.isPressed) { _, isPressed in
+            if isPressed {
+                haptics?.prepareForKeyPress()
+            }
+        }
     }
 }

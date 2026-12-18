@@ -11,19 +11,39 @@ public struct UnitConverterSheet: View {
     let preferences: AppPreferences
     let haptics: HapticsEngine
     let palette: ScalkPalette
+    let initialValue: String?
+    let initialUnit: String?
 
     @Environment(\.dismiss) private var dismiss
 
-    @State private var selectedCategory: UnitCategory = .velocity
+    @State private var selectedCategory: UnitCategory = .temperature
     @State private var valueText: String = "100"
-    @State private var fromUnit: String = "fpm"
-    @State private var toUnit: String = "m/s"
+    @State private var fromUnit: String = "degF"
+    @State private var toUnit: String = "degC"
     @State private var searchQuery: String = ""
     @State private var livePreview: ScalkEvalResult?
     @State private var didCopyPreview: Bool = false
     @State private var copyFeedbackTask: Task<Void, Never>?
+    @State private var swapRotationDegrees: Double = 0
+    @State private var didInitializePrefill: Bool = false
 
     @FocusState private var focusedField: FocusField?
+
+    public init(
+        store: ScalkSessionStore,
+        preferences: AppPreferences,
+        haptics: HapticsEngine,
+        palette: ScalkPalette,
+        initialValue: String? = nil,
+        initialUnit: String? = nil
+    ) {
+        self._store = Bindable(wrappedValue: store)
+        self.preferences = preferences
+        self.haptics = haptics
+        self.palette = palette
+        self.initialValue = initialValue
+        self.initialUnit = initialUnit
+    }
 
     private enum FocusField: Hashable {
         case value
@@ -208,6 +228,9 @@ public struct UnitConverterSheet: View {
                     livePreviewCard
                     valueInputSection
                     categoryStrip
+                    if !preferences.recentUnitPairs.isEmpty {
+                        recentPairsStrip
+                    }
                     unitSelectionGrid(title: "FROM", selected: $fromUnit, opposite: $toUnit, options: selectedCategory.options)
                     unitSelectionGrid(title: "TO", selected: $toUnit, opposite: $fromUnit, options: selectedCategory.options)
                     catalogSearchSection
@@ -247,8 +270,9 @@ public struct UnitConverterSheet: View {
         }
         .onAppear {
             store.ensureCatalogLoaded()
-            if let scalar = store.lastResult?.copyScalar, !scalar.isEmpty, Double(scalar) != nil {
-                valueText = scalar
+            if !didInitializePrefill {
+                didInitializePrefill = true
+                applyInitialPrefill()
             }
             refreshLivePreview()
         }
@@ -288,6 +312,9 @@ public struct UnitConverterSheet: View {
 
                 Button {
                     haptics.utilityTap()
+                    withAnimation(.spring(duration: 0.34, bounce: 0.24)) {
+                        swapRotationDegrees += 180
+                    }
                     let oldFrom = fromUnit
                     fromUnit = toUnit
                     toUnit = oldFrom
@@ -295,6 +322,7 @@ public struct UnitConverterSheet: View {
                     Image(systemName: "arrow.left.arrow.right")
                         .font(.system(size: 15, weight: .bold))
                         .foregroundStyle(palette.accent)
+                        .rotationEffect(.degrees(swapRotationDegrees))
                         .frame(width: 44, height: 44)
                         .background(
                             Circle().fill(palette.accent.opacity(0.16))
@@ -319,6 +347,9 @@ public struct UnitConverterSheet: View {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(preview.primary)
                             .scalkMonoFont(preferences.fontChoice, size: 26, weight: .bold, relativeTo: .title2)
+                            .monospacedDigit()
+                            .contentTransition(.numericText())
+                            .animation(.snappy(duration: 0.2), value: preview.primary)
                             .foregroundStyle(palette.ok)
                             .minimumScaleFactor(0.65)
                             .lineLimit(2)
@@ -335,6 +366,7 @@ public struct UnitConverterSheet: View {
 
                     Button {
                         haptics.evalSuccess()
+                        preferences.recordUnitPair(from: fromUnit, to: toUnit, category: selectedCategory.rawValue)
                         let payload = preview.copyAscii.isEmpty ? preview.primary : preview.copyAscii
                         store.copyText(payload, label: "Copied \(preview.primary)")
                         triggerCopyFeedback()
@@ -502,6 +534,55 @@ public struct UnitConverterSheet: View {
                         .contentShape(Capsule())
                     }
                     .buttonStyle(ConverterTapButtonStyle())
+                }
+            }
+        }
+    }
+
+    // MARK: - Recent Pairs Capsule Strip
+
+    private var recentPairsStrip: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("RECENT PAIRS")
+                .font(.caption2.weight(.bold))
+                .foregroundStyle(palette.fgMuted)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(preferences.recentUnitPairs) { pair in
+                        let isActive = pair.fromUnit == fromUnit && pair.toUnit == toUnit
+                        Button {
+                            haptics.selectionChanged()
+                            fromUnit = pair.fromUnit
+                            toUnit = pair.toUnit
+                            if let matchedCat = Self.resolveCategory(for: pair.category, from: pair.fromUnit, to: pair.toUnit) {
+                                selectedCategory = matchedCat
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(Self.prettyLabel(for: pair.fromUnit))
+                                Image(systemName: "arrow.left.arrow.right")
+                                    .font(.system(size: 9, weight: .bold))
+                                    .foregroundStyle(isActive ? palette.accent : palette.fgMuted)
+                                Text(Self.prettyLabel(for: pair.toUnit))
+                            }
+                            .scalkMonoFont(preferences.fontChoice, size: 12, weight: .semibold, relativeTo: .caption)
+                            .foregroundStyle(isActive ? palette.accent : palette.fgPrimary)
+                            .padding(.horizontal, 11)
+                            .frame(minHeight: 34)
+                            .background(
+                                Capsule()
+                                    .fill(isActive ? palette.accent.opacity(0.18) : palette.bgSurface)
+                            )
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(isActive ? palette.accent : palette.borderSubtle, lineWidth: isActive ? 1.5 : 1)
+                            )
+                            .contentShape(Capsule())
+                        }
+                        .buttonStyle(ConverterTapButtonStyle())
+                        .accessibilityLabel("Convert \(pair.fromUnit) to \(pair.toUnit)")
+                    }
                 }
             }
         }
@@ -700,6 +781,7 @@ public struct UnitConverterSheet: View {
             HStack(spacing: 12) {
                 Button {
                     haptics.utilityTap()
+                    preferences.recordUnitPair(from: fromUnit, to: toUnit, category: selectedCategory.rawValue)
                     let needsSpace = store.inputText.last.map { !$0.isWhitespace && $0 != "(" } ?? false
                     store.appendToken(needsSpace ? " \(commandString)" : commandString)
                     dismiss()
@@ -716,6 +798,7 @@ public struct UnitConverterSheet: View {
 
                 Button {
                     focusedField = nil
+                    preferences.recordUnitPair(from: fromUnit, to: toUnit, category: selectedCategory.rawValue)
                     let res = store.evaluateExpression(commandString)
                     if res.ok {
                         haptics.equalsTap()
@@ -747,7 +830,225 @@ public struct UnitConverterSheet: View {
         )
     }
 
-    // MARK: - Helpers
+    // MARK: - Prefill & Helpers
+
+    private func applyInitialPrefill() {
+        // 1. Value priority: initialValue -> store.inputText numeric prefix -> store.lastResult -> default
+        let parsedInput = Self.extractLeadingNumberAndUnit(from: store.inputText)
+
+        if let initVal = initialValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !initVal.isEmpty,
+           let cleanVal = Self.cleanNumericLiteral(initVal) {
+            valueText = cleanVal
+        } else if let inputNum = parsedInput.number {
+            valueText = inputNum
+        } else if let scalar = store.lastResult?.copyScalar, !scalar.isEmpty, Double(scalar) != nil {
+            valueText = scalar
+        }
+
+        // 2. Unit priority: initialUnit -> inputText trailing unit -> preferences.recentUnitPairs.first -> default
+        let candidateUnit = initialUnit?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedSeedUnit = (candidateUnit?.isEmpty == false) ? candidateUnit : parsedInput.unit
+
+        if let seedUnit = resolvedSeedUnit, !seedUnit.isEmpty {
+            if let match = Self.matchPresetUnit(seedUnit) {
+                selectedCategory = match.category
+                fromUnit = match.code
+                if let paired = Self.preferredTargetUnit(for: match.code, in: match.category, recentPairs: preferences.recentUnitPairs) {
+                    toUnit = paired
+                }
+                return
+            } else {
+                // Catalog or custom unit outside preset grids
+                let cleaned = Self.normalizeUnitToken(seedUnit)
+                fromUnit = cleaned
+                if let recent = preferences.recentUnitPairs.first(where: { $0.fromUnit == cleaned }) {
+                    toUnit = recent.toUnit
+                    if let cat = Self.resolveCategory(for: recent.category, from: recent.fromUnit, to: recent.toUnit) {
+                        selectedCategory = cat
+                    }
+                } else if let recent = preferences.recentUnitPairs.first(where: { $0.toUnit == cleaned }) {
+                    toUnit = recent.fromUnit
+                    if let cat = Self.resolveCategory(for: recent.category, from: recent.fromUnit, to: recent.toUnit) {
+                        selectedCategory = cat
+                    }
+                } else if let catalogUnit = store.catalog.units.first(where: {
+                    $0.id.caseInsensitiveCompare(cleaned) == .orderedSame
+                        || ($0.symbol?.caseInsensitiveCompare(cleaned) == .orderedSame)
+                }),
+                          let dim = catalogUnit.dimension,
+                          let peer = store.catalog.units.first(where: {
+                              $0.dimension == dim && $0.id != catalogUnit.id
+                          }) {
+                    toUnit = peer.snippet.isEmpty ? peer.id : peer.snippet
+                }
+                return
+            }
+        }
+
+        // 3. Sticky last-used unit pair from AppPreferences
+        if let sticky = preferences.recentUnitPairs.first {
+            fromUnit = sticky.fromUnit
+            toUnit = sticky.toUnit
+            if let matched = Self.resolveCategory(for: sticky.category, from: sticky.fromUnit, to: sticky.toUnit) {
+                selectedCategory = matched
+            }
+        }
+    }
+
+    private static func cleanNumericLiteral(_ raw: String) -> String? {
+        let normalized = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: ",", with: "")
+            .replacingOccurrences(of: "−", with: "-")
+        guard !normalized.isEmpty, Double(normalized) != nil else { return nil }
+        return normalized
+    }
+
+    /// Extracts a leading numeric prefix (and optional unit token) from live `store.inputText`.
+    private static func extractLeadingNumberAndUnit(from input: String) -> (number: String?, unit: String?) {
+        let trimmed = input
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "−", with: "-")
+        guard !trimmed.isEmpty else { return (nil, nil) }
+
+        // Scan leading signed float/scientific literal
+        let chars = Array(trimmed)
+        var idx = 0
+        if idx < chars.count && (chars[idx] == "-" || chars[idx] == "+") {
+            idx += 1
+        }
+        var sawDigit = false
+        while idx < chars.count && chars[idx].isNumber {
+            sawDigit = true
+            idx += 1
+        }
+        if idx < chars.count && chars[idx] == "." {
+            idx += 1
+            while idx < chars.count && chars[idx].isNumber {
+                sawDigit = true
+                idx += 1
+            }
+        }
+        guard sawDigit else { return (nil, nil) }
+
+        if idx < chars.count && (chars[idx] == "e" || chars[idx] == "E") {
+            let expStart = idx
+            var expIdx = idx + 1
+            if expIdx < chars.count && (chars[expIdx] == "+" || chars[expIdx] == "-") {
+                expIdx += 1
+            }
+            var sawExpDigit = false
+            while expIdx < chars.count && chars[expIdx].isNumber {
+                sawExpDigit = true
+                expIdx += 1
+            }
+            if sawExpDigit {
+                idx = expIdx
+            } else {
+                idx = expStart
+            }
+        }
+
+        let numberStr = String(chars[0..<idx])
+        guard Double(numberStr) != nil else { return (nil, nil) }
+
+        let remainder = String(chars[idx...]).trimmingCharacters(in: .whitespaces)
+        if !remainder.isEmpty {
+            let firstTok = remainder.split(whereSeparator: { $0.isWhitespace }).first.map(String.init)
+            if let tok = firstTok, matchPresetUnit(tok) != nil {
+                return (numberStr, tok)
+            }
+        }
+        return (numberStr, nil)
+    }
+
+    private static func normalizeUnitToken(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch trimmed {
+        case "°F", "℉", "degf", "DEGF": return "degF"
+        case "°C", "℃", "degc", "DEGC": return "degC"
+        case "°R", "degr", "DEGR": return "degR"
+        case "Ω", "ohm", "ohms": return "Ohm"
+        case "kΩ", "kohm": return "kOhm"
+        case "inH₂O", "inh2o": return "inH2O"
+        case "ft/min": return "fpm"
+        case "ft³/min", "ft^3/min": return "cfm"
+        case "gal/min": return "gpm"
+        case "m²": return "m^2"
+        case "ft²": return "ft^2"
+        case "in²": return "in^2"
+        case "cm²": return "cm^2"
+        case "m³/s": return "m^3/s"
+        case "m³/h": return "m^3/h"
+        case "BTU/hr", "btu/hr", "btu/h": return "BTU/h"
+        default: return trimmed
+        }
+    }
+
+    private static func matchPresetUnit(_ raw: String) -> (category: UnitCategory, code: String)? {
+        let normalized = normalizeUnitToken(raw)
+        // Exact match first (important for case-sensitive units like `m` vs `M`, `mV` vs `MV`, `Pa`)
+        for category in UnitCategory.allCases {
+            if let exact = category.options.first(where: { $0.code == normalized || $0.label == normalized }) {
+                return (category, exact.code)
+            }
+        }
+        // Case-insensitive fallback
+        for category in UnitCategory.allCases {
+            if let ci = category.options.first(where: {
+                $0.code.caseInsensitiveCompare(normalized) == .orderedSame
+                    || $0.label.caseInsensitiveCompare(normalized) == .orderedSame
+            }) {
+                return (category, ci.code)
+            }
+        }
+        return nil
+    }
+
+    private static func preferredTargetUnit(
+        for fromCode: String,
+        in category: UnitCategory,
+        recentPairs: [ScalkUnitPair]
+    ) -> String? {
+        if let direct = recentPairs.first(where: { $0.fromUnit == fromCode }) {
+            return direct.toUnit
+        }
+        if let reverse = recentPairs.first(where: { $0.toUnit == fromCode }) {
+            return reverse.fromUnit
+        }
+        return category.options.first(where: { $0.code != fromCode })?.code
+    }
+
+    private static func resolveCategory(for categoryName: String, from: String, to: String) -> UnitCategory? {
+        if let byName = UnitCategory.allCases.first(where: { $0.rawValue.caseInsensitiveCompare(categoryName) == .orderedSame }) {
+            return byName
+        }
+        if let byFrom = matchPresetUnit(from) {
+            return byFrom.category
+        }
+        if let byTo = matchPresetUnit(to) {
+            return byTo.category
+        }
+        return nil
+    }
+
+    private static func prettyLabel(for code: String) -> String {
+        for category in UnitCategory.allCases {
+            if let opt = category.options.first(where: { $0.code == code }) {
+                return opt.label
+            }
+        }
+        switch code {
+        case "degF": return "°F"
+        case "degC": return "°C"
+        case "degR": return "°R"
+        case "Ohm": return "Ω"
+        case "kOhm": return "kΩ"
+        case "inH2O": return "inH₂O"
+        default: return code
+        }
+    }
 
     private func toggleSign() {
         var cleaned = valueText

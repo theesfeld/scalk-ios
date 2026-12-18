@@ -16,6 +16,7 @@ public struct ScratchpadTapeView: View {
     let onOpenHelp: @MainActor () -> Void
     let onOpenAbout: @MainActor () -> Void
     let onOpenConverter: @MainActor () -> Void
+    let onOpenConverterWith: @MainActor (String?, String?) -> Void
     let onImportFile: @MainActor () -> Void
     let onExportFormat: @MainActor (ScalkExportFormat) -> Void
 
@@ -34,6 +35,7 @@ public struct ScratchpadTapeView: View {
         onOpenHelp: @escaping @MainActor () -> Void,
         onOpenAbout: @escaping @MainActor () -> Void = {},
         onOpenConverter: @escaping @MainActor () -> Void,
+        onOpenConverterWith: @escaping @MainActor (String?, String?) -> Void = { _, _ in },
         onImportFile: @escaping @MainActor () -> Void,
         onExportFormat: @escaping @MainActor (ScalkExportFormat) -> Void
     ) {
@@ -48,6 +50,7 @@ public struct ScratchpadTapeView: View {
         self.onOpenHelp = onOpenHelp
         self.onOpenAbout = onOpenAbout
         self.onOpenConverter = onOpenConverter
+        self.onOpenConverterWith = onOpenConverterWith
         self.onImportFile = onImportFile
         self.onExportFormat = onExportFormat
     }
@@ -261,13 +264,16 @@ public struct ScratchpadTapeView: View {
                         if store.entries.isEmpty {
                             emptyTapeHints
                         } else {
+                            let latestValidEntryID = store.entries.last(where: { !$0.isComment && $0.result?.ok == true })?.id
                             ForEach(store.entries) { entry in
                                 TapeRowCardView(
                                     entry: entry,
+                                    isLatestValid: entry.id == latestValidEntryID,
                                     store: store,
                                     preferences: preferences,
                                     haptics: haptics,
-                                    palette: palette
+                                    palette: palette,
+                                    onOpenConverterWith: onOpenConverterWith
                                 )
                                 .id(entry.id)
                             }
@@ -597,8 +603,13 @@ private struct LiveInputBarView: View {
     let palette: ScalkPalette
     let onBeginTyping: @MainActor () -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     @State private var scrollViewportWidth: CGFloat = 0
     @State private var contentWidth: CGFloat = 0
+    @State private var shakeOffset: CGFloat = 0
+    @State private var isErrorBorderPulsing = false
+    @State private var errorPulseTask: Task<Void, Never>?
 
     private var isInputOverflowing: Bool {
         scrollViewportWidth > 0 && contentWidth > scrollViewportWidth + 4
@@ -625,20 +636,27 @@ private struct LiveInputBarView: View {
 
     var body: some View {
         let inputFontSize = CGFloat(preferences.fontSize)
+        let borderColor: Color = isErrorBorderPulsing
+            ? palette.err.opacity(0.92)
+            : (store.isCursorScrubbing ? palette.accent.opacity(0.85) : Color.clear)
+        let borderWidth: CGFloat = (isErrorBorderPulsing || store.isCursorScrubbing) ? 1.5 : 0
+
         HStack(spacing: 6) {
             Text("λ")
                 .scalkMonoFont(preferences.fontChoice, size: inputFontSize, weight: .bold, relativeTo: .body)
-                .foregroundStyle(palette.accent)
+                .foregroundStyle(isErrorBorderPulsing ? palette.err : palette.accent)
                 .padding(.leading, 12)
 
             ScrollViewReader { scrollProxy in
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: store.inputText.isEmpty ? 1 : 0) {
                         if store.inputText.isEmpty {
-                            Text("Tap keys or * 5 ␣ 6 =")
-                                .scalkMonoFont(preferences.fontChoice, size: inputFontSize, relativeTo: .body)
-                                .foregroundStyle(palette.fgMuted.opacity(0.6))
-                                .fixedSize(horizontal: true, vertical: false)
+                            if store.entries.isEmpty {
+                                Text("Tap keys or * 5 ␣ 6 =")
+                                    .scalkMonoFont(preferences.fontChoice, size: inputFontSize, relativeTo: .body)
+                                    .foregroundStyle(palette.fgMuted.opacity(0.6))
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
 
                             BlinkingCaretView(
                                 color: palette.accent,
@@ -652,6 +670,13 @@ private struct LiveInputBarView: View {
                             let splitIdx = text.index(text.startIndex, offsetBy: clampedCursor)
                             let prefixText = String(text[..<splitIdx])
                             let suffixText = String(text[splitIdx...])
+                            let ghostClosers = ScalkSyntaxHighlighter.unclosedClosingDelimiters(
+                                for: text,
+                                palette: palette,
+                                fontChoice: preferences.fontChoice,
+                                fontSize: inputFontSize + 2,
+                                opacity: 0.28
+                            )
 
                             if !prefixText.isEmpty {
                                 Text(
@@ -683,6 +708,12 @@ private struct LiveInputBarView: View {
                                 )
                                 .fixedSize(horizontal: true, vertical: false)
                             }
+
+                            if let ghostClosers {
+                                Text(ghostClosers)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .accessibilityHidden(true)
+                            }
                         }
                     }
                     .padding(.vertical, 10)
@@ -690,6 +721,19 @@ private struct LiveInputBarView: View {
                         proxy.size.width
                     } action: { newWidth in
                         contentWidth = newWidth
+                    }
+                }
+                .mask {
+                    if isInputOverflowing {
+                        HStack(spacing: 0) {
+                            LinearGradient(colors: [.clear, .black], startPoint: .leading, endPoint: .trailing)
+                                .frame(width: 14)
+                            Color.black
+                            LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing)
+                                .frame(width: 10)
+                        }
+                    } else {
+                        Color.black
                     }
                 }
                 .scrollDisabled(!isInputOverflowing)
@@ -718,6 +762,8 @@ private struct LiveInputBarView: View {
                             weight: .semibold,
                             relativeTo: .callout
                         )
+                        .monospacedDigit()
+                        .contentTransition(.numericText())
                         .foregroundStyle(palette.ok.opacity(0.65))
                         .lineLimit(1)
                         .truncationMode(.tail)
@@ -734,17 +780,48 @@ private struct LiveInputBarView: View {
             Spacer()
                 .frame(width: 10)
         }
-        .animation(.easeOut(duration: 0.14), value: formattedGhostAnswer)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: formattedGhostAnswer)
         .scalkGlassSurface(palette: palette, cornerRadius: 16, tint: palette.bgActiveLine.opacity(0.12))
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(
-                    store.isCursorScrubbing ? palette.accent.opacity(0.85) : Color.clear,
-                    lineWidth: store.isCursorScrubbing ? 1.5 : 0
-                )
+                .strokeBorder(borderColor, lineWidth: borderWidth)
         )
+        .offset(x: shakeOffset)
         .animation(.easeOut(duration: 0.14), value: store.isCursorScrubbing)
         .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .contextMenu {
+            PasteButton(payloadType: String.self) { items in
+                guard let raw = items.first else { return }
+                let pasted = store.pasteSanitized(raw)
+                if !pasted.isEmpty {
+                    haptics.utilityTap()
+                }
+            }
+            if !store.inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Button {
+                    haptics.evalSuccess()
+                    store.copyText(store.inputText, label: "Copied expression")
+                } label: {
+                    Label("Copy Expression", systemImage: "doc.on.doc")
+                }
+                Button {
+                    if store.bindNextVariable(fromInputOrLastAnswer: false) != nil {
+                        haptics.evalSuccess()
+                    } else {
+                        haptics.evalError()
+                    }
+                } label: {
+                    Label("Store as Variable", systemImage: "x.squareroot")
+                }
+                Divider()
+                Button(role: .destructive) {
+                    haptics.utilityTap()
+                    store.clearInput()
+                } label: {
+                    Label("Clear Input", systemImage: "xmark.circle")
+                }
+            }
+        }
         .onTapGesture {
             let endOffset = store.inputText.count
             if store.cursorOffset != endOffset {
@@ -764,6 +841,9 @@ private struct LiveInputBarView: View {
                     }
                 }
         )
+        .onChange(of: store.invalidEvalShakeCount) { _, _ in
+            triggerErrorMicroShake()
+        }
         .onChange(of: store.inputText) { oldVal, newVal in
             if oldVal.isEmpty && !newVal.isEmpty {
                 onBeginTyping()
@@ -791,6 +871,35 @@ private struct LiveInputBarView: View {
                 store.requestLivePreview(for: store.inputText)
             }
         }
+        .onDisappear {
+            errorPulseTask?.cancel()
+            errorPulseTask = nil
+        }
+    }
+
+    private func triggerErrorMicroShake() {
+        errorPulseTask?.cancel()
+        errorPulseTask = Task { @MainActor in
+            withAnimation(.easeOut(duration: 0.08)) {
+                isErrorBorderPulsing = true
+            }
+            if !reduceMotion {
+                let offsets: [CGFloat] = [4, -4, 3, -2, 0]
+                for offset in offsets {
+                    guard !Task.isCancelled else { break }
+                    withAnimation(.interpolatingSpring(stiffness: 680, damping: 24)) {
+                        shakeOffset = offset
+                    }
+                    try? await Task.sleep(for: .milliseconds(46))
+                }
+                shakeOffset = 0
+            }
+            try? await Task.sleep(for: .milliseconds(220))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.2)) {
+                isErrorBorderPulsing = false
+            }
+        }
     }
 }
 
@@ -798,10 +907,14 @@ private struct LiveInputBarView: View {
 
 private struct TapeRowCardView: View {
     let entry: TapeEntry
+    let isLatestValid: Bool
     let store: ScalkSessionStore
     let preferences: AppPreferences
     let haptics: HapticsEngine
     let palette: ScalkPalette
+    let onOpenConverterWith: @MainActor (String?, String?) -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var isEditing = false
     @State private var editDraft = ""
@@ -810,6 +923,13 @@ private struct TapeRowCardView: View {
     @State private var isPlotExpanded = false
     @State private var isScrubBarExpanded = false
     @State private var scrubScaleMultiplier: Double = 1.0
+    @State private var isPolarSwapped = false
+
+    // Reactive cascade ink bloom + swipe-right copy flash
+    @State private var isInkBlooming = false
+    @State private var inkBloomTask: Task<Void, Never>?
+    @State private var isCopyFlashing = false
+    @State private var copyFlashTask: Task<Void, Never>?
 
     // Direct long-press-and-drag horizontal scrubbing state
     @State private var isDirectScrubbing = false
@@ -818,7 +938,7 @@ private struct TapeRowCardView: View {
     @State private var lastScrubStepIndex: Int = 0
     @State private var activeScrubReadout: String?
 
-    // Axis-locked swipe-to-delete state
+    // Axis-locked symmetric swipe state (left = delete, right = copy)
     private enum SwipeAxis {
         case undecided
         case horizontal
@@ -827,6 +947,7 @@ private struct TapeRowCardView: View {
 
     @State private var swipeOffsetX: CGFloat = 0
     @State private var isDeleteRevealed = false
+    @State private var isCopyRevealed = false
     @State private var swipeAxis: SwipeAxis = .undecided
 
     private struct PreviewChipItem: Identifiable {
@@ -834,10 +955,44 @@ private struct TapeRowCardView: View {
         let label: String
         let copyValue: String
         let tint: Color
+        let isPolarSwapChip: Bool
     }
 
     private var plottableFunction: PlottableFunctionInfo? {
         PlottableFunctionInfo.detect(expression: entry.expression, result: entry.result)
+    }
+
+    private var canPlotData: Bool {
+        guard !entry.isComment, entry.result?.ok == true, plottableFunction == nil else {
+            return false
+        }
+        return InlineDataPlotCardView.canPlot(entry: entry)
+    }
+
+    private var isPlottable: Bool {
+        (plottableFunction != nil && entry.result?.ok == true) || canPlotData
+    }
+
+    private var hasPolarSecondary: Bool {
+        guard let res = entry.result, res.ok, let sec = res.secondary else { return false }
+        return sec.contains("∠")
+    }
+
+    private var canSwipeCopy: Bool {
+        !entry.isComment && entry.result?.ok == true
+    }
+
+    private var alternateCopyAction: (label: String, value: String)? {
+        guard let res = entry.result, res.ok else { return nil }
+        return ScalkCompactResultFormatter.alternateCopy(primary: res.primary, secondary: res.secondary)
+    }
+
+    private var copyRevealWidth: CGFloat {
+        alternateCopyAction != nil ? 136 : 68
+    }
+
+    private var isAnySwipeRevealed: Bool {
+        isDeleteRevealed || isCopyRevealed
     }
 
     private var scrubTarget: ScrubTarget? {
@@ -845,24 +1000,92 @@ private struct TapeRowCardView: View {
         return ScrubTarget.detect(in: entry.expression)
     }
 
+    private func displayedPrimaryText(for res: ScalkEvalResult) -> String {
+        if hasPolarSecondary, isPolarSwapped, let sec = res.secondary {
+            return stripChipPrefix(sec)
+        }
+        return res.primary
+    }
+
+    private func cleanPrimaryCopyPayload(for res: ScalkEvalResult) -> String {
+        if hasPolarSecondary, isPolarSwapped, let sec = res.secondary {
+            return stripChipPrefix(sec)
+        }
+        return res.copyAscii.isEmpty ? res.primary : res.copyAscii
+    }
+
     var body: some View {
-        ZStack(alignment: .trailing) {
-            if swipeOffsetX < -4 || isDeleteRevealed {
-                Button(role: .destructive) {
-                    performDelete()
-                } label: {
-                    Image(systemName: "trash.fill")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(Color.white)
-                        .frame(width: 58)
+        ZStack {
+            // Leading swipe-right copy tray
+            if canSwipeCopy && (swipeOffsetX > 4 || isCopyRevealed), let res = entry.result {
+                HStack(spacing: 6) {
+                    Button {
+                        performSwipeCopy(payload: cleanPrimaryCopyPayload(for: res), label: "Copied \(displayedPrimaryText(for: res))")
+                    } label: {
+                        VStack(spacing: 2) {
+                            Image(systemName: "doc.on.doc.fill")
+                                .font(.system(size: 13, weight: .semibold))
+                            Text("Copy")
+                                .font(.system(size: 10, weight: .bold))
+                        }
+                        .foregroundStyle(palette.isDark ? palette.bgCanvas : Color.white)
+                        .frame(width: 60)
                         .frame(maxHeight: .infinity)
                         .background(
                             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .fill(palette.err)
+                                .fill(palette.ok)
                         )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Copy primary result")
+
+                    if let alt = alternateCopyAction {
+                        Button {
+                            performSwipeCopy(payload: alt.value, label: "Copied \(alt.value)")
+                        } label: {
+                            VStack(spacing: 2) {
+                                Image(systemName: "number")
+                                    .font(.system(size: 12, weight: .semibold))
+                                Text(alt.label)
+                                    .font(.system(size: 10, weight: .bold))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(palette.isDark ? palette.bgCanvas : Color.white)
+                            .frame(width: 62)
+                            .frame(maxHeight: .infinity)
+                            .background(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill(palette.accent)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("\(alt.label) \(alt.value)")
+                    }
+
+                    Spacer(minLength: 0)
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Delete tape line")
+            }
+
+            // Trailing swipe-left delete tray
+            if swipeOffsetX < -4 || isDeleteRevealed {
+                HStack(spacing: 0) {
+                    Spacer(minLength: 0)
+                    Button(role: .destructive) {
+                        performDelete()
+                    } label: {
+                        Image(systemName: "trash.fill")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(Color.white)
+                            .frame(width: 58)
+                            .frame(maxHeight: .infinity)
+                            .background(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill(palette.err)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Delete tape line")
+                }
             }
 
             rowCardContent
@@ -889,8 +1112,12 @@ private struct TapeRowCardView: View {
 
                             if isDeleteRevealed {
                                 swipeOffsetX = min(0, max(-140, -68 + dx))
+                            } else if isCopyRevealed {
+                                swipeOffsetX = max(0, min(copyRevealWidth + 60, copyRevealWidth + dx))
                             } else if dx < 0 {
                                 swipeOffsetX = max(-140, dx)
+                            } else if dx > 0 && canSwipeCopy {
+                                swipeOffsetX = min(150, dx)
                             }
                         }
                         .onEnded { value in
@@ -904,27 +1131,63 @@ private struct TapeRowCardView: View {
                             let predicted = value.predictedEndTranslation.width
                             let clearlyHorizontal = abs(dx) > abs(dy) * 1.5
 
-                            if clearlyHorizontal && (
+                            // Full swipe-right (> 86pt) -> immediate primary copy + green flash
+                            if clearlyHorizontal && canSwipeCopy && !isDeleteRevealed && (
+                                (!isCopyRevealed && (dx > 86 || predicted > 165)) ||
+                                (isCopyRevealed && dx > 56)
+                            ), let res = entry.result {
+                                performSwipeCopy(
+                                    payload: cleanPrimaryCopyPayload(for: res),
+                                    label: "Copied \(displayedPrimaryText(for: res))"
+                                )
+                            } else if canSwipeCopy && !isDeleteRevealed && swipeOffsetX > 36 {
+                                withAnimation(.spring(duration: 0.22)) {
+                                    swipeOffsetX = copyRevealWidth
+                                    isCopyRevealed = true
+                                    isDeleteRevealed = false
+                                }
+                            } else if clearlyHorizontal && !isCopyRevealed && (
                                 (!isDeleteRevealed && (dx < -115 || predicted < -180)) ||
                                 (isDeleteRevealed && dx < -70)
                             ) {
                                 performDelete()
-                            } else if swipeOffsetX < -36 {
+                            } else if !isCopyRevealed && swipeOffsetX < -36 {
                                 withAnimation(.spring(duration: 0.22)) {
                                     swipeOffsetX = -68
                                     isDeleteRevealed = true
+                                    isCopyRevealed = false
                                 }
                             } else {
-                                withAnimation(.spring(duration: 0.22)) {
-                                    swipeOffsetX = 0
-                                    isDeleteRevealed = false
-                                }
+                                closeSwipeReveal()
                             }
                         }
                 )
         }
+        .accessibilityAction(named: "Copy Result") {
+            if let res = entry.result, res.ok {
+                performSwipeCopy(
+                    payload: cleanPrimaryCopyPayload(for: res),
+                    label: "Copied \(displayedPrimaryText(for: res))"
+                )
+            }
+        }
         .accessibilityAction(named: "Delete") {
             performDelete()
+        }
+        .onChange(of: entry.result?.primary) { oldVal, newVal in
+            guard let oldVal, let newVal, oldVal != newVal, entry.result?.ok == true else { return }
+            triggerInkBloom()
+        }
+        .onChange(of: entry.expression) { _, _ in
+            if !hasPolarSecondary && isPolarSwapped {
+                isPolarSwapped = false
+            }
+        }
+        .onDisappear {
+            inkBloomTask?.cancel()
+            inkBloomTask = nil
+            copyFlashTask?.cancel()
+            copyFlashTask = nil
         }
     }
 
@@ -950,20 +1213,53 @@ private struct TapeRowCardView: View {
                     .padding(.horizontal, 6)
                     .contentShape(Rectangle())
                     .onTapGesture {
-                        if isDeleteRevealed {
-                            closeDeleteReveal()
+                        if isAnySwipeRevealed {
+                            closeSwipeReveal()
                         } else {
                             beginInlineEdit()
                         }
                     }
             }
         } else {
+            let cardFill: Color = {
+                if isCopyFlashing {
+                    return palette.ok.opacity(palette.isDark ? 0.22 : 0.16)
+                }
+                if isDirectScrubbing {
+                    return palette.accent.opacity(0.14)
+                }
+                if isInkBlooming {
+                    return palette.ok.opacity(palette.isDark ? 0.15 : 0.11)
+                }
+                if isLatestValid {
+                    return palette.bgSurface.opacity(palette.isDark ? 0.92 : 0.98)
+                }
+                return palette.bgActiveLine.opacity(0.32)
+            }()
+
+            let cardStroke: Color = {
+                if isCopyFlashing {
+                    return palette.ok.opacity(0.75)
+                }
+                if isDirectScrubbing {
+                    return palette.accent.opacity(0.55)
+                }
+                if isInkBlooming {
+                    return palette.ok.opacity(0.45)
+                }
+                if isLatestValid {
+                    return palette.borderSubtle.opacity(palette.isHighContrast ? 0.85 : 0.45)
+                }
+                return Color.clear
+            }()
+
             VStack(alignment: .leading, spacing: 5) {
                 if isEditing {
                     inlineEditorRow(baseFontSize: baseFontSize)
                 } else {
                     expressionAndPrimaryAnswerRow(baseFontSize: baseFontSize)
                     rightAlignedPreviewChipsRow
+                    smartErrorFixRow
                 }
 
                 if isScrubBarExpanded, let target = scrubTarget, !isEditing {
@@ -971,36 +1267,53 @@ private struct TapeRowCardView: View {
                         .transition(.opacity.combined(with: .move(edge: .top)))
                 }
 
-                if isPlotExpanded, let fnInfo = plottableFunction, !isEditing {
-                    InlinePlotCardView(
-                        store: store,
-                        preferences: preferences,
-                        haptics: haptics,
-                        palette: palette,
-                        info: fnInfo,
-                        revisionToken: store.bufferText,
-                        onCollapse: {
-                            withAnimation(.spring(duration: 0.24)) {
-                                isPlotExpanded = false
+                if isPlotExpanded, !isEditing {
+                    if let fnInfo = plottableFunction {
+                        InlinePlotCardView(
+                            store: store,
+                            preferences: preferences,
+                            haptics: haptics,
+                            palette: palette,
+                            info: fnInfo,
+                            revisionToken: store.bufferText,
+                            onCollapse: {
+                                withAnimation(.spring(duration: 0.24)) {
+                                    isPlotExpanded = false
+                                }
                             }
-                        }
-                    )
-                    .padding(.top, 4)
-                    .transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .top)))
+                        )
+                        .padding(.top, 4)
+                        .transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .top)))
+                    } else if canPlotData {
+                        InlineDataPlotCardView(
+                            entry: entry,
+                            palette: palette,
+                            fontChoice: preferences.fontChoice,
+                            haptics: haptics
+                        )
+                        .padding(.top, 4)
+                        .transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .top)))
+                    }
                 }
             }
-            .padding(.vertical, 7)
-            .padding(.horizontal, 10)
+            .padding(.vertical, isLatestValid ? 8 : 7)
+            .padding(.leading, isLatestValid ? 12 : 10)
+            .padding(.trailing, 10)
             .background(
                 RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .fill(isDirectScrubbing ? palette.accent.opacity(0.14) : palette.bgActiveLine.opacity(0.32))
+                    .fill(cardFill)
             )
+            .overlay(alignment: .leading) {
+                if isLatestValid {
+                    Rectangle()
+                        .fill(palette.accent.opacity(0.88))
+                        .frame(width: 2)
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .strokeBorder(
-                        isDirectScrubbing ? palette.accent.opacity(0.55) : Color.clear,
-                        lineWidth: 1
-                    )
+                    .strokeBorder(cardStroke, lineWidth: 1)
             )
         }
     }
@@ -1061,15 +1374,15 @@ private struct TapeRowCardView: View {
         .fixedSize(horizontal: singleLine, vertical: !singleLine)
         .contentShape(Rectangle())
         .onTapGesture {
-            if isDeleteRevealed {
-                closeDeleteReveal()
+            if isAnySwipeRevealed {
+                closeSwipeReveal()
             } else {
                 beginInlineEdit()
             }
         }
         .simultaneousGesture(
             directScrubGesture,
-            including: (scrubTarget != nil && !isDeleteRevealed) ? .all : .none
+            including: (scrubTarget != nil && !isAnySwipeRevealed) ? .all : .none
         )
     }
 
@@ -1117,7 +1430,7 @@ private struct TapeRowCardView: View {
 
     @ViewBuilder
     private var plotToggleButton: some View {
-        if plottableFunction != nil, entry.result?.ok == true {
+        if isPlottable {
             Button {
                 haptics.utilityTap()
                 withAnimation(.spring(duration: 0.26)) {
@@ -1140,7 +1453,7 @@ private struct TapeRowCardView: View {
                     .contentShape(Capsule())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(isPlotExpanded ? "Hide 2D Plot" : "Plot Function")
+            .accessibilityLabel(isPlotExpanded ? "Hide Plot" : (plottableFunction != nil ? "Plot Function" : "Plot Data"))
         }
     }
 
@@ -1148,15 +1461,21 @@ private struct TapeRowCardView: View {
     private func primaryResultView(baseFontSize: CGFloat, singleLine: Bool) -> some View {
         if let res = entry.result {
             if res.ok {
-                let dragPayload = res.copyAscii.isEmpty ? res.primary : res.copyAscii
+                let displayedPrimary = displayedPrimaryText(for: res)
+                let dragPayload = cleanPrimaryCopyPayload(for: res)
+                let answerFontSize = isLatestValid ? (baseFontSize + 3) : (baseFontSize + 1)
 
                 Button {
-                    if isDeleteRevealed {
-                        closeDeleteReveal()
+                    if isAnySwipeRevealed {
+                        closeSwipeReveal()
                         return
                     }
                     haptics.utilityTap()
-                    insertValueIntoInput(res.copyScalar.isEmpty ? res.copyAscii : res.copyScalar)
+                    if hasPolarSecondary && isPolarSwapped {
+                        insertValueIntoInput(displayedPrimary)
+                    } else {
+                        insertValueIntoInput(res.copyScalar.isEmpty ? res.copyAscii : res.copyScalar)
+                    }
                 } label: {
                     HStack(alignment: .firstTextBaseline, spacing: 5) {
                         Text("; =>")
@@ -1166,17 +1485,24 @@ private struct TapeRowCardView: View {
                                 weight: .regular,
                                 relativeTo: .footnote
                             )
-                            .foregroundStyle(palette.fgMuted)
+                            .foregroundStyle(palette.fgMuted.opacity(0.55))
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
-                        Text(res.primary)
+                        Text(displayedPrimary)
                             .scalkMonoFont(
                                 preferences.fontChoice,
-                                size: baseFontSize + 1,
+                                size: answerFontSize,
                                 weight: .bold,
                                 relativeTo: .body
                             )
+                            .monospacedDigit()
+                            .contentTransition(.numericText())
                             .foregroundStyle(palette.ok)
+                            .shadow(
+                                color: isInkBlooming ? palette.ok.opacity(0.42) : Color.clear,
+                                radius: isInkBlooming ? 4 : 0
+                            )
+                            .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: displayedPrimary)
                             .multilineTextAlignment(.trailing)
                             .lineLimit(singleLine ? 1 : nil)
                             .fixedSize(horizontal: singleLine, vertical: !singleLine)
@@ -1202,8 +1528,8 @@ private struct TapeRowCardView: View {
                     .fixedSize(horizontal: singleLine, vertical: !singleLine)
                     .contentShape(Rectangle())
                     .onTapGesture {
-                        if isDeleteRevealed {
-                            closeDeleteReveal()
+                        if isAnySwipeRevealed {
+                            closeSwipeReveal()
                         } else {
                             beginInlineEdit()
                         }
@@ -1241,7 +1567,7 @@ private struct TapeRowCardView: View {
                     HStack(spacing: 6) {
                         Spacer(minLength: 0)
                         ForEach(chips) { chip in
-                            previewChip(text: chip.label, tint: chip.tint, copyValue: chip.copyValue)
+                            previewChip(item: chip)
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .trailing)
@@ -1249,7 +1575,7 @@ private struct TapeRowCardView: View {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {
                             ForEach(chips) { chip in
-                                previewChip(text: chip.label, tint: chip.tint, copyValue: chip.copyValue)
+                                previewChip(item: chip)
                             }
                         }
                     }
@@ -1257,6 +1583,58 @@ private struct TapeRowCardView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .trailing)
             }
+        }
+    }
+
+    @ViewBuilder
+    private var smartErrorFixRow: some View {
+        if let res = entry.result, !res.ok,
+           let suggestion = store.smartFixSuggestion(for: entry.expression, error: res.error ?? "") {
+            HStack(spacing: 0) {
+                Spacer(minLength: 0)
+                Button {
+                    if isAnySwipeRevealed {
+                        closeSwipeReveal()
+                        return
+                    }
+                    haptics.equalsTap()
+                    store.updateEntryExpression(at: entry.id, newExpression: suggestion.fixed)
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "wand.and.stars")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(palette.accent)
+                        Text(suggestion.label)
+                            .scalkMonoFont(
+                                preferences.fontChoice,
+                                size: max(11, CGFloat(preferences.fontSize) - 4),
+                                weight: .semibold,
+                                relativeTo: .caption2
+                            )
+                            .foregroundStyle(palette.fgPrimary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(
+                        ZStack {
+                            Capsule().fill(palette.bgSurface)
+                            Capsule().fill(palette.accent.opacity(palette.isHighContrast ? 0.22 : 0.12))
+                        }
+                    )
+                    .overlay(
+                        Capsule().strokeBorder(
+                            palette.isHighContrast ? palette.borderControl : palette.accent.opacity(0.4),
+                            lineWidth: palette.isHighContrast ? 1.5 : 1
+                        )
+                    )
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Apply suggested fix \(suggestion.fixed)")
+            }
+            .padding(.top, 1)
         }
     }
 
@@ -1461,6 +1839,41 @@ private struct TapeRowCardView: View {
 
     // MARK: - Actions & Context Menu
 
+    private func triggerInkBloom() {
+        inkBloomTask?.cancel()
+        inkBloomTask = Task { @MainActor in
+            withAnimation(.easeOut(duration: 0.06)) {
+                isInkBlooming = true
+            }
+            try? await Task.sleep(for: .milliseconds(260))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.2)) {
+                isInkBlooming = false
+            }
+        }
+    }
+
+    private func triggerCopyFlash() {
+        copyFlashTask?.cancel()
+        copyFlashTask = Task { @MainActor in
+            withAnimation(.easeOut(duration: 0.08)) {
+                isCopyFlashing = true
+            }
+            try? await Task.sleep(for: .milliseconds(260))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.2)) {
+                isCopyFlashing = false
+            }
+        }
+    }
+
+    private func performSwipeCopy(payload: String, label: String) {
+        haptics.evalSuccess()
+        store.copyText(payload, label: label)
+        triggerCopyFlash()
+        closeSwipeReveal()
+    }
+
     private func beginInlineEdit() {
         haptics.utilityTap()
         editDraft = entry.expression
@@ -1484,10 +1897,11 @@ private struct TapeRowCardView: View {
         store.inputText = entry.expression
     }
 
-    private func closeDeleteReveal() {
-        withAnimation(.spring(duration: 0.2)) {
+    private func closeSwipeReveal() {
+        withAnimation(.spring(duration: 0.22)) {
             swipeOffsetX = 0
             isDeleteRevealed = false
+            isCopyRevealed = false
         }
     }
 
@@ -1506,7 +1920,104 @@ private struct TapeRowCardView: View {
         withAnimation(.easeOut(duration: 0.2)) {
             swipeOffsetX = 0
             isDeleteRevealed = false
+            isCopyRevealed = false
             store.deleteEntry(id: entry.id)
+        }
+    }
+
+    private func isMatrixResult(_ res: ScalkEvalResult) -> Bool {
+        res.typeName.lowercased().contains("mat")
+            || res.primary.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("[[")
+    }
+
+    private func assignedVariableName(from expression: String) -> String? {
+        let trimmed = expression.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.hasPrefix("("), let eqIdx = trimmed.firstIndex(of: "=") else { return nil }
+        let next = trimmed.index(after: eqIdx)
+        if next < trimmed.endIndex && trimmed[next] == "=" { return nil }
+        let lhs = trimmed[..<eqIdx].trimmingCharacters(in: .whitespaces)
+        guard !lhs.isEmpty, !lhs.contains("("), !lhs.contains(" "),
+              let first = lhs.first, first.isLetter || first == "_"
+        else { return nil }
+        return lhs
+    }
+
+    private func matrixOperandExpression(for res: ScalkEvalResult) -> String {
+        if let varName = assignedVariableName(from: entry.expression) {
+            return varName
+        }
+        if isLatestValid {
+            return "ans"
+        }
+        let ascii = res.copyAscii.trimmingCharacters(in: .whitespacesAndNewlines)
+        return ascii.isEmpty ? res.primary : ascii
+    }
+
+    private func extractedQuantityParts(from res: ScalkEvalResult) -> (magnitude: String, unit: String)? {
+        let isExplicitQuantity = res.typeName.lowercased().contains("quant")
+        let source = !res.copyAscii.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? res.copyAscii.trimmingCharacters(in: .whitespacesAndNewlines)
+            : res.primary.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !source.isEmpty,
+              !source.hasPrefix("#<fn"),
+              !source.hasPrefix("["),
+              !source.contains("\n")
+        else {
+            return nil
+        }
+        guard let spaceIdx = source.firstIndex(where: { $0.isWhitespace }) else {
+            return nil
+        }
+        let head = String(source[..<spaceIdx]).trimmingCharacters(in: .whitespaces)
+        var tail = String(source[spaceIdx...]).trimmingCharacters(in: .whitespaces)
+        guard !head.isEmpty, !tail.isEmpty else { return nil }
+
+        // Reject complex (`3 + 4i`), uncertainty (`50 ± 1.41`), phasors (`5 ∠ 53°`), or algebraic forms
+        let disallowedTailStarts: Set<Character> = ["+", "-", "−", "±", "∠", "=", "*", "("]
+        if let firstTail = tail.first, disallowedTailStarts.contains(firstTail) {
+            return nil
+        }
+        if tail.contains("=") || tail.contains("∠") || tail.contains("±") {
+            return nil
+        }
+        if !isExplicitQuantity {
+            // Verify head is numeric or rational and tail contains a unit letter/symbol
+            let normalizedHead = head.replacingOccurrences(of: "−", with: "-")
+            let headIsNumeric: Bool = {
+                if Double(normalizedHead) != nil { return true }
+                let parts = normalizedHead.split(separator: "/", maxSplits: 1)
+                return parts.count == 2 && Double(parts[0]) != nil && Double(parts[1]) != nil
+            }()
+            guard headIsNumeric, tail.contains(where: { $0.isLetter || $0 == "°" || $0 == "Ω" }) else {
+                return nil
+            }
+        }
+
+        tail = tail
+            .replacingOccurrences(of: "°F", with: "degF")
+            .replacingOccurrences(of: "°C", with: "degC")
+            .replacingOccurrences(of: "°R", with: "degR")
+            .replacingOccurrences(of: "Ω", with: "Ohm")
+
+        let scalar = res.copyScalar.trimmingCharacters(in: .whitespacesAndNewlines)
+        let magnitude = scalar.isEmpty ? head : scalar
+        return (magnitude: magnitude, unit: tail)
+    }
+
+    private func evaluateMatrixOperation(_ op: String, res: ScalkEvalResult) {
+        haptics.equalsTap()
+        let operand = matrixOperandExpression(for: res)
+        store.evaluateExpression("\(op)(\(operand))")
+    }
+
+    private func evaluateReduceToSI(res: ScalkEvalResult, qty: (magnitude: String, unit: String)) {
+        haptics.equalsTap()
+        if let varName = assignedVariableName(from: entry.expression) {
+            store.evaluateExpression("si(\(varName))")
+        } else if isLatestValid {
+            store.evaluateExpression("si(ans)")
+        } else {
+            store.evaluateExpression("(si (u \(qty.magnitude) \(qty.unit)))")
         }
     }
 
@@ -1514,7 +2025,7 @@ private struct TapeRowCardView: View {
     private func resultContextMenu(res: ScalkEvalResult) -> some View {
         Button {
             haptics.evalSuccess()
-            store.copyText(res.primary, label: "Copied result")
+            store.copyText(displayedPrimaryText(for: res), label: "Copied result")
         } label: {
             Label("Copy Result", systemImage: "doc.on.doc")
         }
@@ -1534,6 +2045,17 @@ private struct TapeRowCardView: View {
                 Label("Copy Scalar (\(res.copyScalar))", systemImage: "number")
             }
         }
+        if !res.primary.hasPrefix("#<fn ") {
+            Button {
+                if store.bindEntryAsVariable(entryID: entry.id) != nil {
+                    haptics.evalSuccess()
+                } else {
+                    haptics.evalError()
+                }
+            } label: {
+                Label("Store as Variable", systemImage: "x.squareroot")
+            }
+        }
         if store.isLiveActivitySupported && preferences.dynamicIslandMode != .off {
             Button {
                 haptics.selectionChanged()
@@ -1543,6 +2065,56 @@ private struct TapeRowCardView: View {
                     store.isLiveActivityPinned ? "Dismiss Dynamic Island" : "Pin to Dynamic Island",
                     systemImage: store.isLiveActivityPinned ? "pin.slash" : "pin"
                 )
+            }
+        }
+
+        // Type-aware Matrix Operations submenu
+        if isMatrixResult(res) {
+            Divider()
+            Menu {
+                Button {
+                    evaluateMatrixOperation("det", res: res)
+                } label: {
+                    Label("Determinant (det)", systemImage: "number.square")
+                }
+                Button {
+                    evaluateMatrixOperation("inv", res: res)
+                } label: {
+                    Label("Inverse (inv)", systemImage: "arrow.uturn.left.square")
+                }
+                Button {
+                    evaluateMatrixOperation("rref", res: res)
+                } label: {
+                    Label("Row Reduced (rref)", systemImage: "line.3.horizontal.decrease")
+                }
+                Button {
+                    evaluateMatrixOperation("eig", res: res)
+                } label: {
+                    Label("Eigenvalues (eig)", systemImage: "function")
+                }
+                Button {
+                    evaluateMatrixOperation("svd", res: res)
+                } label: {
+                    Label("Singular Values (svd)", systemImage: "square.split.2x2")
+                }
+            } label: {
+                Label("Matrix Operations", systemImage: "square.grid.3x3")
+            }
+        }
+
+        // Type-aware Quantity actions
+        if let qty = extractedQuantityParts(from: res) {
+            Divider()
+            Button {
+                haptics.utilityTap()
+                onOpenConverterWith(qty.magnitude, qty.unit)
+            } label: {
+                Label("Convert in cv…", systemImage: "arrow.left.arrow.right")
+            }
+            Button {
+                evaluateReduceToSI(res: res, qty: qty)
+            } label: {
+                Label("Reduce to SI", systemImage: "ruler")
             }
         }
 
@@ -1568,14 +2140,17 @@ private struct TapeRowCardView: View {
                 Label(isScrubBarExpanded ? "Hide Scrub Slider" : "Scrub Value", systemImage: "slider.horizontal.3")
             }
         }
-        if plottableFunction != nil {
+        if isPlottable {
             Button {
                 haptics.utilityTap()
                 withAnimation(.spring(duration: 0.24)) {
                     isPlotExpanded.toggle()
                 }
             } label: {
-                Label(isPlotExpanded ? "Hide 2D Plot" : "Plot Function", systemImage: "chart.xyaxis.line")
+                Label(
+                    isPlotExpanded ? "Hide Plot" : (plottableFunction != nil ? "Plot Function" : "Plot Data"),
+                    systemImage: "chart.xyaxis.line"
+                )
             }
         }
 
@@ -1618,12 +2193,18 @@ private struct TapeRowCardView: View {
         if preferences.showDecimalPreview, let secondary = res.secondary, !secondary.isEmpty {
             let cleaned = stripChipPrefix(secondary)
             if !isRadixLiteral(cleaned) {
+                let isPolar = secondary.contains("∠")
+                let chipLabel = (isPolar && isPolarSwapped)
+                    ? res.primary
+                    : formatSecondaryChip(secondary, isExact: res.secondaryIsExact)
+                let chipCopy = (isPolar && isPolarSwapped) ? res.primary : cleaned
                 items.append(
                     PreviewChipItem(
-                        id: "sec-\(cleaned)",
-                        label: formatSecondaryChip(secondary, isExact: res.secondaryIsExact),
-                        copyValue: cleaned,
-                        tint: res.secondaryIsExact ? palette.tokUnit : palette.accent
+                        id: "sec-\(isPolar ? "polar" : cleaned)",
+                        label: chipLabel,
+                        copyValue: chipCopy,
+                        tint: res.secondaryIsExact ? palette.tokUnit : palette.accent,
+                        isPolarSwapChip: isPolar
                     )
                 )
             }
@@ -1641,7 +2222,8 @@ private struct TapeRowCardView: View {
                         id: "hex-\(hex)",
                         label: hex,
                         copyValue: hex,
-                        tint: palette.tokUnit
+                        tint: palette.tokUnit,
+                        isPolarSwapChip: false
                     )
                 )
             }
@@ -1653,7 +2235,8 @@ private struct TapeRowCardView: View {
                         id: "oct-\(oct)",
                         label: oct,
                         copyValue: oct,
-                        tint: palette.accent
+                        tint: palette.accent,
+                        isPolarSwapChip: false
                     )
                 )
             }
@@ -1665,7 +2248,8 @@ private struct TapeRowCardView: View {
                         id: "bin-\(bin)",
                         label: bin,
                         copyValue: bin,
-                        tint: palette.tokKeyword
+                        tint: palette.tokKeyword,
+                        isPolarSwapChip: false
                     )
                 )
             }
@@ -1680,7 +2264,8 @@ private struct TapeRowCardView: View {
                         id: "ter-\(cleaned)",
                         label: cleaned,
                         copyValue: cleaned,
-                        tint: palette.fgMuted
+                        tint: palette.fgMuted,
+                        isPolarSwapChip: false
                     )
                 )
             }
@@ -1689,53 +2274,78 @@ private struct TapeRowCardView: View {
         return items
     }
 
-    private func previewChip(text: String, tint: Color, copyValue: String) -> some View {
+    private func previewChip(item: PreviewChipItem) -> some View {
         Button {
-            if isDeleteRevealed {
-                closeDeleteReveal()
+            if isAnySwipeRevealed {
+                closeSwipeReveal()
                 return
             }
-            haptics.evalSuccess()
-            store.copyText(copyValue, label: "Copied \(copyValue)")
+            if item.isPolarSwapChip {
+                haptics.selectionChanged()
+                withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) {
+                    isPolarSwapped.toggle()
+                }
+            } else {
+                haptics.evalSuccess()
+                store.copyText(item.copyValue, label: "Copied \(item.copyValue)")
+            }
         } label: {
-            Text(text)
-                .scalkMonoFont(
-                    preferences.fontChoice,
-                    size: max(11, CGFloat(preferences.fontSize) - 4),
-                    weight: .medium,
-                    relativeTo: .caption2
-                )
-                .foregroundStyle(palette.fgPrimary)
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 4)
-                .background(
-                    ZStack {
-                        Capsule().fill(palette.bgSurface)
-                        Capsule().fill(tint.opacity(palette.isHighContrast ? 0.22 : 0.12))
-                    }
-                )
-                .overlay(
-                    Capsule().strokeBorder(
-                        palette.isHighContrast ? palette.borderControl : tint.opacity(0.35),
-                        lineWidth: palette.isHighContrast ? 1.5 : 1
+            HStack(spacing: 4) {
+                if item.isPolarSwapChip {
+                    Image(systemName: "arrow.left.arrow.right")
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .foregroundStyle(item.tint)
+                }
+                Text(item.label)
+                    .scalkMonoFont(
+                        preferences.fontChoice,
+                        size: max(11, CGFloat(preferences.fontSize) - 4),
+                        weight: .medium,
+                        relativeTo: .caption2
                     )
+                    .foregroundStyle(palette.fgPrimary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .background(
+                ZStack {
+                    Capsule().fill(palette.bgSurface)
+                    Capsule().fill(item.tint.opacity(palette.isHighContrast ? 0.22 : 0.12))
+                }
+            )
+            .overlay(
+                Capsule().strokeBorder(
+                    palette.isHighContrast ? palette.borderControl : item.tint.opacity(0.35),
+                    lineWidth: palette.isHighContrast ? 1.5 : 1
                 )
-                .contentShape(Capsule())
+            )
+            .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .draggable(copyValue)
+        .accessibilityLabel(item.isPolarSwapChip ? "Swap polar and rectangular display, \(item.label)" : item.label)
+        .draggable(item.copyValue)
         .contextMenu {
+            if item.isPolarSwapChip {
+                Button {
+                    haptics.selectionChanged()
+                    withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) {
+                        isPolarSwapped.toggle()
+                    }
+                } label: {
+                    Label(isPolarSwapped ? "Show Rectangular Primary" : "Show Polar Primary", systemImage: "arrow.left.arrow.right")
+                }
+            }
             Button {
                 haptics.evalSuccess()
-                store.copyText(copyValue, label: "Copied \(copyValue)")
+                store.copyText(item.copyValue, label: "Copied \(item.copyValue)")
             } label: {
-                Label("Copy \(copyValue)", systemImage: "doc.on.doc")
+                Label("Copy \(item.copyValue)", systemImage: "doc.on.doc")
             }
             Button {
                 haptics.utilityTap()
-                insertValueIntoInput(copyValue)
+                insertValueIntoInput(item.copyValue)
             } label: {
                 Label("Insert into Input", systemImage: "plus.circle")
             }

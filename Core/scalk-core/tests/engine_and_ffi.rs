@@ -2,9 +2,9 @@ use std::ffi::{CStr, CString};
 
 use scalk_core::engine::eval::Engine;
 use scalk_core::ffi::{
-    scalk_catalog_json, scalk_engine_configure, scalk_engine_free, scalk_engine_new,
-    scalk_engine_reset, scalk_eval_buffer_json, scalk_eval_json, scalk_eval_preview_json,
-    scalk_export_csv, scalk_export_markdown, scalk_export_session_json,
+    scalk_analyze_fn_json, scalk_catalog_json, scalk_engine_configure, scalk_engine_free,
+    scalk_engine_new, scalk_engine_reset, scalk_eval_buffer_json, scalk_eval_json,
+    scalk_eval_preview_json, scalk_export_csv, scalk_export_markdown, scalk_export_session_json,
     scalk_list_user_bindings_json, scalk_sample_fn_f64, scalk_string_free, scalk_toggle_comment,
 };
 use serde_json::Value;
@@ -105,6 +105,36 @@ impl TestEngine {
         };
         buf.truncate(written);
         buf
+    }
+
+    fn analyze_fn(
+        &self,
+        expr: &str,
+        var_name: &str,
+        x_min: f64,
+        x_max: f64,
+        sample_count: usize,
+    ) -> Value {
+        let c_expr = CString::new(expr).unwrap();
+        let c_var = CString::new(var_name).unwrap();
+        // SAFETY: `self.0`, `c_expr`, and `c_var` are valid for this call; returned string freed below.
+        let raw = unsafe {
+            scalk_analyze_fn_json(
+                self.0,
+                c_expr.as_ptr(),
+                c_var.as_ptr(),
+                x_min,
+                x_max,
+                sample_count,
+            )
+        };
+        assert!(!raw.is_null());
+        // SAFETY: `raw` is a valid NUL-terminated UTF-8 string returned by `scalk_analyze_fn_json`.
+        let s = unsafe { CStr::from_ptr(raw) }.to_str().unwrap().to_string();
+        // SAFETY: freed once.
+        unsafe { scalk_string_free(raw) };
+        serde_json::from_str(&s)
+            .unwrap_or_else(|e| panic!("invalid JSON from analyze_fn({expr}): {e}: {s}"))
     }
 
     fn eval_buffer(&self, buf: &str) -> Value {
@@ -876,4 +906,291 @@ fn cas_v2_simplify_expand_integrate_solve_linear_and_rk45_precision() {
         ode_e.starts_with("2.718281828459045235"),
         "RK45 high-precision e expected >18 digits, got {ode_e}"
     );
+}
+
+#[test]
+fn v3_inline_units_si_suffixes_arrows_and_eng_mode() {
+    let eng = TestEngine::new();
+
+    // Natural inline unit-attached literals
+    assert_eq!(eng.eval_ok_primary("5ft"), "5 ft");
+    assert_eq!(eng.eval_ok_primary("120V"), "120 V");
+    assert_eq!(eng.eval_ok_primary("4.7kOhm"), "4.7 kΩ");
+    assert_eq!(eng.eval_ok_primary("4.7kΩ"), "4.7 kΩ");
+    assert_eq!(eng.eval_ok_primary("100nF"), "100 nF");
+    assert_eq!(eng.eval_ok_primary("25m/s"), "25 m/s");
+    assert_eq!(eng.eval_ok_primary("60mph"), "60 mph");
+    assert_eq!(eng.eval_ok_primary("9.8m/s^2"), "9.8 m/s²");
+    assert_eq!(eng.eval_ok_primary("10m^2"), "10 m²");
+    assert_eq!(eng.eval_ok_primary("212°F"), "212 °F");
+    assert_eq!(eng.eval_ok_primary("sin(90°)"), "1");
+
+    // Inline conversion arrows (`->` and `→`)
+    let len_cm = eng.eval("5ft + 18in -> cm");
+    assert_eq!(len_cm["ok"], Value::Bool(true));
+    let len_str = format!("{} {}", len_cm["primary"], len_cm["secondary"]);
+    assert!(len_str.contains("198.12") && len_str.contains("cm"), "5ft + 18in -> cm got {len_cm}");
+
+    let pwr_kw = eng.eval("120V * 12.5A -> kW");
+    assert_eq!(pwr_kw["ok"], Value::Bool(true));
+    let pwr_str = format!("{} {}", pwr_kw["primary"], pwr_kw["secondary"]);
+    assert!(pwr_str.contains("1.5") && pwr_str.contains("kW"), "120V * 12.5A -> kW got {pwr_kw}");
+
+    let vel = eng.eval("60mph -> m/s");
+    assert_eq!(vel["ok"], Value::Bool(true));
+    let vel_str = format!("{} {}", vel["primary"], vel["secondary"]);
+    assert!(vel_str.contains("26.8224") && vel_str.contains("m/s"), "60mph -> m/s got {vel}");
+
+    assert_eq!(eng.eval_ok_primary("212°F -> °C"), "100 °C");
+    assert_eq!(eng.eval_ok_primary("5ft → in"), "60 in");
+    // Spaced `<num> <unit>` literals (e.g. from sanitized paste)
+    assert_eq!(eng.eval_ok_primary("-40 degF"), "-40 °F");
+    assert_eq!(eng.eval_ok_primary("-40 degF -> degC"), "-40 °C");
+    assert_eq!(eng.eval_ok_primary("24000 BTU/h"), "24000 BTU/h");
+
+    // Unambiguous bare EE SI suffixes
+    assert!(eng.eval_ok_primary("4.7k").starts_with("4700"));
+    assert!(eng.eval_ok_primary("22u").contains("2.2e-5") || eng.eval_ok_primary("22u").contains("0.000022"));
+    assert!(eng.eval_ok_primary("100n").contains("1e-7"));
+    assert_eq!(eng.eval_ok_primary("10M"), "10000000");
+    assert!(eng.eval_ok_primary("100p").contains("1e-10"));
+    let fc = eng.eval_ok_primary("1 / (2 * pi * 4.7k * 100n)");
+    assert!(fc.starts_with("338.6275"), "RC cutoff got {fc}");
+
+    // User variables shadow units & SI suffixes cleanly
+    eng.eval_ok_primary("k = 5");
+    assert_eq!(eng.eval_ok_primary("4k"), "20");
+    eng.eval_ok_primary("m = 3");
+    assert_eq!(eng.eval_ok_primary("10m^2"), "90");
+    eng.reset();
+
+    // Backward compatibility checks
+    assert_eq!(eng.eval_ok_primary("0x1e"), "30");
+    assert!(eng.eval_ok_primary("1e-6").contains("1e-6"));
+    assert_eq!(eng.eval_ok_primary("* 5 6"), "30");
+    assert!(eng.eval_ok_primary("2pi").starts_with("6.2831853"));
+    assert_eq!(eng.eval_ok_primary("2(3+4)"), "14");
+
+    // Global Engineering mode (`format_mode == 3`) auto-scales SI quantities to clean SI prefixes
+    eng.configure(true, false, 12, 3, true);
+    assert_eq!(eng.eval_ok_primary("(u 250e-6 s)"), "250 μs");
+    assert_eq!(eng.eval_ok_primary("(u 4700 Ohm)"), "4.7 kΩ");
+    assert_eq!(eng.eval_ok_primary("120V * 12.5A"), "1.5 kW");
+    assert_eq!(eng.eval_ok_primary("(u 0.005 kg)"), "5 g");
+    // Offset temperatures keep their display unit
+    assert_eq!(eng.eval_ok_primary("212°F -> °C"), "100 °C");
+}
+
+#[test]
+fn v3_unified_equation_solver() {
+    let eng = TestEngine::new();
+
+    // Linear exact equations (spaced and compact)
+    assert_eq!(eng.eval_ok_primary("solve(2*x + 5 = 13, x)"), "4");
+    assert_eq!(eng.eval_ok_primary("solve(2x+5=13, x)"), "4");
+    assert_eq!(eng.eval_ok_primary("solve(2*x + 5 = 12, x)"), "7/2");
+
+    // Quadratic exact real & complex roots
+    assert_eq!(eng.eval_ok_primary("solve(x^2 - 5*x + 6 = 0, x)"), "[2 3]");
+    assert_eq!(eng.eval_ok_primary("solve(x^2 + 1 = 0, x)"), "[-i i]");
+    // Quadratic with bracket filters to bracketed root
+    assert_eq!(eng.eval_ok_primary("solve(x^2 - 5*x + 6 = 0, x, [2.5 5])"), "3");
+
+    // Rational EE equation: 1 / (2*pi*10000*C) = 1000 -> C ≈ 1.59154943e-8
+    let cap = eng.eval_ok_primary("solve(1/(2*pi*10000*C) = 1000, C)");
+    assert!(cap.starts_with("1.5915494309"), "RC solve got {cap}");
+
+    // Rational EE equation WITH inline units!
+    eng.configure(true, false, 6, 3, true);
+    let cap_u = eng.eval_ok_primary("solve(1/(2*pi*10kHz*C) = 1kOhm, C)");
+    assert!(cap_u.starts_with("15.9155") && cap_u.contains("nF"), "unit RC solve got {cap_u}");
+    eng.configure(true, false, 15, 0, true);
+
+    // Transcendental nonlinear equation (auto-bracketed and explicitly bracketed)
+    let dottie = eng.eval_ok_primary("solve(cos(x) = x, x)");
+    assert!(dottie.starts_with("0.739085133215"), "cos(x)=x got {dottie}");
+    let dottie_b = eng.eval_ok_primary("solve(cos(x) = x, x, [0 1])");
+    assert!(dottie_b.starts_with("0.739085133215"), "cos(x)=x bracketed got {dottie_b}");
+
+    // `=` inside `solve(...)` must NOT mutate session variables!
+    eng.eval_ok_primary("x = 99");
+    assert_eq!(eng.eval_ok_primary("solve(2*x + 5 = 13, x)"), "4");
+    assert_eq!(eng.eval_ok_primary("x"), "99");
+
+    // Matrix linear system `(solve A b)` remains 100% intact
+    assert_eq!(eng.eval_ok_primary("(solve [[2 1] [1 3]] [5 10])"), "[1 3]");
+    eng.eval_ok_primary("A = [[2 1] [1 3]]");
+    eng.eval_ok_primary("b = [5 10]");
+    assert_eq!(eng.eval_ok_primary("(solve A b)"), "[1 3]");
+}
+
+#[test]
+fn v3_phasors_and_uncertainty_percent_chip() {
+    let eng = TestEngine::new();
+
+    // Phasors with explicit `°` work regardless of rad/deg mode
+    let p0 = eng.eval("120∠0°");
+    assert_eq!(p0["ok"], Value::Bool(true));
+    assert_eq!(p0["type"], "complex");
+    assert!(p0["primary"].as_str().unwrap().starts_with("120.0+0.0i"), "120∠0° got {p0}");
+
+    let p60 = eng.eval("10@60°");
+    assert_eq!(p60["ok"], Value::Bool(true));
+    let p60_prim = p60["primary"].as_str().unwrap();
+    assert!(p60_prim.starts_with("5.0+8.660254"), "10@60° got {p60}");
+
+    let p90 = eng.eval("10∠90°");
+    assert_eq!(p90["primary"], "10.0i");
+
+    // Phasor division: 120∠0° / (4+3i) = 19.2 - 14.4i (mag 24, angle -36.8699°)
+    eng.configure(true, true, 12, 0, true);
+    let div = eng.eval("120∠0° / (4+3i)");
+    assert_eq!(div["ok"], Value::Bool(true));
+    assert_eq!(div["primary"], "19.2-14.4i");
+    let div_sec = div["secondary"].as_str().unwrap_or("");
+    assert!(div_sec.contains("24") && div_sec.contains("-36.869898°"), "phasor div sec got {div}");
+
+    // Bare phasor angle honors `deg_mode`
+    let bare_deg = eng.eval("10∠60");
+    assert!(bare_deg["primary"].as_str().unwrap().starts_with("5.0+8.660254"), "deg mode 10∠60 got {bare_deg}");
+    // Explicit `rad` overrides `deg_mode`
+    let exp_rad = eng.eval("10∠0rad");
+    assert!(exp_rad["primary"].as_str().unwrap().starts_with("10.0+0.0i"), "10∠0rad got {exp_rad}");
+
+    // GUM uncertainty automatic relative-error `%` secondary chip
+    let u5 = eng.eval("(+- 10 0.5)");
+    assert_eq!(u5["ok"], Value::Bool(true));
+    assert_eq!(u5["secondary"], "±5%");
+
+    let u283 = eng.eval("(+- 10 0.2) * (+- 10 0.2)");
+    assert_eq!(u283["ok"], Value::Bool(true));
+    assert_eq!(u283["secondary"], "±2.83%");
+
+    // Zero central value suppresses relative `%` chip
+    let u0 = eng.eval("(+- 0 0.5)");
+    assert_eq!(u0["ok"], Value::Bool(true));
+    assert!(u0["secondary"].is_null(), "val=0 uncertainty should have null secondary, got {u0}");
+
+    // Unit-bearing uncertainty keeps clean `±5%` without appending unit
+    let u_qty = eng.eval("(+- (u 10 V) (u 0.5 V))");
+    assert_eq!(u_qty["ok"], Value::Bool(true));
+    assert_eq!(u_qty["secondary"], "±5%");
+}
+
+#[test]
+fn v3_compound_durations_and_gregorian_dates() {
+    let eng = TestEngine::new();
+
+    // Compound duration literals + automatic `Hh Mm Ss` secondary chip
+    let d1 = eng.eval("2h30m");
+    assert_eq!(d1["ok"], Value::Bool(true));
+    assert_eq!(d1["primary"], "150 min");
+    assert_eq!(d1["secondary"], "2h 30m");
+
+    let d2 = eng.eval("1h15m30s");
+    assert_eq!(d2["ok"], Value::Bool(true));
+    assert_eq!(d2["primary"], "4530 s");
+    assert_eq!(d2["secondary"], "1h 15m 30s");
+
+    let d3 = eng.eval("2h30m + 45m");
+    assert_eq!(d3["ok"], Value::Bool(true));
+    assert_eq!(d3["primary"], "195 min");
+    assert_eq!(d3["secondary"], "3h 15m");
+
+    let d4 = eng.eval("2h35m + 1h45m + 50m");
+    assert_eq!(d4["ok"], Value::Bool(true));
+    assert_eq!(d4["primary"], "310 min");
+    assert_eq!(d4["secondary"], "5h 10m");
+
+    // Inline `45m -> s` converts as minutes while `5m -> ft` stays meters and explicit `(u 45 m)` errors with Time!
+    assert_eq!(eng.eval_ok_primary("45m -> s"), "2700 s");
+    let m_ft = eng.eval("5m -> ft");
+    assert_eq!(m_ft["ok"], Value::Bool(true));
+    assert!(format!("{} {}", m_ft["primary"], m_ft["secondary"]).contains("16.404199"));
+    assert_eq!(eng.eval("(+ (u 2 h) (u 45 m))")["ok"], Value::Bool(false));
+
+    // Exact Gregorian calendar date literals & arithmetic
+    let dt = eng.eval("@2026-05-01");
+    assert_eq!(dt["ok"], Value::Bool(true));
+    assert_eq!(dt["type"], "date");
+    assert_eq!(dt["primary"], "2026-05-01");
+    assert_eq!(dt["secondary"], "Fri, May 1, 2026");
+
+    assert_eq!(eng.eval_ok_primary("@2026-05-01 + 90d"), "2026-07-30");
+    assert_eq!(eng.eval_ok_primary("@2026-05-01 - 2wk"), "2026-04-17");
+    assert_eq!(eng.eval_ok_primary("date-diff(@2026-01-01, @2026-12-31)"), "364 day");
+    assert_eq!(eng.eval_ok_primary("date-diff(@2026-01-01, @2026-01-31)"), "30 day");
+    assert_eq!(eng.eval_ok_primary("@2026-12-31 - @2026-01-01"), "364 day");
+
+    // Leap year validation
+    assert_eq!(eng.eval_ok_primary("@2024-02-29 + 1d"), "2024-03-01");
+    assert_eq!(eng.eval("@2026-02-29")["ok"], Value::Bool(false));
+
+    // `today` and `(today)` both return valid Gregorian date
+    let t1 = eng.eval("today");
+    let t2 = eng.eval("(today)");
+    assert_eq!(t1["ok"], Value::Bool(true));
+    assert_eq!(t1["type"], "date");
+    assert_eq!(t1["primary"], t2["primary"]);
+    assert_eq!(eng.eval_ok_primary("(date? today)"), "#t");
+}
+
+#[test]
+fn v3_ffi_analyze_fn_json() {
+    let eng = TestEngine::new();
+
+    // Parabola `x^2 - 4` on [-5, 5]
+    let a = eng.analyze_fn("x^2 - 4", "x", -5.0, 5.0, 60);
+    assert_eq!(a["ok"], Value::Bool(true));
+    let roots = a["roots"].as_array().unwrap();
+    assert_eq!(roots.len(), 2, "expected 2 roots for x^2 - 4, got {roots:?}");
+    assert!((roots[0]["x"].as_f64().unwrap() + 2.0).abs() < 1e-6);
+    assert!((roots[1]["x"].as_f64().unwrap() - 2.0).abs() < 1e-6);
+
+    let extrema = a["extrema"].as_array().unwrap();
+    assert_eq!(extrema.len(), 1, "expected 1 min for x^2 - 4, got {extrema:?}");
+    assert_eq!(extrema[0]["kind"], "min");
+    assert!(extrema[0]["x"].as_f64().unwrap().abs() < 1e-5);
+    assert!((extrema[0]["y"].as_f64().unwrap() + 4.0).abs() < 1e-5);
+
+    assert!((a["y_intercept"].as_f64().unwrap() + 4.0).abs() < 1e-9);
+    // int_{-5}^{5} (x^2 - 4) dx = 130/3 = 43.33333333...
+    assert!((a["integral"].as_f64().unwrap() - 130.0 / 3.0).abs() < 1e-5);
+
+    let derivs = a["deriv_samples"].as_array().unwrap();
+    assert_eq!(derivs.len(), 60);
+    // Derivative at x = -5 is -10, at x = 5 is +10
+    assert!((derivs[0]["y"].as_f64().unwrap() + 10.0).abs() < 1e-4);
+    assert!((derivs[59]["y"].as_f64().unwrap() - 10.0).abs() < 1e-4);
+
+    // `sin(x)` on [0, pi]: max at pi/2, integral = 2.0, y_intercept = 0.0
+    let s = eng.analyze_fn("sin", "x", 0.0, std::f64::consts::PI, 50);
+    assert_eq!(s["ok"], Value::Bool(true));
+    let s_ext = s["extrema"].as_array().unwrap();
+    assert_eq!(s_ext.len(), 1);
+    assert_eq!(s_ext[0]["kind"], "max");
+    assert!((s_ext[0]["x"].as_f64().unwrap() - std::f64::consts::FRAC_PI_2).abs() < 1e-5);
+    assert!((s_ext[0]["y"].as_f64().unwrap() - 1.0).abs() < 1e-5);
+    assert!((s["integral"].as_f64().unwrap() - 2.0).abs() < 1e-5);
+    assert!(s["y_intercept"].as_f64().unwrap().abs() < 1e-9);
+
+    // Pole safety: `1/x` on [-2, 2] must NOT report false root at 0 and must yield null integral
+    let inv = eng.analyze_fn("1 / x", "x", -2.0, 2.0, 41);
+    assert_eq!(inv["ok"], Value::Bool(true));
+    assert!(inv["roots"].as_array().unwrap().is_empty(), "1/x should have no roots, got {inv}");
+    assert!(inv["y_intercept"].is_null());
+    assert!(inv["integral"].is_null());
+
+    // Invalid bounds & null pointer safety
+    let bad = eng.analyze_fn("x", "x", 5.0, 1.0, 10);
+    assert_eq!(bad["ok"], Value::Bool(false));
+
+    // SAFETY: null pointers are explicitly guarded in `scalk_analyze_fn_json`.
+    unsafe {
+        let p = scalk_analyze_fn_json(std::ptr::null_mut(), std::ptr::null(), std::ptr::null(), 0.0, 1.0, 10);
+        assert!(!p.is_null());
+        let pv: Value = serde_json::from_str(CStr::from_ptr(p).to_str().unwrap()).unwrap();
+        assert_eq!(pv["ok"], Value::Bool(false));
+        scalk_string_free(p);
+    }
 }

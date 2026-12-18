@@ -29,7 +29,12 @@ struct ScalkQuickProvider: TimelineProvider {
 
 struct ScalkQuickWidgetView: View {
     @Environment(\.widgetFamily) private var family
+    @Environment(\.widgetRenderingMode) private var renderingMode
     let entry: ScalkQuickEntry
+
+    private var isFullColor: Bool {
+        renderingMode == .fullColor
+    }
 
     private var bgColor: Color {
         Color.scalkHex(entry.snapshot.themeBgHex, fallback: Color(red: 0.086, green: 0.086, blue: 0.118))
@@ -43,6 +48,14 @@ struct ScalkQuickWidgetView: View {
         entry.snapshot.isError
             ? Color.scalkHex("#F7768E", fallback: .red)
             : Color.scalkHex(entry.snapshot.outputAccentHex, fallback: .green)
+    }
+
+    private var resolvedFgColor: Color {
+        isFullColor ? fgColor : Color.primary
+    }
+
+    private var resolvedAccentColor: Color {
+        isFullColor ? accentColor : Color.primary
     }
 
     /// Suppresses legacy `"= 0x..."` / `"≈ 0b..."` prefixed radix leaks from stale snapshots
@@ -87,39 +100,47 @@ struct ScalkQuickWidgetView: View {
             HStack(spacing: 4) {
                 Text("λ")
                     .font(.system(.subheadline, design: .monospaced).weight(.bold))
-                    .foregroundStyle(accentColor)
+                    .foregroundStyle(resolvedAccentColor)
+                    .widgetAccentable()
                 Text("scalk")
                     .font(.system(.caption, design: .monospaced).weight(.semibold))
-                    .foregroundStyle(fgColor.opacity(0.8))
+                    .foregroundStyle(resolvedFgColor.opacity(0.8))
                 Spacer(minLength: 0)
                 Text(entry.snapshot.exactMode ? "EXACT" : "FLOAT")
                     .font(.system(size: 9, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(fgColor.opacity(0.6))
+                    .foregroundStyle(resolvedFgColor.opacity(0.6))
             }
 
             Spacer(minLength: 2)
 
             Text(entry.snapshot.expression)
                 .font(.system(.caption, design: .monospaced))
-                .foregroundStyle(fgColor.opacity(0.75))
+                .foregroundStyle(resolvedFgColor.opacity(0.75))
                 .lineLimit(2)
 
             Text(entry.snapshot.primaryResult)
                 .font(.system(.title3, design: .monospaced).weight(.bold))
-                .foregroundStyle(accentColor)
+                .monospacedDigit()
+                .contentTransition(.numericText())
+                .foregroundStyle(resolvedAccentColor)
+                .widgetAccentable()
                 .lineLimit(2)
                 .minimumScaleFactor(0.65)
 
             if let secondary = visibleSecondaryPreview {
                 Text(secondary)
                     .font(.system(.caption2, design: .monospaced))
-                    .foregroundStyle(fgColor.opacity(0.65))
+                    .foregroundStyle(resolvedFgColor.opacity(0.65))
                     .lineLimit(1)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
         .containerBackground(for: .widget) {
-            bgColor
+            if isFullColor {
+                bgColor
+            } else {
+                Color.clear
+            }
         }
         .widgetURL(ScalkAppConstants.openURL)
     }
@@ -129,49 +150,67 @@ struct ScalkQuickWidgetView: View {
             HStack(spacing: 6) {
                 Text("λ")
                     .font(.system(.headline, design: .monospaced).weight(.bold))
-                    .foregroundStyle(accentColor)
+                    .foregroundStyle(resolvedAccentColor)
+                    .widgetAccentable()
                 Text("scalk")
                     .font(.system(.subheadline, design: .monospaced).weight(.semibold))
-                    .foregroundStyle(fgColor)
+                    .foregroundStyle(resolvedFgColor)
                 Text("·")
-                    .foregroundStyle(fgColor.opacity(0.4))
+                    .foregroundStyle(resolvedFgColor.opacity(0.4))
                 Text(entry.snapshot.notebookName)
                     .font(.system(.caption, design: .monospaced))
-                    .foregroundStyle(fgColor.opacity(0.65))
+                    .foregroundStyle(resolvedFgColor.opacity(0.65))
                     .lineLimit(1)
                 Spacer(minLength: 4)
                 Text(entry.snapshot.exactMode ? "Exact" : "Float")
                     .font(.system(.caption2, design: .monospaced).weight(.medium))
-                    .foregroundStyle(accentColor)
+                    .foregroundStyle(resolvedAccentColor)
+                    .widgetAccentable()
                     .padding(.horizontal, 7)
                     .padding(.vertical, 2)
-                    .background(accentColor.opacity(0.14), in: Capsule())
+                    .background {
+                        if isFullColor {
+                            Capsule().fill(accentColor.opacity(0.14))
+                        } else {
+                            Capsule().strokeBorder(Color.primary.opacity(0.28), lineWidth: 0.75)
+                        }
+                    }
             }
 
             Spacer(minLength: 0)
 
             Text(entry.snapshot.expression)
                 .font(.system(.callout, design: .monospaced))
-                .foregroundStyle(fgColor.opacity(0.85))
+                .foregroundStyle(resolvedFgColor.opacity(0.85))
                 .lineLimit(1)
 
             HStack(alignment: .center, spacing: 8) {
                 Text("; =>")
                     .font(.system(.callout, design: .monospaced))
-                    .foregroundStyle(fgColor.opacity(0.45))
+                    .foregroundStyle(resolvedFgColor.opacity(0.45))
                 Text(entry.snapshot.primaryResult)
                     .font(.system(.title2, design: .monospaced).weight(.bold))
-                    .foregroundStyle(accentColor)
+                    .monospacedDigit()
+                    .contentTransition(.numericText())
+                    .foregroundStyle(resolvedAccentColor)
+                    .widgetAccentable()
                     .lineLimit(1)
                     .minimumScaleFactor(0.6)
                 Spacer(minLength: 4)
                 Button(intent: CopyLatestResultIntent()) {
                     Label("Copy", systemImage: "doc.on.doc")
                         .font(.system(.caption2, design: .monospaced).weight(.semibold))
-                        .foregroundStyle(accentColor)
+                        .foregroundStyle(resolvedAccentColor)
+                        .widgetAccentable()
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
-                        .background(accentColor.opacity(0.14), in: Capsule())
+                        .background {
+                            if isFullColor {
+                                Capsule().fill(accentColor.opacity(0.14))
+                            } else {
+                                Capsule().strokeBorder(Color.primary.opacity(0.28), lineWidth: 0.75)
+                            }
+                        }
                 }
                 .buttonStyle(.plain)
                 .invalidatableContent()
@@ -180,13 +219,17 @@ struct ScalkQuickWidgetView: View {
             if let secondary = visibleSecondaryPreview {
                 Text(secondary)
                     .font(.system(.caption, design: .monospaced))
-                    .foregroundStyle(fgColor.opacity(0.68))
+                    .foregroundStyle(resolvedFgColor.opacity(0.68))
                     .lineLimit(1)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
         .containerBackground(for: .widget) {
-            bgColor
+            if isFullColor {
+                bgColor
+            } else {
+                Color.clear
+            }
         }
         .widgetURL(ScalkAppConstants.openURL)
     }
@@ -196,6 +239,7 @@ struct ScalkQuickWidgetView: View {
             HStack(spacing: 4) {
                 Text("λ")
                     .font(.system(.caption, design: .monospaced).weight(.bold))
+                    .widgetAccentable()
                 Text(entry.snapshot.expression)
                     .font(.system(.caption2, design: .monospaced))
                     .lineLimit(1)
@@ -204,6 +248,9 @@ struct ScalkQuickWidgetView: View {
 
             Text("=> \(entry.snapshot.primaryResult)")
                 .font(.system(.headline, design: .monospaced).weight(.bold))
+                .monospacedDigit()
+                .contentTransition(.numericText())
+                .widgetAccentable()
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
 
@@ -227,8 +274,12 @@ struct ScalkQuickWidgetView: View {
             VStack(spacing: 1) {
                 Text("λ")
                     .font(.system(.headline, design: .monospaced).weight(.bold))
+                    .widgetAccentable()
                 Text(entry.snapshot.primaryResult)
                     .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                    .monospacedDigit()
+                    .contentTransition(.numericText())
+                    .widgetAccentable()
                     .lineLimit(1)
                     .minimumScaleFactor(0.55)
                     .padding(.horizontal, 4)

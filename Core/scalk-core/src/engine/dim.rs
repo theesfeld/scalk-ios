@@ -24,6 +24,8 @@ pub enum UnitTag {
     TempDelta,
     PowerDbm,
     FuelConsumption,
+    /// Inline `<num>m` literal: meters by default, coerces to minutes when combined with Time.
+    InlineMeterOrMin,
 }
 
 pub const DIM_NAMES: [&str; 8] = ["L", "M", "T", "I", "Θ", "N", "J", "B"];

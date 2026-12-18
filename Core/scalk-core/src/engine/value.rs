@@ -14,7 +14,9 @@ use crate::engine::dim::{DimVec, UnitTag};
 use crate::engine::limits::{DEFAULT_DISPLAY_DIGITS, DEFAULT_MPFR_PREC, MAX_MPZ_BITS};
 use crate::engine::parser::Expr;
 use crate::engine::span::{Diagnostic, EvalResult, Span};
-use crate::engine::units::{ParsedUnit, ScaleVal, prettify_unit_label};
+use crate::engine::units::{
+    ParsedUnit, ScaleVal, coherent_si_symbol, is_si_eng_scalable, prettify_unit_label,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AngleMode {
@@ -114,6 +116,8 @@ pub enum Val {
     Complex(ComplexVal),
     Unc(UncVal),
     Qty(Quantity),
+    /// Exact proleptic Gregorian calendar date stored as signed days since 1970-01-01.
+    Date(i64),
     Sym(String),
     Str(String),
     List(Vec<Val>),
@@ -186,7 +190,7 @@ impl Val {
 
     pub fn is_exact(&self) -> bool {
         match self {
-            Self::Int(_) | Self::Rat(_) | Self::Complex(ComplexVal::Exact(_, _)) => true,
+            Self::Int(_) | Self::Rat(_) | Self::Complex(ComplexVal::Exact(_, _)) | Self::Date(_) => true,
             Self::Qty(q) => q.mag.is_exact(),
             _ => false,
         }
@@ -202,6 +206,7 @@ impl Val {
             Self::Complex(_) => "complex",
             Self::Unc(_) => "uncertainty",
             Self::Qty(_) => "quantity",
+            Self::Date(_) => "date",
             Self::Sym(_) => "symbol",
             Self::Str(_) => "string",
             Self::List(_) => "list",
@@ -306,6 +311,7 @@ impl Val {
             (Self::Float(a), Self::Float(b)) => Ok(a.partial_cmp(b)),
             (Self::Unc(a), b) => Self::Float(a.val.clone()).cmp_real(b, span),
             (a, Self::Unc(b)) => a.cmp_real(&Self::Float(b.val.clone()), span),
+            (Self::Date(a), Self::Date(b)) => Ok(Some(a.cmp(b))),
             (Self::Qty(a), Self::Qty(b)) => {
                 if a.dim != b.dim {
                     return Err(Diagnostic::dimension(
@@ -366,8 +372,15 @@ impl Val {
                     && a.cols == b.cols
                     && a.data.iter().zip(b.data.iter()).all(|(x, y)| x.structural_eq(y))
             }
+            (Self::Date(a), Self::Date(b)) => a == b,
             (Self::Qty(a), Self::Qty(b)) => {
-                a.dim == b.dim && a.tag == b.tag && a.mag.structural_eq(&b.mag)
+                let tag_eq = a.tag == b.tag
+                    || matches!(
+                        (a.tag, b.tag),
+                        (UnitTag::None, UnitTag::InlineMeterOrMin)
+                            | (UnitTag::InlineMeterOrMin, UnitTag::None)
+                    );
+                a.dim == b.dim && tag_eq && a.mag.structural_eq(&b.mag)
             }
             _ => false,
         }
@@ -401,6 +414,7 @@ impl Val {
             Self::Complex(c) => format_complex(c, opts),
             Self::Unc(u) => format_unc(u, opts),
             Self::Qty(q) => format_qty(q, opts),
+            Self::Date(days) => format_date(*days),
             Self::List(items) => format_seq(items, "(", ")", opts),
             Self::Vec(items) => format_seq(items, "[", "]", opts),
             Self::Matrix(m) => format_matrix(m, opts),
@@ -809,12 +823,32 @@ fn format_unc(u: &UncVal, opts: FormatOpts) -> FormattedValue {
         format!("(+- {vs} {es})")
     };
     let copy_ascii = format!("(+- {vs} {es})");
+    let (secondary, secondary_copy) = if !u.val.is_zero() && u.val.is_finite() && u.err.is_finite() {
+        let rel_pct = (u.err.clone().abs() / u.val.clone().abs()) * Float::with_val(opts.precision, 100);
+        let raw_pct = format_float_str(
+            &rel_pct,
+            FormatOpts {
+                display_digits: opts.display_digits.clamp(1, 3),
+                mode: FormatMode::Auto,
+                ..opts
+            },
+        );
+        let pct_clean = if raw_pct.ends_with(".0") && !raw_pct.contains('e') {
+            raw_pct.trim_end_matches(".0").to_string()
+        } else {
+            raw_pct
+        };
+        let sym = if opts.pretty_units { "±" } else { "+-" };
+        (Some(format!("{sym}{pct_clean}%")), Some(format!("{pct_clean}%")))
+    } else {
+        (None, None)
+    };
     FormattedValue {
         primary,
         copy_ascii,
         copy_scalar: vs,
-        secondary: None,
-        secondary_copy: None,
+        secondary,
+        secondary_copy,
         tertiary: None,
         tertiary_copy: None,
         secondary_is_exact: false,
@@ -822,10 +856,171 @@ fn format_unc(u: &UncVal, opts: FormatOpts) -> FormattedValue {
     }
 }
 
+/// Auto-scale an SI quantity to clean engineering prefixes (`250 μs`, `4.7 kΩ`, `1.5 kW`, `5 g`).
+pub fn format_eng_quantity(q: &Quantity, opts: FormatOpts) -> String {
+    format_qty_eng_parts(q, opts).0
+}
+
+fn format_qty_eng_parts(q: &Quantity, opts: FormatOpts) -> (String, String, String) {
+    let is_mass = q.dim == DimVec::MASS;
+    let base_sym = if is_mass {
+        "g".to_string()
+    } else {
+        coherent_si_symbol(q.dim, false)
+    };
+    let mut mag_f = quantity_display_magnitude(
+        &Quantity {
+            disp_scale: ScaleVal::one(),
+            disp_offset: None,
+            ..q.clone()
+        },
+        opts.precision,
+    )
+    .to_float(opts.precision)
+    .unwrap_or_else(|| Float::with_val(opts.precision, 0));
+
+    if is_mass {
+        mag_f *= Float::with_val(opts.precision, 1000);
+    }
+
+    let abs_m = mag_f.clone().abs();
+    if abs_m.is_zero()
+        || !abs_m.is_finite()
+        || base_sym.contains('/')
+        || base_sym.contains('*')
+        || base_sym.contains('^')
+    {
+        let num_s = if abs_m.is_zero() {
+            "0".to_string()
+        } else {
+            format_float_str(&mag_f, FormatOpts { mode: FormatMode::Eng, ..opts })
+        };
+        let u_pretty = prettify_unit_label(&base_sym);
+        let u_shown = if opts.pretty_units { &u_pretty } else { &base_sym };
+        let prim = format!("{num_s} {u_shown}");
+        let ascii = format!("{num_s} {base_sym}");
+        return (prim, ascii, num_s);
+    }
+
+    let sig = opts.display_digits.clamp(1, 1000);
+    let (_, _, exp10_opt) = abs_m.to_sign_string_exp(10, Some(sig));
+    let sci_exp = exp10_opt.map_or(0, |e| e - 1);
+    let eng_exp = sci_exp.div_euclid(3) * 3;
+    let prefix = match eng_exp {
+        15 => Some(("P", "P")),
+        12 => Some(("T", "T")),
+        9 => Some(("G", "G")),
+        6 => Some(("M", "M")),
+        3 => Some(("k", "k")),
+        0 => Some(("", "")),
+        -3 => Some(("m", "m")),
+        -6 => Some(("u", "μ")),
+        -9 => Some(("n", "n")),
+        -12 => Some(("p", "p")),
+        -15 => Some(("f", "f")),
+        _ => None,
+    };
+    if let Some((pa, pp)) = prefix {
+        let scaled = mag_f / Float::with_val(opts.precision, 10).pow(eng_exp);
+        let raw_num = format_float_str(&scaled, FormatOpts { mode: FormatMode::Auto, ..opts });
+        let num_s = if raw_num.ends_with(".0") && !raw_num.contains('e') {
+            raw_num.trim_end_matches(".0").to_string()
+        } else {
+            raw_num
+        };
+        let u_pretty = prettify_unit_label(&base_sym);
+        let p_shown = if opts.pretty_units { pp } else { pa };
+        let u_shown = if opts.pretty_units { &u_pretty } else { &base_sym };
+        let prim = format!("{num_s} {p_shown}{u_shown}");
+        let ascii = format!("{num_s} {pa}{base_sym}");
+        (prim, ascii, num_s)
+    } else {
+        let num_s = format_float_str(&mag_f, FormatOpts { mode: FormatMode::Eng, ..opts });
+        let u_pretty = prettify_unit_label(&base_sym);
+        let u_shown = if opts.pretty_units { &u_pretty } else { &base_sym };
+        (format!("{num_s} {u_shown}"), format!("{num_s} {base_sym}"), num_s)
+    }
+}
+
+/// Format a Time quantity's canonical seconds into a clean `Hh Mm Ss` chip when helpful
+/// (e.g. `150 min` -> `"2h 30m"`, `4530 s` -> `"1h 15m 30s"`, `3.25 h` -> `"3h 15m"`).
+fn format_duration_hms(q: &Quantity, opts: FormatOpts) -> Option<String> {
+    if q.dim != DimVec::TIME {
+        return None;
+    }
+    let secs_f = q.mag.to_float(opts.precision.min(64))?.to_f64();
+    if !secs_f.is_finite() {
+        return None;
+    }
+    let neg = secs_f < 0.0;
+    let abs_s = secs_f.abs();
+    // Skip sub-minute or >100-year spans where Hh Mm Ss is unhelpful
+    if !(60.0..3_155_760_000.0).contains(&abs_s) {
+        return None;
+    }
+    let mut days = (abs_s / 86_400.0).floor() as u64;
+    let mut rem = abs_s - (days as f64) * 86_400.0;
+    let mut hours = (rem / 3_600.0).floor() as u64;
+    rem -= (hours as f64) * 3_600.0;
+    let mut mins = (rem / 60.0).floor() as u64;
+    rem -= (mins as f64) * 60.0;
+
+    let mut whole_s = rem.round() as u64;
+    let is_near_int = (rem - (whole_s as f64)).abs() < 1e-6;
+    if is_near_int && whole_s >= 60 {
+        whole_s = 0;
+        mins += 1;
+        if mins >= 60 {
+            mins = 0;
+            hours += 1;
+            if hours >= 24 {
+                hours = 0;
+                days += 1;
+            }
+        }
+    }
+
+    let mut parts: Vec<String> = Vec::with_capacity(4);
+    if days > 0 {
+        parts.push(format!("{days}d"));
+    }
+    if hours > 0 {
+        parts.push(format!("{hours}h"));
+    }
+    if mins > 0 {
+        parts.push(format!("{mins}m"));
+    }
+    if is_near_int {
+        if whole_s > 0 {
+            parts.push(format!("{whole_s}s"));
+        }
+    } else if rem > 1e-6 {
+        let s_txt = format!("{rem:.3}");
+        let s_clean = s_txt.trim_end_matches('0').trim_end_matches('.');
+        if !s_clean.is_empty() && s_clean != "0" {
+            parts.push(format!("{s_clean}s"));
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    // Suppress redundant single-component chips that duplicate the primary display
+    if parts.len() == 1 {
+        let only = &parts[0];
+        let u = q.disp_ascii.as_str();
+        if (only.ends_with('m') && u == "min")
+            || (only.ends_with('h') && u == "h")
+            || (only.ends_with('d') && u == "day")
+            || (only.ends_with('s') && u == "s")
+        {
+            return None;
+        }
+    }
+    let joined = parts.join(" ");
+    Some(if neg { format!("-{joined}") } else { joined })
+}
+
 fn format_qty(q: &Quantity, opts: FormatOpts) -> FormattedValue {
-    // Convert canonical magnitude back into preferred display unit
-    let disp_val = quantity_display_magnitude(q, opts.precision);
-    let inner = disp_val.format_full(opts);
     let u_pretty = if q.disp_pretty.is_empty() {
         q.dim.format_si_base(true)
     } else {
@@ -836,6 +1031,31 @@ fn format_qty(q: &Quantity, opts: FormatOpts) -> FormattedValue {
     } else {
         q.disp_ascii.clone()
     };
+
+    // Global Engineering mode (`format_mode == 3`): auto-scale SI quantities to clean SI prefixes (`250 μs`, `4.7 kΩ`)
+    if opts.mode == FormatMode::Eng
+        && q.disp_offset.is_none()
+        && is_si_eng_scalable(&u_ascii, q.dim, q.tag)
+        && !matches!(q.mag.as_ref(), Val::Complex(_) | Val::Unc(_))
+    {
+        let (primary, copy_ascii, copy_scalar) = format_qty_eng_parts(q, opts);
+        let hms = format_duration_hms(q, opts);
+        return FormattedValue {
+            primary,
+            copy_ascii,
+            copy_scalar,
+            secondary: hms.clone(),
+            secondary_copy: hms,
+            tertiary: None,
+            tertiary_copy: None,
+            secondary_is_exact: false,
+            echo_summary: None,
+        };
+    }
+
+    // Convert canonical magnitude back into preferred display unit
+    let disp_val = quantity_display_magnitude(q, opts.precision);
+    let inner = disp_val.format_full(opts);
     let u_shown = if opts.pretty_units { &u_pretty } else { &u_ascii };
     let primary = if u_shown.is_empty() || u_shown == "1" {
         inner.primary.clone()
@@ -847,24 +1067,151 @@ fn format_qty(q: &Quantity, opts: FormatOpts) -> FormattedValue {
     } else {
         format!("{} {u_ascii}", inner.copy_ascii)
     };
-    let (secondary, secondary_copy) = if let (Some(sec), Some(sec_c)) = (inner.secondary, inner.secondary_copy) {
-        if u_shown.is_empty() || u_shown == "1" {
-            (Some(sec), Some(sec_c))
+    let is_unc = matches!(disp_val, Val::Unc(_));
+    let (mut secondary, mut secondary_copy) =
+        if let (Some(sec), Some(sec_c)) = (inner.secondary, inner.secondary_copy) {
+            if is_unc || u_shown.is_empty() || u_shown == "1" {
+                (Some(sec), Some(sec_c))
+            } else {
+                (Some(format!("{sec} {u_shown}")), Some(format!("{sec_c} {u_ascii}")))
+            }
         } else {
-            (Some(format!("{sec} {u_shown}")), Some(format!("{sec_c} {u_ascii}")))
+            (None, None)
+        };
+    let mut tertiary = None;
+    let mut tertiary_copy = None;
+    if let Some(hms) = format_duration_hms(q, opts) {
+        // For integer time quantities (e.g. `150 min`, `4530 s`), promote `Hh Mm Ss` to the
+        // primary secondary chip instead of a hex chip like `0x96 min`!
+        if secondary.is_none() || matches!(disp_val, Val::Int(_)) {
+            secondary = Some(hms.clone());
+            secondary_copy = Some(hms);
+        } else {
+            tertiary = Some(hms.clone());
+            tertiary_copy = Some(hms);
         }
-    } else {
-        (None, None)
-    };
+    }
     FormattedValue {
         primary,
         copy_ascii,
         copy_scalar: inner.copy_scalar,
         secondary,
         secondary_copy,
+        tertiary,
+        tertiary_copy,
+        secondary_is_exact: inner.secondary_is_exact,
+        echo_summary: None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Crate Exact Gregorian Calendar Arithmetic (Howard Hinnant Algorithm)
+// ---------------------------------------------------------------------------
+
+/// Exact proleptic Gregorian days since Unix epoch `1970-01-01` (Howard Hinnant algorithm).
+pub const fn days_from_civil(year: i64, month: u8, day: u8) -> i64 {
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = month as u64;
+    let d = day as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+/// Exact proleptic Gregorian `(year, month, day)` from days since `1970-01-01`.
+pub const fn civil_from_days(z: i64) -> (i64, u8, u8) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    (year, m as u8, d as u8)
+}
+
+pub const fn weekday_short(days: i64) -> &'static str {
+    match (days + 4).rem_euclid(7) {
+        0 => "Sun",
+        1 => "Mon",
+        2 => "Tue",
+        3 => "Wed",
+        4 => "Thu",
+        5 => "Fri",
+        _ => "Sat",
+    }
+}
+
+const fn month_short(month: u8) -> &'static str {
+    match month {
+        1 => "Jan",
+        2 => "Feb",
+        3 => "Mar",
+        4 => "Apr",
+        5 => "May",
+        6 => "Jun",
+        7 => "Jul",
+        8 => "Aug",
+        9 => "Sep",
+        10 => "Oct",
+        11 => "Nov",
+        _ => "Dec",
+    }
+}
+
+/// Parse an ISO date literal `@YYYY-MM-DD` (or `YYYY-MM-DD`) into exact days since `1970-01-01`,
+/// validating Gregorian leap years and month day counts.
+pub fn parse_iso_date(raw: &str, span: Span) -> EvalResult<i64> {
+    let s = raw.strip_prefix('@').unwrap_or(raw);
+    let bytes = s.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return Err(Diagnostic::syntax(span, format!("Invalid ISO date literal '{raw}' (expected @YYYY-MM-DD)")));
+    }
+    let y: i64 = s[0..4].parse().map_err(|_| Diagnostic::syntax(span, format!("Invalid year in date '{raw}'")))?;
+    let m: u8 = s[5..7].parse().map_err(|_| Diagnostic::syntax(span, format!("Invalid month in date '{raw}'")))?;
+    let d: u8 = s[8..10].parse().map_err(|_| Diagnostic::syntax(span, format!("Invalid day in date '{raw}'")))?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return Err(Diagnostic::domain(span, format!("Out-of-range calendar date '{raw}'")));
+    }
+    let days = days_from_civil(y, m, d);
+    if civil_from_days(days) != (y, m, d) {
+        return Err(Diagnostic::domain(span, format!("Invalid Gregorian calendar date '{raw}'")));
+    }
+    Ok(days)
+}
+
+/// Format days since `1970-01-01` as `YYYY-MM-DD`.
+pub fn format_date_iso(days: i64) -> String {
+    let (y, m, d) = civil_from_days(days);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// Current UTC calendar date as days since `1970-01-01` using `std::time::SystemTime`.
+pub fn current_utc_date_days() -> i64 {
+    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(dur) => (dur.as_secs() / 86_400) as i64,
+        Err(err) => -((err.duration().as_secs().div_ceil(86_400)) as i64),
+    }
+}
+
+fn format_date(days: i64) -> FormattedValue {
+    let (y, m, d) = civil_from_days(days);
+    let iso = format!("{y:04}-{m:02}-{d:02}");
+    let pretty = format!("{}, {} {d}, {y}", weekday_short(days), month_short(m));
+    FormattedValue {
+        primary: iso.clone(),
+        copy_ascii: format!("@{iso}"),
+        copy_scalar: iso,
+        secondary: Some(pretty.clone()),
+        secondary_copy: Some(pretty),
         tertiary: None,
         tertiary_copy: None,
-        secondary_is_exact: inner.secondary_is_exact,
+        secondary_is_exact: true,
         echo_summary: None,
     }
 }

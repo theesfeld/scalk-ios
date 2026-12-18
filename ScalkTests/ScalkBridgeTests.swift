@@ -833,4 +833,270 @@ struct ScalkBridgeTests {
         #expect(unitRes?.primary == "127/250 m/s")
         #expect(store.statusMessage == "Copied 127/250 m/s")
     }
+
+    // MARK: - Rust v3 Math & Engineering Engine Tests
+
+    @Test("v3 math: inline units, conversion arrows, SI suffixes, and Eng auto-scaling")
+    func v3InlineUnitsSISuffixesAndEngMode() {
+        let bridge = ScalkBridge()
+
+        let lenCm = bridge.eval("5ft + 18in -> cm")
+        #expect(lenCm.ok)
+        let lenCombined = "\(lenCm.primary) \(lenCm.secondary ?? "")"
+        #expect(lenCombined.contains("198.12"))
+        #expect(lenCombined.contains("cm"))
+
+        let pwrKW = bridge.eval("120V * 12.5A -> kW")
+        #expect(pwrKW.ok)
+        let pwrCombined = "\(pwrKW.primary) \(pwrKW.secondary ?? "")"
+        #expect(pwrCombined.contains("1.5"))
+        #expect(pwrCombined.contains("kW"))
+
+        let siK = bridge.eval("4.7k")
+        #expect(siK.ok)
+        #expect(siK.primary.hasPrefix("4700"))
+
+        let siM = bridge.eval("10M")
+        #expect(siM.ok)
+        #expect(siM.primary == "10000000")
+
+        let siN = bridge.eval("100n")
+        #expect(siN.ok)
+        #expect(siN.primary.contains("1e-7"))
+
+        // Global Engineering mode (formatMode == 3) auto-scales SI quantities cleanly
+        bridge.configure(exactMode: true, degMode: false, displayDigits: 12, formatMode: 3, prettyUnits: true)
+        let micro = bridge.eval("(u 250e-6 s)")
+        #expect(micro.ok)
+        #expect(micro.primary == "250 μs")
+    }
+
+    @Test("v3 math: unified equation solver handles linear, quadratic, nonlinear without mutating vars")
+    func v3UnifiedEquationSolver() {
+        let bridge = ScalkBridge()
+
+        let lin = bridge.eval("solve(2*x + 5 = 13, x)")
+        #expect(lin.ok)
+        #expect(lin.primary == "4")
+
+        let quad = bridge.eval("solve(x^2 - 5*x + 6 = 0, x)")
+        #expect(quad.ok)
+        #expect(quad.primary == "[2 3]")
+
+        let nonlinear = bridge.eval("solve(cos(x) = x, x)")
+        #expect(nonlinear.ok)
+        #expect(nonlinear.primary.hasPrefix("0.739085"))
+
+        // `=` inside solve(...) must not overwrite an existing variable binding
+        let bindX = bridge.eval("x = 99")
+        #expect(bindX.ok)
+        let solvedAgain = bridge.eval("solve(2*x + 5 = 13, x)")
+        #expect(solvedAgain.ok)
+        #expect(solvedAgain.primary == "4")
+        let checkX = bridge.eval("x")
+        #expect(checkX.ok)
+        #expect(checkX.primary == "99")
+    }
+
+    @Test("v3 math: native phasor literals and GUM uncertainty percent secondary chip")
+    func v3PhasorsAndUncertaintyPercentChip() {
+        let bridge = ScalkBridge()
+
+        let p0 = bridge.eval("120∠0°")
+        #expect(p0.ok)
+        #expect(p0.typeName == "complex")
+        #expect(p0.primary.hasPrefix("120.0+0.0i"))
+
+        let p60 = bridge.eval("10@60°")
+        #expect(p60.ok)
+        #expect(p60.primary.hasPrefix("5.0+8.660254"))
+
+        let pDiv = bridge.eval("120∠0° / (4+3i)")
+        #expect(pDiv.ok)
+        #expect(pDiv.primary == "19.2-14.4i")
+
+        let unc = bridge.eval("(+- 10 0.5)")
+        #expect(unc.ok)
+        #expect(unc.secondary == "±5%")
+    }
+
+    @Test("v3 math: compound durations and exact Gregorian calendar date arithmetic")
+    func v3CompoundDurationsAndGregorianDates() {
+        let bridge = ScalkBridge()
+
+        let dur = bridge.eval("2h30m + 45m")
+        #expect(dur.ok)
+        #expect(dur.primary == "195 min")
+        #expect(dur.secondary == "3h 15m")
+
+        let legs = bridge.eval("2h35m + 1h45m + 50m")
+        #expect(legs.ok)
+        #expect(legs.primary == "310 min")
+        #expect(legs.secondary == "5h 10m")
+
+        let futureDate = bridge.eval("@2026-05-01 + 90d")
+        #expect(futureDate.ok)
+        #expect(futureDate.typeName == "date")
+        #expect(futureDate.primary == "2026-07-30")
+
+        let earlierDate = bridge.eval("@2026-05-01 - 2wk")
+        #expect(earlierDate.ok)
+        #expect(earlierDate.primary == "2026-04-17")
+
+        let diff = bridge.eval("date-diff(@2026-01-01, @2026-01-31)")
+        #expect(diff.ok)
+        #expect(diff.primary == "30 day")
+    }
+
+    @Test("v3 FFI: bridge.analyzeFunction finds roots, extrema, y-intercept, integral, and derivative of x^2 - 4")
+    func v3BridgeAnalyzeFunction() {
+        let bridge = ScalkBridge()
+        let analysis = bridge.analyzeFunction(
+            expr: "x^2 - 4",
+            variable: "x",
+            xMin: -5.0,
+            xMax: 5.0,
+            count: 60
+        )
+
+        #expect(analysis.ok)
+        #expect(analysis.roots.count == 2)
+        if analysis.roots.count == 2 {
+            #expect(abs(analysis.roots[0].x + 2.0) < 1e-5)
+            #expect(abs(analysis.roots[1].x - 2.0) < 1e-5)
+        }
+
+        #expect(analysis.extrema.count == 1)
+        if let minimum = analysis.extrema.first {
+            #expect(minimum.kind == "min")
+            #expect(abs(minimum.x) < 1e-4)
+            #expect(abs(minimum.y + 4.0) < 1e-4)
+        }
+
+        #expect(abs((analysis.yIntercept ?? 0.0) + 4.0) < 1e-6)
+        #expect(abs((analysis.integral ?? 0.0) - (130.0 / 3.0)) < 1e-4)
+
+        #expect(analysis.derivSamples.count == 60)
+        if let first = analysis.derivSamples.first, let last = analysis.derivSamples.last {
+            #expect(abs(first.y + 10.0) < 1e-3)
+            #expect(abs(last.y - 10.0) < 1e-3)
+        }
+    }
+
+    // MARK: - v3 Creature Comforts & Persistence Tests
+
+    @Test("ScalkSessionStore.sanitizePastedExpression normalizes currency, commas, Unicode ops, temps, and multi-line sums")
+    @MainActor
+    func sessionStoreSanitizePastedExpression() {
+        #expect(ScalkSessionStore.sanitizePastedExpression("$1,482.35") == "1482.35")
+        #expect(ScalkSessionStore.sanitizePastedExpression("1,200 × 3.5") == "1200 * 3.5")
+        #expect(ScalkSessionStore.sanitizePastedExpression("−40°F") == "-40 degF")
+        #expect(ScalkSessionStore.sanitizePastedExpression("24,000 BTU/hr") == "24000 BTU/h")
+        #expect(
+            ScalkSessionStore.sanitizePastedExpression("$12.50\n$45.00\n$8.99")
+                == "(+ 12.50 45.00 8.99)"
+        )
+        // Vector and function argument commas must remain untouched
+        #expect(ScalkSessionStore.sanitizePastedExpression("[1, 2, 3]") == "[1, 2, 3]")
+    }
+
+    @Test("ScalkSessionStore.smartFixSuggestion repairs unclosed parens, pasted symbols, trailing operators, and unit casing")
+    @MainActor
+    func sessionStoreSmartFixSuggestion() {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("scalk-smartfix-tests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let io = ScalkDocumentIO(baseDirectory: tempDir)
+        let store = ScalkSessionStore(bridge: ScalkBridge(), documentIO: io)
+
+        let unclosed = store.smartFixSuggestion(for: "(* 5 (+ 2 3)", error: "Unclosed parenthesis")
+        #expect(unclosed?.fixed == "(* 5 (+ 2 3))")
+        if let fixed = unclosed?.fixed {
+            let evalFixed = store.evaluateExpression(fixed)
+            #expect(evalFixed.ok)
+            #expect(evalFixed.primary == "25")
+        }
+
+        let pasted = store.smartFixSuggestion(for: "$1,200 × 3", error: "Unexpected character")
+        #expect(pasted?.fixed == "1200 * 3")
+
+        let trailingOp = store.smartFixSuggestion(for: "10 + 5 +", error: "Unexpected end of input")
+        #expect(trailingOp?.fixed == "10 + 5")
+
+        let unitCasing = store.smartFixSuggestion(for: "cv 100 CFM L/s", error: "Unknown unit: CFM")
+        #expect(unitCasing?.fixed == "cv 100 cfm L/s")
+
+        // Comment lines produce no fix suggestion
+        #expect(store.smartFixSuggestion(for: ";; note", error: "Error") == nil)
+    }
+
+    @Test("ScalkSessionStore.bindNextVariable auto-assigns unused single-letter variables from input or last answer")
+    @MainActor
+    func sessionStoreBindNextVariable() {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("scalk-bindvar-tests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let io = ScalkDocumentIO(baseDirectory: tempDir)
+        let store = ScalkSessionStore(bridge: ScalkBridge(), documentIO: io)
+
+        // Empty input with no prior answer returns nil cleanly
+        #expect(store.bindNextVariable(fromInputOrLastAnswer: true) == nil)
+
+        // Non-empty input binds to `x` and clears input bar
+        store.inputText = "42"
+        let firstVar = store.bindNextVariable(fromInputOrLastAnswer: true)
+        #expect(firstVar == "x")
+        #expect(store.inputText.isEmpty)
+        #expect(store.lastResult?.primary == "42")
+
+        // Empty input with prior answer binds `ans` to next unused variable `y`
+        let secondVar = store.bindNextVariable(fromInputOrLastAnswer: true)
+        #expect(secondVar == "y")
+
+        // Subsequent expression binds to `z`
+        store.inputText = "x + y"
+        let thirdVar = store.bindNextVariable(fromInputOrLastAnswer: true)
+        #expect(thirdVar == "z")
+        #expect(store.lastResult?.primary == "84")
+    }
+
+    @Test("AppPreferences.recentUnitPairs seeds defaults, deduplicates, caps at 8, persists, and resets")
+    @MainActor
+    func preferencesRecentUnitPairsPersistence() {
+        let suiteName = "com.theesfeld.scalk.tests.unitpairs.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let prefs = AppPreferences(defaults: defaults)
+        #expect(prefs.recentUnitPairs == AppPreferences.defaultRecentUnitPairs)
+        #expect(prefs.recentUnitPairs.count == 4)
+
+        // Recording a new pair puts it first and persists across reloads
+        prefs.recordUnitPair(from: "psi", to: "kPa", category: "Pressure")
+        #expect(prefs.recentUnitPairs.first?.fromUnit == "psi")
+        #expect(prefs.recentUnitPairs.first?.toUnit == "kPa")
+        #expect(prefs.recentUnitPairs.count == 5)
+
+        let reloaded = AppPreferences(defaults: defaults)
+        #expect(reloaded.recentUnitPairs.first == ScalkUnitPair(fromUnit: "psi", toUnit: "kPa", category: "Pressure"))
+        #expect(reloaded.recentUnitPairs.count == 5)
+
+        // Deduplicates when recording an existing pair again (moves to front without duplicating)
+        reloaded.recordUnitPair(from: "fpm", to: "m/s", category: "Velocity")
+        #expect(reloaded.recentUnitPairs.first?.fromUnit == "fpm")
+        #expect(reloaded.recentUnitPairs.count == 5)
+
+        // Caps at AppPreferences.maxRecentUnitPairs (8)
+        for i in 1...6 {
+            reloaded.recordUnitPair(from: "u\(i)", to: "v\(i)", category: "Custom")
+        }
+        #expect(reloaded.recentUnitPairs.count == AppPreferences.maxRecentUnitPairs)
+        #expect(reloaded.recentUnitPairs.first?.fromUnit == "u6")
+
+        // Reset restores default pairs cleanly
+        reloaded.resetAllToDefaults()
+        #expect(reloaded.recentUnitPairs == AppPreferences.defaultRecentUnitPairs)
+    }
 }

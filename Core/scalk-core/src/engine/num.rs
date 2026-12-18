@@ -27,6 +27,15 @@ pub fn add_vals(a: &Val, b: &Val, ctx: NumCtx, span: Span) -> EvalResult<Val> {
     match (a, b) {
         (Val::Vec(xs), Val::Vec(ys)) => vec_binop(xs, ys, |x, y| add_vals(x, y, ctx, span), span),
         (Val::Matrix(ma), Val::Matrix(mb)) => mat_binop(ma, mb, |x, y| add_vals(x, y, ctx, span), span),
+        (Val::Date(d), Val::Qty(q)) | (Val::Qty(q), Val::Date(d)) => date_add_qty(*d, q, true, ctx, span),
+        (Val::Date(d), Val::Int(n)) | (Val::Int(n), Val::Date(d)) => {
+            let delta = n.to_i64().ok_or_else(|| Diagnostic::overflow(span, "Date day offset out of range"))?;
+            Ok(Val::Date(d.checked_add(delta).ok_or_else(|| Diagnostic::overflow(span, "Date overflow"))?))
+        }
+        (Val::Date(_), other) | (other, Val::Date(_)) => Err(Diagnostic::type_err(
+            span,
+            format!("Cannot add date and '{}'; use a time duration (e.g. 90d, 2wk) or integer days", other.type_name()),
+        )),
         (Val::Qty(qa), Val::Qty(qb)) => qty_add_sub(qa, qb, true, ctx, span),
         (Val::Qty(qa), _) | (_, Val::Qty(qa)) => Err(Diagnostic::dimension(
             span,
@@ -134,11 +143,61 @@ pub fn neg_val(a: &Val, span: Span) -> EvalResult<Val> {
 }
 
 pub fn sub_vals(a: &Val, b: &Val, ctx: NumCtx, span: Span) -> EvalResult<Val> {
-    if let (Val::Qty(qa), Val::Qty(qb)) = (a, b) {
-        return qty_add_sub(qa, qb, false, ctx, span);
+    match (a, b) {
+        (Val::Date(d1), Val::Date(d2)) => {
+            let diff = d1.checked_sub(*d2).ok_or_else(|| Diagnostic::overflow(span, "Date difference overflow"))?;
+            return Ok(make_days_qty(diff));
+        }
+        (Val::Date(d), Val::Qty(q)) => return date_add_qty(*d, q, false, ctx, span),
+        (Val::Date(d), Val::Int(n)) => {
+            let delta = n.to_i64().ok_or_else(|| Diagnostic::overflow(span, "Date day offset out of range"))?;
+            return Ok(Val::Date(d.checked_sub(delta).ok_or_else(|| Diagnostic::overflow(span, "Date overflow"))?));
+        }
+        (Val::Date(_), other) | (other, Val::Date(_)) => {
+            return Err(Diagnostic::type_err(
+                span,
+                format!("Cannot subtract '{}' with a date", other.type_name()),
+            ));
+        }
+        (Val::Qty(qa), Val::Qty(qb)) => return qty_add_sub(qa, qb, false, ctx, span),
+        _ => {}
     }
     let nb = neg_val(b, span)?;
     add_vals(a, &nb, ctx, span)
+}
+
+/// Construct an exact `Quantity` measured in days (`day`).
+pub fn make_days_qty(days: i64) -> Val {
+    Val::Qty(Quantity {
+        mag: Box::new(Val::Int(Integer::from(days) * Integer::from(86_400))),
+        dim: DimVec::TIME,
+        tag: UnitTag::None,
+        disp_scale: ScaleVal::Exact(Rational::from(86_400)),
+        disp_offset: None,
+        disp_ascii: "day".to_string(),
+        disp_pretty: "day".to_string(),
+    })
+}
+
+fn date_add_qty(days: i64, q: &Quantity, is_add: bool, ctx: NumCtx, span: Span) -> EvalResult<Val> {
+    if q.dim != DimVec::TIME {
+        return Err(Diagnostic::dimension(
+            span,
+            format!("Date arithmetic requires a Time duration (e.g. 90d, 2wk), got [{}]", q.disp_pretty),
+        ));
+    }
+    let secs = q
+        .mag
+        .to_float(ctx.prec)
+        .ok_or_else(|| Diagnostic::type_err(span, "Date duration must have real magnitude"))?;
+    let days_f = secs.to_f64() / 86_400.0;
+    if !days_f.is_finite() || days_f.abs() > 1e12 {
+        return Err(Diagnostic::overflow(span, "Date duration out of supported range"));
+    }
+    let delta = days_f.round() as i64;
+    let res = if is_add { days.checked_add(delta) } else { days.checked_sub(delta) }
+        .ok_or_else(|| Diagnostic::overflow(span, "Date overflow"))?;
+    Ok(Val::Date(res))
 }
 
 pub fn mul_vals(a: &Val, b: &Val, ctx: NumCtx, span: Span) -> EvalResult<Val> {
@@ -462,6 +521,20 @@ fn mat_binop<F: Fn(&Val, &Val) -> EvalResult<Val>>(
 }
 
 fn qty_add_sub(qa: &Quantity, qb: &Quantity, is_add: bool, ctx: NumCtx, span: Span) -> EvalResult<Val> {
+    // Allow inline `<num>m` (e.g. `45m` in `2h30m + 45m` or `45m + 2h30m`) to resolve as minutes
+    // when combined with a Time quantity, while keeping explicit `(u 45 m)` strictly Length!
+    let qa_owned;
+    let qb_owned;
+    let (qa, qb) = if qa.dim == DimVec::TIME && qb.tag == UnitTag::InlineMeterOrMin {
+        qb_owned = coerce_inline_m_to_minutes(qb, ctx, span)?;
+        (qa, &qb_owned)
+    } else if qa.tag == UnitTag::InlineMeterOrMin && qb.dim == DimVec::TIME {
+        qa_owned = coerce_inline_m_to_minutes(qa, ctx, span)?;
+        (&qa_owned, qb)
+    } else {
+        (qa, qb)
+    };
+
     if qa.dim != qb.dim {
         let op = if is_add { "add" } else { "subtract" };
         return Err(Diagnostic::dimension(
@@ -540,6 +613,21 @@ fn qty_add_sub(qa: &Quantity, qb: &Quantity, is_add: bool, ctx: NumCtx, span: Sp
     let mut out = qa.clone();
     out.mag = Box::new(mag);
     Ok(Val::Qty(out))
+}
+
+/// Reinterpret an inline `<num>m` literal (stored as meters with `UnitTag::InlineMeterOrMin`)
+/// as minutes (`min`, 60 s) when combined with a Time quantity or converted to a Time unit.
+pub fn coerce_inline_m_to_minutes(q: &Quantity, ctx: NumCtx, span: Span) -> EvalResult<Quantity> {
+    let mag_sec = mul_vals(&q.mag, &Val::Int(Integer::from(60)), ctx, span)?;
+    Ok(Quantity {
+        mag: Box::new(mag_sec),
+        dim: DimVec::TIME,
+        tag: UnitTag::None,
+        disp_scale: ScaleVal::Exact(Rational::from(60)),
+        disp_offset: None,
+        disp_ascii: "min".to_string(),
+        disp_pretty: "min".to_string(),
+    })
 }
 
 fn qty_mul_div(qa: &Quantity, qb: &Quantity, is_mul: bool, ctx: NumCtx, span: Span) -> EvalResult<Val> {

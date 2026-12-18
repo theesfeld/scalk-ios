@@ -652,6 +652,17 @@ fn write_val_iterative(jb: &mut JsonBuf, root: Val, prec: u32) -> EvalResult<()>
                     jb.write_str(&s)?;
                     jb.close_obj(false)?;
                 }
+                Val::Date(days) => {
+                    let iso = crate::engine::value::format_date_iso(days);
+                    jb.open_obj()?;
+                    jb.key("type", true)?;
+                    jb.write_str("date")?;
+                    jb.key("iso", false)?;
+                    jb.write_str(&iso)?;
+                    jb.key("days_since_epoch", false)?;
+                    jb.write_i64(days)?;
+                    jb.close_obj(false)?;
+                }
                 Val::Sym(s) => {
                     jb.open_obj()?;
                     jb.key("type", true)?;
@@ -801,7 +812,7 @@ fn format_terminating_rat_exact(r: &crate::engine::big::Rational, dp: usize) -> 
 
 const fn unit_tag_slug(tag: UnitTag) -> &'static str {
     match tag {
-        UnitTag::None => "none",
+        UnitTag::None | UnitTag::InlineMeterOrMin => "none",
         UnitTag::AngleDeg => "angle_deg",
         UnitTag::AngleRad => "angle_rad",
         UnitTag::SolidAngle => "solid_angle",

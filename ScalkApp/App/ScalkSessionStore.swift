@@ -107,6 +107,7 @@ public final class ScalkSessionStore {
         }
     }
     public var isScratchpadMode: Bool = false
+    public var invalidEvalShakeCount: Int = 0
     public private(set) var lastResult: ScalkEvalResult?
     public private(set) var lastError: String?
     public private(set) var catalog: ScalkCatalog = .empty
@@ -556,6 +557,225 @@ public final class ScalkSessionStore {
         )
     }
 
+    /// Analyzes a 1-argument function or expression across `[xMin, xMax]` (roots, extrema, y-intercept,
+    /// definite integral, and derivative curve samples) for smart inline plotting.
+    public func analyzeFunction(
+        expr: String,
+        variable: String = "x",
+        xMin: Double,
+        xMax: Double,
+        count: Int = 120
+    ) -> ScalkFnAnalysis {
+        bridge.analyzeFunction(
+            expr: expr,
+            variable: variable,
+            xMin: xMin,
+            xMax: xMax,
+            count: count
+        )
+    }
+
+    /// Async off-main variant of `analyzeFunction`.
+    public func analyzeFunctionAsync(
+        expr: String,
+        variable: String = "x",
+        xMin: Double,
+        xMax: Double,
+        count: Int = 120
+    ) async -> ScalkFnAnalysis {
+        await bridge.analyzeFunctionAsync(
+            expr: expr,
+            variable: variable,
+            xMin: xMin,
+            xMax: xMax,
+            count: count
+        )
+    }
+
+    // MARK: - Smart Paste, Variable Binding & Smart Error Fixes
+
+    private static let autoVariablePool: [String] = [
+        "x", "y", "z", "a", "b", "c", "k", "n", "r", "t"
+    ]
+
+    /// Cleans real-world pasted expressions (currency symbols, thousands commas, Unicode operators,
+    /// degree symbols, unit aliases, and multi-line numeric columns) into valid `scalk` syntax.
+    public static func sanitizePastedExpression(_ raw: String) -> String {
+        let normalizedNewlines = raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .replacingOccurrences(of: "\u{200B}", with: "")
+            .replacingOccurrences(of: "\u{FEFF}", with: "")
+            .replacingOccurrences(of: "\u{00A0}", with: " ")
+
+        let rawLines = normalizedNewlines
+            .components(separatedBy: "\n")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+        guard !rawLines.isEmpty else { return "" }
+
+        // Multi-line column of numbers (e.g. copied receipt/spreadsheet cells) -> `(+ n1 n2 n3)`
+        if rawLines.count >= 2 {
+            var numericTokens: [String] = []
+            numericTokens.reserveCapacity(rawLines.count)
+            var allPureNumbers = true
+            for line in rawLines {
+                let cleanedLine = sanitizeSingleLine(line)
+                if let num = normalizeStandaloneNumber(cleanedLine) {
+                    numericTokens.append(num)
+                } else {
+                    allPureNumbers = false
+                    break
+                }
+            }
+            if allPureNumbers && numericTokens.count >= 2 {
+                return "(+ " + numericTokens.joined(separator: " ") + ")"
+            }
+            let joined = rawLines.joined(separator: " ")
+            return sanitizeSingleLine(joined)
+        }
+
+        return sanitizeSingleLine(rawLines[0])
+    }
+
+    /// Sanitizes pasted text and inserts it cleanly at `cursorOffset`.
+    @discardableResult
+    public func pasteSanitized(_ raw: String) -> String {
+        let sanitized = Self.sanitizePastedExpression(raw)
+        guard !sanitized.isEmpty else { return "" }
+        dismissUndo()
+        let (prefix, suffix, _) = splitInputAtCursor()
+        let leadingSpace: String
+        if let last = prefix.last, !last.isWhitespace, last != "(", last != "[", last != "{", last != "^" {
+            leadingSpace = " "
+        } else {
+            leadingSpace = ""
+        }
+        let inserted = leadingSpace + sanitized
+        setInputTextAtCursor(prefix + inserted + suffix, cursor: prefix.count + inserted.count)
+        if lastError != nil {
+            lastError = nil
+        }
+        return sanitized
+    }
+
+    /// Binds the current input expression (or `ans` when input is empty and `fromInputOrLastAnswer` is true)
+    /// to the next unused single-letter variable (`x`, `y`, `z`, `a`, `b`, `c`, `k`, `n`, `r`, `t`) and evaluates cleanly.
+    @discardableResult
+    public func bindNextVariable(fromInputOrLastAnswer: Bool) -> String? {
+        let varName = nextAvailableVariableName()
+        let trimmedInput = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if !trimmedInput.isEmpty {
+            let exprToEval: String
+            if let existingVar = Self.extractSimpleAssignedVariable(in: trimmedInput) {
+                // If the user already typed `foo = 5`, evaluate as-is if valid or bind `varName = rhs`
+                let rhs = Self.extractAssignmentRHS(in: trimmedInput) ?? existingVar
+                exprToEval = "\(varName) = \(rhs)"
+            } else {
+                exprToEval = "\(varName) = \(trimmedInput)"
+            }
+            let res = evaluateExpression(exprToEval)
+            if res.ok {
+                setInputTextAtCursor("", cursor: 0)
+                clearPreview()
+                showStatus("Stored as \(varName)")
+                return varName
+            }
+            return nil
+        }
+
+        guard fromInputOrLastAnswer, hasValidTapeAnswer else {
+            return nil
+        }
+
+        let res = evaluateExpression("\(varName) = ans")
+        if res.ok {
+            showStatus("Stored as \(varName)")
+            return varName
+        }
+        return nil
+    }
+
+    /// Binds an existing valid tape entry to the next unused single-letter variable (`x`, `y`, `z`, ...),
+    /// rewriting non-assignment rows in place as `x = <expr>` (or aliasing already-assigned variables)
+    /// and re-evaluating cleanly.
+    @discardableResult
+    public func bindEntryAsVariable(entryID: UUID) -> String? {
+        guard let idx = entries.firstIndex(where: { $0.id == entryID }) else { return nil }
+        let entry = entries[idx]
+        guard !entry.isComment, let res = entry.result, res.ok else { return nil }
+        guard !res.primary.hasPrefix("#<fn ") else { return nil }
+
+        let varName = nextAvailableVariableName()
+        let trimmedExpr = entry.expression.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // If already a variable assignment like `r = 5`, append an alias `x = r` so we don't clobber `r`.
+        if let existingVar = Self.extractSimpleAssignedVariable(in: trimmedExpr) {
+            let aliasRes = evaluateExpression("\(varName) = \(existingVar)")
+            if aliasRes.ok {
+                showStatus("Stored as \(varName)")
+                return varName
+            }
+            return nil
+        }
+
+        // Rewrite plain expression row in place as `x = <expr>` and cascade evaluation cleanly.
+        let rewritten = "\(varName) = \(trimmedExpr)"
+        updateEntryExpression(at: entryID, newExpression: rewritten)
+        if let updated = entries.first(where: { $0.id == entryID }), updated.result?.ok == true {
+            showStatus("Stored as \(varName)")
+            return varName
+        }
+
+        // Fallback if expression was a special form that can't appear directly after `=`: bind evaluated ASCII value.
+        updateEntryExpression(at: entryID, newExpression: trimmedExpr)
+        let fallbackVal = res.copyAscii.isEmpty ? res.primary : res.copyAscii
+        let fallbackRes = evaluateExpression("\(varName) = \(fallbackVal)")
+        if fallbackRes.ok {
+            showStatus("Stored as \(varName)")
+            return varName
+        }
+        return nil
+    }
+
+    /// Computes a single conservative, 1-tap repair suggestion for a failing expression:
+    /// unclosed `(`/`[`, stray `$`/commas/Unicode ops, trailing operators, or unit/function casing & typos.
+    public func smartFixSuggestion(for expression: String, error: String) -> (label: String, fixed: String)? {
+        let trimmed = expression.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !Self.isCommentLine(trimmed) else { return nil }
+
+        var candidate = trimmed
+
+        // 1. Clean pasted junk (`$`, thousands commas, `×`/`÷`/`−`, `°F`, `BTU/hr`)
+        let sanitized = Self.sanitizePastedExpression(candidate)
+        if !sanitized.isEmpty && sanitized != candidate {
+            candidate = sanitized
+        }
+
+        // 2. Strip dangling trailing binary operator (e.g. `5 + `, `10 * `, `2^`, `5 + 3 -`)
+        if let stripped = Self.stripTrailingBinaryOperator(candidate), stripped != candidate {
+            candidate = stripped
+        }
+
+        // 3. Balance unclosed `(` / `[` (or trim stray trailing unmatched `)` / `]`)
+        let balanced = Self.balanceDelimiters(candidate)
+        if balanced != candidate {
+            candidate = balanced
+        }
+
+        // 4. Unit / function casing & fuzzy typo repair against `catalog` + known aliases
+        let repairedIdents = repairIdentifierCasingAndTypos(in: candidate, error: error)
+        if repairedIdents != candidate {
+            candidate = repairedIdents
+        }
+
+        let finalFixed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !finalFixed.isEmpty, finalFixed != trimmed else { return nil }
+        return (label: "Fix: \(finalFixed)", fixed: finalFixed)
+    }
+
     // MARK: - Evaluation & Reactive Tape Editing
 
     @discardableResult
@@ -576,6 +796,8 @@ public final class ScalkSessionStore {
         if res.ok {
             setInputTextAtCursor("", cursor: 0)
             clearPreview()
+        } else {
+            invalidEvalShakeCount += 1
         }
         return res
     }
@@ -1661,5 +1883,553 @@ public final class ScalkSessionStore {
 
     private static func isCommentLine(_ trimmed: String) -> Bool {
         trimmed.hasPrefix(";") || trimmed.hasPrefix("#") || trimmed.hasPrefix("//")
+    }
+
+    // MARK: - Smart Paste, Variable Binding & Smart Fix Helpers
+
+    private static let canonicalIdentifierAliases: [String: String] = [
+        "degf": "degF", "degc": "degC", "degr": "degR",
+        "cfm": "cfm", "fpm": "fpm", "gpm": "gpm", "mph": "mph", "kph": "kph", "rpm": "rpm",
+        "psi": "psi", "pa": "Pa", "kpa": "kPa", "mpa": "MPa", "gpa": "GPa",
+        "btu": "BTU", "btu/hr": "BTU/h", "btu/h": "BTU/h", "btuh": "BTU/h",
+        "kwh": "kWh", "wh": "Wh", "mwh": "MWh", "kw": "kW", "mw": "MW", "gw": "GW",
+        "hz": "Hz", "khz": "kHz", "mhz": "MHz", "ghz": "GHz",
+        "ohm": "Ohm", "kohm": "kOhm", "mohm": "MOhm",
+        "inh2o": "inH2O", "mmhg": "mmHg", "inhg": "inHg",
+        "ml": "mL", "uf": "uF", "nf": "nF", "pf": "pF",
+        "mh": "mH", "uh": "uH", "ma": "mA", "ua": "uA", "mv": "mV", "kv": "kV",
+        "kn": "kN", "kj": "kJ", "mj": "MJ", "ev": "eV", "kev": "keV", "mev": "MeV",
+        "pi": "pi", "tau": "tau", "phi": "phi", "ans": "ans",
+        "sqrt": "sqrt", "cbrt": "cbrt", "sin": "sin", "cos": "cos", "tan": "tan",
+        "asin": "asin", "acos": "acos", "atan": "atan", "atan2": "atan2",
+        "sinh": "sinh", "cosh": "cosh", "tanh": "tanh",
+        "ln": "ln", "log": "log", "log10": "log10", "log2": "log2",
+        "exp": "exp", "abs": "abs", "floor": "floor", "ceil": "ceil", "round": "round",
+        "min": "min", "max": "max", "mean": "mean", "median": "median", "stdev": "stdev",
+        "linreg": "linreg", "solve": "solve", "det": "det", "inv": "inv",
+        "rref": "rref", "eig": "eig", "svd": "svd", "fft": "fft", "ifft": "ifft",
+        "cv": "cv", "conv": "conv", "si": "si", "si-base": "si-base",
+        "deriv": "deriv", "integrate": "integrate", "root": "root", "newton": "newton",
+        "taylor": "taylor", "simplify": "simplify", "expand": "expand", "factor": "factor",
+        "today": "today", "date-diff": "date-diff", "ode-table": "ode-table",
+    ]
+
+    private static let preservedShortSymbols: Set<String> = [
+        "m", "s", "g", "L", "K", "N", "J", "W", "V", "A", "F", "H", "C", "T", "e", "i",
+        "x", "y", "z", "a", "b", "c", "k", "n", "r", "t", "u", "v", "w", "d", "h", "f", "p", "q",
+        "in", "ft", "yd", "mi", "lb", "oz", "cm", "mm", "km", "kg", "mg", "ms", "us", "ns",
+        "hr", "wk", "yr", "to", "if", "fn", "let", "defun", "define", "lambda", "setq", "set!",
+        "bar", "atm", "gal", "mol", "rad", "deg", "hp", "cal", "kcal", "ton", "lbf", "lbm",
+        "qt", "pt", "floz", "bbl", "mmol", "acre", "ha", "nmi", "au", "ly", "pc", "day",
+        "mbar", "torr", "kn", "kt", "um", "nm", "ug", "amu", "mW", "mod", "rem", "gcd", "lcm",
+        "sum", "prod", "var", "pmt", "dot", "cross", "norm", "trace", "rank", "lu", "qr",
+    ]
+
+    private static func sanitizeSingleLine(_ line: String) -> String {
+        var text = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return "" }
+
+        // 1. Replace Unicode math operators and strip currency symbols outside string literals.
+        var pass1 = ""
+        pass1.reserveCapacity(text.count)
+        var inString = false
+        var escaped = false
+        for ch in text {
+            if escaped {
+                pass1.append(ch)
+                escaped = false
+                continue
+            }
+            if ch == "\\" && inString {
+                pass1.append(ch)
+                escaped = true
+                continue
+            }
+            if ch == "\"" {
+                inString.toggle()
+                pass1.append(ch)
+                continue
+            }
+            if inString {
+                pass1.append(ch)
+                continue
+            }
+            switch ch {
+            case "×":
+                pass1.append("*")
+            case "÷":
+                pass1.append("/")
+            case "−", "–":
+                pass1.append("-")
+            case "$", "€", "£", "¥":
+                continue
+            default:
+                pass1.append(ch)
+            }
+        }
+        text = pass1
+
+        // 2. Strip thousands-separator commas outside brackets/strings (preserving `[1, 2, 3]` and `f(a, b)`).
+        text = stripThousandsCommas(text)
+
+        // 3. Normalize common degree symbols and unit spellings.
+        let unitReplacements: [(String, String)] = [
+            ("°F", " degF"),
+            ("ºF", " degF"),
+            ("°C", " degC"),
+            ("ºC", " degC"),
+            ("°R", " degR"),
+            ("ºR", " degR"),
+            ("°K", " K"),
+            ("BTU/hr", "BTU/h"),
+            ("btu/hr", "BTU/h"),
+            ("Btu/hr", "BTU/h"),
+            ("km/hr", "km/h"),
+            ("Ω", "Ohm"),
+        ]
+        for (target, replacement) in unitReplacements {
+            if text.contains(target) {
+                text = text.replacingOccurrences(of: target, with: replacement)
+            }
+        }
+
+        // 4. Collapse consecutive spaces/tabs outside string literals.
+        return collapseSpacesOutsideStrings(text).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func stripThousandsCommas(_ text: String) -> String {
+        let chars = Array(text)
+        let n = chars.count
+        var out = ""
+        out.reserveCapacity(n)
+        var inString = false
+        var escaped = false
+        var bracketDepth = 0
+
+        for idx in 0..<n {
+            let ch = chars[idx]
+            if escaped {
+                out.append(ch)
+                escaped = false
+                continue
+            }
+            if ch == "\\" && inString {
+                out.append(ch)
+                escaped = true
+                continue
+            }
+            if ch == "\"" {
+                inString.toggle()
+                out.append(ch)
+                continue
+            }
+            if !inString {
+                if ch == "[" {
+                    bracketDepth += 1
+                } else if ch == "]" {
+                    bracketDepth = max(0, bracketDepth - 1)
+                } else if ch == ",", bracketDepth == 0 {
+                    let hasLeadingDigit = idx > 0 && chars[idx - 1].isASCII && chars[idx - 1].isNumber
+                    let hasThreeDigitsAfter = idx + 3 < n
+                        && chars[idx + 1].isASCII && chars[idx + 1].isNumber
+                        && chars[idx + 2].isASCII && chars[idx + 2].isNumber
+                        && chars[idx + 3].isASCII && chars[idx + 3].isNumber
+                    let fourthIsDigit = idx + 4 < n && chars[idx + 4].isASCII && chars[idx + 4].isNumber
+                    if hasLeadingDigit && hasThreeDigitsAfter && !fourthIsDigit {
+                        continue
+                    }
+                }
+            }
+            out.append(ch)
+        }
+        return out
+    }
+
+    private static func collapseSpacesOutsideStrings(_ text: String) -> String {
+        var out = ""
+        out.reserveCapacity(text.count)
+        var inString = false
+        var escaped = false
+        var lastWasSpace = false
+
+        for ch in text {
+            if escaped {
+                out.append(ch)
+                escaped = false
+                lastWasSpace = false
+                continue
+            }
+            if ch == "\\" && inString {
+                out.append(ch)
+                escaped = true
+                lastWasSpace = false
+                continue
+            }
+            if ch == "\"" {
+                inString.toggle()
+                out.append(ch)
+                lastWasSpace = false
+                continue
+            }
+            if !inString && (ch == " " || ch == "\t") {
+                if !lastWasSpace {
+                    out.append(" ")
+                    lastWasSpace = true
+                }
+                continue
+            }
+            out.append(ch)
+            lastWasSpace = false
+        }
+        return out
+    }
+
+    private static func normalizeStandaloneNumber(_ token: String) -> String? {
+        var s = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return nil }
+        if s.hasPrefix("+") {
+            s.removeFirst()
+            s = s.trimmingCharacters(in: .whitespaces)
+        }
+        // Handle `- 12.50` -> `-12.50` if a currency symbol sat between `-` and digits (`-$12.50`)
+        if s.hasPrefix("- ") {
+            s = "-" + s.dropFirst(2).trimmingCharacters(in: .whitespaces)
+        }
+        guard !s.isEmpty,
+              !s.contains(where: { $0.isWhitespace }),
+              let parsed = Double(s),
+              parsed.isFinite
+        else {
+            return nil
+        }
+        // Reject `nan`/`inf` words that `Double.init` accepts
+        let firstScalar = s.hasPrefix("-") ? s.dropFirst().first : s.first
+        guard let firstChar = firstScalar, firstChar.isNumber || firstChar == "." else {
+            return nil
+        }
+        return s
+    }
+
+    private func nextAvailableVariableName() -> String {
+        let used = Set(userBindings.map(\.name))
+        for candidate in Self.autoVariablePool where !used.contains(candidate) {
+            return candidate
+        }
+        for i in 1...99 {
+            let candidate = "v\(i)"
+            if !used.contains(candidate) {
+                return candidate
+            }
+        }
+        return "v"
+    }
+
+    private static func extractSimpleAssignedVariable(in expression: String) -> String? {
+        let trimmed = expression.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.hasPrefix("("), let eqIdx = trimmed.firstIndex(of: "=") {
+            // Avoid matching `==`
+            let nextIdx = trimmed.index(after: eqIdx)
+            if nextIdx < trimmed.endIndex, trimmed[nextIdx] == "=" {
+                return nil
+            }
+            let lhs = trimmed[..<eqIdx].trimmingCharacters(in: .whitespaces)
+            if !lhs.isEmpty,
+               !lhs.contains("("),
+               !lhs.contains(" "),
+               let first = lhs.first,
+               first.isLetter || first == "_" {
+                return lhs
+            }
+        }
+        return nil
+    }
+
+    private static func extractAssignmentRHS(in expression: String) -> String? {
+        let trimmed = expression.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let eqIdx = trimmed.firstIndex(of: "=") else { return nil }
+        let rhs = trimmed[trimmed.index(after: eqIdx)...].trimmingCharacters(in: .whitespacesAndNewlines)
+        return rhs.isEmpty ? nil : rhs
+    }
+
+    private static func stripTrailingBinaryOperator(_ expr: String) -> String? {
+        var trimmed = expr.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let last = trimmed.last else { return nil }
+        let trailingOps: Set<Character> = ["+", "-", "*", "/", "^", "×", "÷", "−", "="]
+        guard trailingOps.contains(last) else { return nil }
+
+        // Avoid stripping `==` or `->` unless `->` has nothing after it
+        if trimmed.hasSuffix("->") {
+            trimmed = String(trimmed.dropLast(2)).trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            trimmed = String(trimmed.dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard let prevLast = trimmed.last else { return nil }
+        // Only strip when preceded by an operand token (not a prefix opener like `(` or `[` or another op)
+        let validOperandTail = prevLast.isNumber || prevLast.isLetter || prevLast == ")" || prevLast == "]" || prevLast == "_" || prevLast == "."
+        return validOperandTail ? trimmed : nil
+    }
+
+    private static func balanceDelimiters(_ expr: String) -> String {
+        let chars = Array(expr)
+        let n = chars.count
+        var stack: [Character] = []
+        var kept: [Character] = []
+        kept.reserveCapacity(n + 4)
+
+        var inString = false
+        var escaped = false
+        var commentStart: Int?
+
+        for i in 0..<n {
+            let ch = chars[i]
+            if escaped {
+                kept.append(ch)
+                escaped = false
+                continue
+            }
+            if ch == "\\" && inString {
+                kept.append(ch)
+                escaped = true
+                continue
+            }
+            if ch == "\"" {
+                inString.toggle()
+                kept.append(ch)
+                continue
+            }
+            if !inString {
+                if ch == ";" || (ch == "/" && i + 1 < n && chars[i + 1] == "/") {
+                    commentStart = i
+                    break
+                }
+                if ch == "(" {
+                    stack.append(")")
+                    kept.append(ch)
+                    continue
+                }
+                if ch == "[" {
+                    stack.append("]")
+                    kept.append(ch)
+                    continue
+                }
+                if ch == ")" || ch == "]" {
+                    if let expected = stack.last, expected == ch {
+                        stack.removeLast()
+                        kept.append(ch)
+                    }
+                    // Drop stray unmatched closing delimiter
+                    continue
+                }
+            }
+            kept.append(ch)
+        }
+
+        if !stack.isEmpty {
+            for closer in stack.reversed() {
+                kept.append(closer)
+            }
+        }
+
+        if let commentStart {
+            kept.append(contentsOf: chars[commentStart..<n])
+        }
+
+        return String(kept)
+    }
+
+    private func repairIdentifierCasingAndTypos(in expr: String, error: String) -> String {
+        var exactValid = Self.preservedShortSymbols
+        var lowerToCanonical = Self.canonicalIdentifierAliases
+        var fuzzyCandidates: [String] = Array(Set(Self.canonicalIdentifierAliases.values))
+
+        for entry in catalog.units {
+            exactValid.insert(entry.id)
+            if lowerToCanonical[entry.id.lowercased()] == nil {
+                lowerToCanonical[entry.id.lowercased()] = entry.id
+            }
+            fuzzyCandidates.append(entry.id)
+            if let sym = entry.symbol, !sym.isEmpty {
+                exactValid.insert(sym)
+                if lowerToCanonical[sym.lowercased()] == nil {
+                    lowerToCanonical[sym.lowercased()] = sym
+                }
+            }
+        }
+        for entry in catalog.functions {
+            exactValid.insert(entry.id)
+            exactValid.insert(entry.name)
+            if lowerToCanonical[entry.id.lowercased()] == nil {
+                lowerToCanonical[entry.id.lowercased()] = entry.id
+            }
+            fuzzyCandidates.append(entry.id)
+        }
+        for entry in catalog.constants {
+            exactValid.insert(entry.id)
+            if lowerToCanonical[entry.id.lowercased()] == nil {
+                lowerToCanonical[entry.id.lowercased()] = entry.id
+            }
+            fuzzyCandidates.append(entry.id)
+        }
+        for binding in userBindings {
+            exactValid.insert(binding.name)
+            lowerToCanonical[binding.name.lowercased()] = binding.name
+            fuzzyCandidates.append(binding.name)
+        }
+
+        let errLower = error.lowercased()
+        let allowFuzzy = errLower.contains("unknown")
+            || errLower.contains("undefined")
+            || errLower.contains("unbound")
+            || errLower.contains("unit")
+            || errLower.contains("not found")
+            || errLower.contains("invalid")
+
+        let uniqueFuzzy = Array(Set(fuzzyCandidates))
+        let chars = Array(expr)
+        let n = chars.count
+        var result = ""
+        result.reserveCapacity(n)
+
+        var idx = 0
+        var inString = false
+        var escaped = false
+
+        while idx < n {
+            let ch = chars[idx]
+            if escaped {
+                result.append(ch)
+                escaped = false
+                idx += 1
+                continue
+            }
+            if ch == "\\" && inString {
+                result.append(ch)
+                escaped = true
+                idx += 1
+                continue
+            }
+            if ch == "\"" {
+                inString.toggle()
+                result.append(ch)
+                idx += 1
+                continue
+            }
+            if !inString {
+                // Stop scanning at inline comment
+                if ch == ";" || (ch == "/" && idx + 1 < n && chars[idx + 1] == "/") {
+                    result.append(contentsOf: chars[idx..<n])
+                    break
+                }
+
+                // Skip radix/hex prefixes (`0x...`, `0b...`, `0o...`) so hex digits aren't rewritten
+                if ch == "0", idx + 1 < n, ["x", "X", "b", "B", "o", "O"].contains(chars[idx + 1]) {
+                    let start = idx
+                    idx += 2
+                    while idx < n && (chars[idx].isHexDigit || chars[idx] == "_") {
+                        idx += 1
+                    }
+                    result.append(contentsOf: chars[start..<idx])
+                    continue
+                }
+
+                // Skip scientific notation `e`/`E` between digits (`1e-6`, `2.5E3`)
+                if (ch == "e" || ch == "E"),
+                   idx > 0, chars[idx - 1].isNumber,
+                   idx + 1 < n, (chars[idx + 1].isNumber || chars[idx + 1] == "+" || chars[idx + 1] == "-") {
+                    result.append(ch)
+                    idx += 1
+                    continue
+                }
+
+                if ch.isASCII && (ch.isLetter || ch == "_") {
+                    let start = idx
+                    idx += 1
+                    while idx < n {
+                        let c = chars[idx]
+                        if c.isASCII && (c.isLetter || c.isNumber || c == "_" || c == "?") {
+                            idx += 1
+                        } else if (idx - start) >= 2 && c == "-" && idx + 1 < n && chars[idx + 1].isASCII && chars[idx + 1].isLetter {
+                            // Keep hyphenated Lisp builtins like `date-diff`, `si-base`, `ode-table`
+                            // without gluing algebraic `x-y` subtractions.
+                            idx += 1
+                        } else {
+                            break
+                        }
+                    }
+
+                    let token = String(chars[start..<idx])
+                    if exactValid.contains(token) {
+                        result.append(token)
+                    } else if let canonical = lowerToCanonical[token.lowercased()], canonical != token {
+                        result.append(canonical)
+                    } else if allowFuzzy,
+                              token.count >= 3,
+                              token.count <= 24,
+                              let bestMatch = Self.bestFuzzyMatch(for: token, candidates: uniqueFuzzy),
+                              bestMatch != token {
+                        result.append(bestMatch)
+                    } else {
+                        result.append(token)
+                    }
+                    continue
+                }
+            }
+
+            result.append(ch)
+            idx += 1
+        }
+
+        return result
+    }
+
+    private static func bestFuzzyMatch(for token: String, candidates: [String]) -> String? {
+        let lowerToken = token.lowercased()
+        let maxDistance = lowerToken.count >= 5 ? 2 : 1
+        var bestCandidate: String?
+        var bestScore = Int.max
+
+        for candidate in candidates {
+            let lowerCand = candidate.lowercased()
+            let lenDiff = abs(lowerCand.count - lowerToken.count)
+            guard lenDiff <= maxDistance else { continue }
+            let dist = damerauLevenshtein(lowerToken, lowerCand)
+            guard dist > 0, dist <= maxDistance else { continue }
+            // Prefer smaller edit distance, then matching leading character, then closer length
+            let sameLeadPenalty = (lowerCand.first == lowerToken.first) ? 0 : 1
+            let score = dist * 10 + sameLeadPenalty * 3 + lenDiff
+            if score < bestScore {
+                bestScore = score
+                bestCandidate = candidate
+            }
+        }
+        return bestCandidate
+    }
+
+    private static func damerauLevenshtein(_ a: String, _ b: String) -> Int {
+        let s = Array(a.prefix(32))
+        let t = Array(b.prefix(32))
+        let m = s.count
+        let n = t.count
+        if m == 0 { return n }
+        if n == 0 { return m }
+
+        var dp = Array(repeating: Array(repeating: 0, count: n + 1), count: m + 1)
+        for i in 0...m { dp[i][0] = i }
+        for j in 0...n { dp[0][j] = j }
+
+        for i in 1...m {
+            for j in 1...n {
+                let cost = (s[i - 1] == t[j - 1]) ? 0 : 1
+                var best = min(
+                    dp[i - 1][j] + 1,
+                    min(dp[i][j - 1] + 1, dp[i - 1][j - 1] + cost)
+                )
+                if i > 1 && j > 1 && s[i - 1] == t[j - 2] && s[i - 2] == t[j - 1] {
+                    best = min(best, dp[i - 2][j - 2] + 1)
+                }
+                dp[i][j] = best
+            }
+        }
+        return dp[m][n]
     }
 }

@@ -3,6 +3,28 @@
 All notable changes to `scalk-ios` are documented here.
 Format: [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/) · [SemVer 2.0.0](https://semver.org/).
 
+## [1.1.0] - 2026-12-18
+
+### Added
+- **Rust Math Core v3.0**:
+  - Natural inline unit literals (`5ft`, `120V`, `4.7kOhm`, `100nF`, `25m/s`, `60mph`), bare EE SI suffixes (`4.7k`, `22u`, `100n`, `10M`), inline conversion arrows (`5ft + 18in -> cm`), and auto-scaled SI prefixes in global `Eng` mode (`250 μs`, `4.7 kΩ`).
+  - Unified equation solver `solve(lhs = rhs, x)` handling linear, quadratic, polynomial, rational, and auto-bracketed nonlinear equations.
+  - Native complex phasor literals (`120∠0°`, `10@60°`) + automatic relative-error `%` chips (`±2.83%`) on GUM `+-` uncertainty results.
+  - Compound duration literals (`2h30m + 45m` with `3h 15m` chip) and zero-crate Gregorian calendar date arithmetic (`@2026-05-01 + 90d`, `date-diff`, `today`).
+  - C FFI `scalk_analyze_fn_json` computing exact roots, local extrema, y-intercept, definite integral, and derivative samples for smart plots.
+- **Flagship iOS 26 Chrome & Motion**:
+  - Whole-key Liquid Glass press compression, touch-down Taptic Engine prep, light-mode top specular rim separation, and alternate-glyph bloom pulse on hold.
+  - Focal `ans` tape hierarchy with reactive cascade glow + `.contentTransition(.numericText())` rolls.
+  - Live input bar horizontal edge-fade masks, rainbow-matched ghost closing `)`, and invalid-eval micro-shake.
+  - Editorial smart 2D plots (soft area gradient, root/extrema/intercept magnetic snap, `f'(x)` derivative overlay, shaded `∫` area readout, multi-curve `g(x)` compare + intersections) plus inline Data & Signal plots (vector sparklines/histograms, `linreg` scatter+OLS+`R²`, `fft`, `ode-table`).
+  - 220ms theme/accent cross-dissolve, unified modal corner radii, animated `⇄` swap spin, iPadOS `720pt` reading measure + floating Liquid Glass keypad deck, and iOS 26 Clear/Tinted Home Screen widget materiality.
+- **Everyday Creature Comforts & Share Sheet Extension**:
+  - Smart sanitized paste (`$1,482.35`, `1,200 × 3.5`, `−40°F`, multi-line sums) via native `PasteButton`.
+  - Symmetric swipe-right tape flick to copy (matching swipe-left delete), keyboard-free `"Store as Variable"`, 1-tap Smart Error Fix pills under `; !` rows, polar/rect chip swap, and type-aware Matrix/Quantity row hold actions + compact `2×2..4×4` Matrix Builder in `fx`.
+  - Sticky & recent unit pairs in `cv` with entry-bar & quantity prefill.
+  - **`"Calculate in scalk"` iOS Action Extension** (`com.theesfeld.scalk.action`) evaluating selected math directly from Safari, Mail, Notes, and PDFs.
+  - Dedicated **About scalk** sheet (`🄯 COPYLEFT 2027 william@theesfeld.net`, GNU GPLv3-or-later, GitHub links, version diagnostics).
+
 ## [1.0.0] - 2026-12-18
 
 ### Added

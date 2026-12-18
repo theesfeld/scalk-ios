@@ -466,8 +466,11 @@ fn build_container_expr(
                 let tail = items.pop().unwrap();
                 return Ok(Expr::new(ExprKind::DottedList(items, Box::new(tail)), span));
             }
-            // Check for algebraic PEMDAS grouping inside parens: `(2 + 3)`, `(x^2 + 1)`, `(pi/2)`, `(2pi)`
+            // Check for inline unit conversion (`5ft + 18in -> cm`), algebraic PEMDAS grouping, etc.
             if allow_math_syntax && !starts_with_unit_or_lisp_form(&items) {
+                if let Some(conv_expr) = try_parse_inline_conversion(&items, span, tolerant_preview) {
+                    return Ok(conv_expr);
+                }
                 let expanded = expand_math_sequence(&items, tolerant_preview);
                 if expanded.len() == 1 && (items.len() > 1 || expanded[0] != items[0]) {
                     return Ok(expanded.into_iter().next().unwrap());
@@ -503,6 +506,7 @@ fn starts_with_unit_or_lisp_form(items: &[Expr]) -> bool {
         | "define" | "lambda" | "fn" | "λ" | "let" | "let*" | "setq" | "set!" | "undef"
         | "reset!" | "cond" | "if" | "when" | "unless" | "begin" | "progn" | "and" | "or"
         | "doc" | "apropos" | "const-info" | "element" | "env"
+        | "__num-suffix" | "__num-unit-or-math" | "__duration"
     )
 }
 
@@ -554,6 +558,8 @@ fn group_top_level_lines(forms: &[Expr], tolerant_preview: bool) -> Vec<Expr> {
             out.push(def_expr);
         } else if starts_with_unit_or_lisp_form(slice) {
             out.push(Expr::new(ExprKind::List(slice.to_vec()), line_span));
+        } else if let Some(conv_expr) = try_parse_inline_conversion(slice, line_span, tolerant_preview) {
+            out.push(conv_expr);
         } else {
             let expanded = expand_math_sequence(slice, tolerant_preview);
             if expanded.len() == 1 {
@@ -654,6 +660,9 @@ fn finalize_math_expr_slice(items: &[Expr], span: Span, tolerant_preview: bool) 
             Expr::new(ExprKind::List(items.to_vec()), span)
         };
     }
+    if let Some(conv_expr) = try_parse_inline_conversion(items, span, tolerant_preview) {
+        return conv_expr;
+    }
     let expanded = expand_math_sequence(items, tolerant_preview);
     if expanded.len() == 1 {
         return expanded[0].clone();
@@ -664,6 +673,74 @@ fn finalize_math_expr_slice(items: &[Expr], span: Span, tolerant_preview: bool) 
         return expr;
     }
     Expr::new(ExprKind::List(expand_lisp_call_args(items, tolerant_preview)), span)
+}
+
+/// Detect inline unit conversion arrows (`5ft + 18in -> cm`, `120V * 12.5A -> kW`,
+/// `60mph -> m/s`, `30mpg -> L/100km`, `5ft -> in -> cm`) while keeping the RHS unit
+/// expression intact (never algebraically splitting `m/s` or `L/100km`).
+fn try_parse_inline_conversion(
+    items: &[Expr],
+    full_span: Span,
+    tolerant_preview: bool,
+) -> Option<Expr> {
+    if items.len() < 2 || starts_with_unit_or_lisp_form(items) {
+        return None;
+    }
+    let arrow_idx = items
+        .iter()
+        .rposition(|e| matches!(&e.kind, ExprKind::Sym(s) if s == "->"))?;
+    if arrow_idx == 0 {
+        return None;
+    }
+    let lhs_slice = &items[..arrow_idx];
+    let lhs_span = Span::new(
+        lhs_slice[0].span.off,
+        lhs_slice[lhs_slice.len() - 1]
+            .span
+            .end()
+            .saturating_sub(lhs_slice[0].span.off),
+        lhs_slice[0].span.line,
+        lhs_slice[0].span.col,
+    );
+    let lhs = finalize_math_expr_slice(lhs_slice, lhs_span, tolerant_preview);
+    let rhs_slice = &items[arrow_idx + 1..];
+    if rhs_slice.is_empty() {
+        return tolerant_preview.then_some(lhs);
+    }
+    let rhs_expr = if rhs_slice.len() == 1 {
+        rhs_slice[0].clone()
+    } else {
+        let mut joined = String::new();
+        let mut all_atom = true;
+        for part in rhs_slice {
+            match &part.kind {
+                ExprKind::Sym(s) | ExprKind::Num(s) | ExprKind::Str(s) => joined.push_str(s),
+                _ => {
+                    all_atom = false;
+                    break;
+                }
+            }
+        }
+        let rhs_span = Span::new(
+            rhs_slice[0].span.off,
+            rhs_slice[rhs_slice.len() - 1]
+                .span
+                .end()
+                .saturating_sub(rhs_slice[0].span.off),
+            rhs_slice[0].span.line,
+            rhs_slice[0].span.col,
+        );
+        if all_atom {
+            Expr::new(ExprKind::Str(joined), rhs_span)
+        } else {
+            finalize_math_expr_slice(rhs_slice, rhs_span, tolerant_preview)
+        }
+    };
+    let to_span = items[arrow_idx].span;
+    Some(Expr::new(
+        ExprKind::List(vec![Expr::new(ExprKind::Sym("to".to_string()), to_span), lhs, rhs_expr]),
+        full_span,
+    ))
 }
 
 /// Expand compact math arguments inside a prefix Lisp call (e.g. `(+ 2pi 1)`, `(+ 10-5 2)`,
@@ -710,7 +787,17 @@ fn is_adjacent_math_pair(prev: &Expr, next: &Expr) -> bool {
     if is_unicode_sqrt_sym(prev) && is_value_expr(next) {
         return true;
     }
+    if is_phasor_op_expr(prev) && is_value_expr(next) {
+        return true;
+    }
+    if is_value_expr(prev) && is_phasor_op_expr(next) {
+        return true;
+    }
     can_implicit_mul(prev, next)
+}
+
+fn is_phasor_op_expr(e: &Expr) -> bool {
+    matches!(&e.kind, ExprKind::Sym(s) if s == "∠" || s == "@")
 }
 
 fn is_unicode_sqrt_sym(e: &Expr) -> bool {
@@ -752,13 +839,56 @@ fn can_implicit_mul(prev: &Expr, next: &Expr) -> bool {
 /// 4. In preview mode, strips dangling trailing binary operators (`2 + `, `sin(3 +`).
 fn expand_math_sequence(items: &[Expr], tolerant_preview: bool) -> Vec<Expr> {
     let mut flat = Vec::with_capacity(items.len());
-    for item in items {
+    let mut idx = 0;
+    while idx < items.len() {
+        // Support spaced `<num> <unit>` literals (e.g. `-40 degF`, `24000 BTU/h`, `5 ft + 18 in -> cm`)
+        // while letting user variables shadow units and never touching infix operators.
+        if idx + 1 < items.len()
+            && let ExprKind::Num(ref num_s) = items[idx].kind
+            && !should_split_compact_math(num_s)
+            && let ExprKind::Sym(ref u_raw) = items[idx + 1].kind
+            && infix_prec(u_raw).is_none()
+            && u_raw != "->"
+            && u_raw != ":="
+            && !u_raw.starts_with('@')
+            && crate::engine::units::is_valid_unit_str(u_raw)
+        {
+            let sp = Span::new(
+                items[idx].span.off,
+                items[idx + 1].span.end().saturating_sub(items[idx].span.off),
+                items[idx].span.line,
+                items[idx].span.col,
+            );
+            if u_raw.contains('/') || u_raw.contains('^') || u_raw.contains('*') {
+                flat.push(Expr::new(
+                    ExprKind::List(vec![
+                        Expr::new(ExprKind::Sym("u".to_string()), sp),
+                        items[idx].clone(),
+                        Expr::new(ExprKind::Str(u_raw.clone()), items[idx + 1].span),
+                    ]),
+                    sp,
+                ));
+            } else {
+                flat.push(Expr::new(
+                    ExprKind::List(vec![
+                        Expr::new(ExprKind::Sym("__num-suffix".to_string()), sp),
+                        items[idx].clone(),
+                        items[idx + 1].clone(),
+                    ]),
+                    sp,
+                ));
+            }
+            idx += 2;
+            continue;
+        }
+        let item = &items[idx];
         match &item.kind {
             ExprKind::Sym(s) | ExprKind::Num(s) if should_split_compact_math(s) => {
                 split_compact_math_atom(s, item.span, &mut flat);
             }
             _ => flat.push(item.clone()),
         }
+        idx += 1;
     }
 
     // Collapse adjacent Unicode `√` right-to-left: `√9` -> `(sqrt 9)`, `√√16` -> `(sqrt (sqrt 16))`
@@ -878,7 +1008,103 @@ fn split_num_ident_suffix(s: &str) -> Option<(&str, &str)> {
         return None;
     }
     let first_ch = rest.chars().next()?;
-    if first_ch.is_alphabetic() || first_ch == '_' {
+    if first_ch.is_alphabetic() || first_ch == '_' || first_ch == '°' {
+        Some((num_part, rest))
+    } else {
+        None
+    }
+}
+
+/// Parse a compound duration literal such as `2h30m`, `1h15m30s`, `15m30s`, `1d12h`, `-2h30m`
+/// into an internal `(__duration sign num1 unit1 num2 unit2 ...)` AST node.
+/// Requires >= 2 contiguous time components in strictly descending unit order (`wk > d > h > m/min > s > ms`).
+fn try_parse_compound_duration(s: &str, span: Span) -> Option<Expr> {
+    if s.len() < 4 || s.starts_with('#') || s.starts_with('@') {
+        return None;
+    }
+    let (sign, body) = if let Some(r) = s.strip_prefix('-') {
+        ("-1", r)
+    } else if let Some(r) = s.strip_prefix('+') {
+        ("1", r)
+    } else {
+        ("1", s)
+    };
+    let bytes = body.as_bytes();
+    if bytes.is_empty() || !bytes[0].is_ascii_digit() {
+        return None;
+    }
+    // Reject radix prefixes (`0x`, `0b`, `0o`)
+    if bytes.len() >= 2 && bytes[0] == b'0' && matches!(bytes[1], b'x' | b'X' | b'b' | b'B' | b'o' | b'O') {
+        return None;
+    }
+    let mut pos = 0usize;
+    let mut prev_rank: u8 = u8::MAX;
+    let mut parts: Vec<(&str, &'static str)> = Vec::new();
+    for _ in 0..8 {
+        if pos >= bytes.len() {
+            break;
+        }
+        let num_start = pos;
+        let mut has_digit = false;
+        while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+            has_digit = true;
+            pos += 1;
+        }
+        if pos < bytes.len() && bytes[pos] == b'.' {
+            pos += 1;
+            while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+                has_digit = true;
+                pos += 1;
+            }
+        }
+        if !has_digit || pos >= bytes.len() {
+            return None;
+        }
+        let num_str = &body[num_start..pos];
+        let unit_start = pos;
+        while pos < bytes.len() && bytes[pos].is_ascii_alphabetic() {
+            pos += 1;
+        }
+        let unit_raw = &body[unit_start..pos];
+        let (rank, canon) = match unit_raw {
+            "wk" | "w" => (5u8, "wk"),
+            "d" | "day" => (4u8, "day"),
+            "h" | "hr" => (3u8, "h"),
+            "m" | "min" => (2u8, "min"),
+            "s" | "sec" => (1u8, "s"),
+            "ms" => (0u8, "ms"),
+            _ => return None,
+        };
+        if rank >= prev_rank {
+            return None;
+        }
+        prev_rank = rank;
+        parts.push((num_str, canon));
+    }
+    if pos != bytes.len() || parts.len() < 2 {
+        return None;
+    }
+    let mut items = Vec::with_capacity(2 + parts.len() * 2);
+    items.push(Expr::new(ExprKind::Sym("__duration".to_string()), span));
+    items.push(Expr::new(ExprKind::Num(sign.to_string()), span));
+    for (num_s, unit_s) in parts {
+        items.push(Expr::new(ExprKind::Num(num_s.to_string()), span));
+        items.push(Expr::new(ExprKind::Sym(unit_s.to_string()), span));
+    }
+    Some(Expr::new(ExprKind::List(items), span))
+}
+
+/// Detect whether `slice` is a leading number directly attached to a valid compound unit
+/// containing `/` or `^` (e.g. `25m/s`, `9.8m/s^2`, `100km/h`, `10m^2`, `20L/100km`).
+fn split_num_compound_unit(slice: &str) -> Option<(&str, &str)> {
+    if slice.len() < 4 || slice.starts_with('#') || slice.starts_with('@') || slice.starts_with("phys:") {
+        return None;
+    }
+    let (num_part, rest) = split_num_ident_suffix(slice)?;
+    if !rest.contains('/') && !rest.contains('^') {
+        return None;
+    }
+    if crate::engine::units::is_valid_unit_str(rest) {
         Some((num_part, rest))
     } else {
         None
@@ -931,7 +1157,7 @@ fn is_binary_minus_in_atom(s: &str, idx: usize, seg_start: usize, has_other_op: 
 }
 
 fn should_split_compact_math(s: &str) -> bool {
-    if s.len() < 2 || s.starts_with("phys:") || s.starts_with('#') {
+    if s.len() < 2 || s.starts_with("phys:") || s.starts_with('#') || s.starts_with('@') {
         return false;
     }
     let bytes = s.as_bytes();
@@ -943,7 +1169,7 @@ fn should_split_compact_math(s: &str) -> bool {
         return false;
     }
     // Preserve rectangular complex literals like `3+4i`, `1-2i`, `3.5+4.2i`
-    if s.ends_with('i') && !s.contains('*') && !s.contains('^') && !s.contains('/') {
+    if s.ends_with('i') && !s.contains('*') && !s.contains('^') && !s.contains('/') && !s.contains('=') {
         let body = &s[..s.len() - 1];
         if body.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'+' | b'-' | b'e' | b'E')) {
             return false;
@@ -952,10 +1178,19 @@ fn should_split_compact_math(s: &str) -> bool {
     if split_num_ident_suffix(s).is_some() {
         return true;
     }
-    // Check if there is a real binary math operator (`^`, `*`, `/`, non-exponent `+`, or binary `-`)
+    // Check if there is a real binary math operator (`^`, `*`, `/`, `=`, non-exponent `+`, or binary `-`)
     let mut has_other_op = false;
     for (idx, &b) in bytes.iter().enumerate() {
         if matches!(b, b'^' | b'*' | b'/') {
+            has_other_op = true;
+            break;
+        }
+        if b == b'='
+            && idx > 0
+            && idx + 1 < bytes.len()
+            && !matches!(bytes[idx - 1], b'!' | b'/' | b'<' | b'>' | b':' | b'=')
+            && !matches!(bytes[idx + 1], b'=' | b'>')
+        {
             has_other_op = true;
             break;
         }
@@ -993,10 +1228,56 @@ fn is_exact_rational_literal(s: &str) -> bool {
 }
 
 fn split_compact_math_atom(s: &str, base_span: Span, out: &mut Vec<Expr>) {
+    split_compact_math_atom_inner(s, base_span, out, true);
+}
+
+fn split_compact_math_atom_inner(
+    s: &str,
+    base_span: Span,
+    out: &mut Vec<Expr>,
+    allow_compound_unit: bool,
+) {
+    if allow_compound_unit
+        && let Some(dur) = try_parse_compound_duration(s, base_span)
+    {
+        out.push(dur);
+        return;
+    }
+    if allow_compound_unit
+        && let Some((num_part, unit_part)) = split_num_compound_unit(s)
+    {
+        let mut fallback_tokens = Vec::new();
+        split_compact_math_atom_inner(s, base_span, &mut fallback_tokens, false);
+        let fallback_expr = if fallback_tokens.len() == 1 {
+            fallback_tokens.pop().unwrap()
+        } else if is_algebraic_infix(&fallback_tokens)
+            && let Some(e) = shunting_yard_infix(&fallback_tokens, base_span)
+        {
+            e
+        } else {
+            Expr::new(ExprKind::List(fallback_tokens), base_span)
+        };
+        out.push(Expr::new(
+            ExprKind::List(vec![
+                Expr::new(ExprKind::Sym("__num-unit-or-math".to_string()), base_span),
+                Expr::new(ExprKind::Num(num_part.to_string()), base_span),
+                Expr::new(ExprKind::Str(unit_part.to_string()), base_span),
+                fallback_expr,
+            ]),
+            base_span,
+        ));
+        return;
+    }
+
     let bytes = s.as_bytes();
     let exact_byte_len = s.len() == base_span.len;
     let has_other_op = bytes.iter().enumerate().any(|(idx, &b)| {
         matches!(b, b'^' | b'*' | b'/')
+            || (b == b'='
+                && idx > 0
+                && idx + 1 < bytes.len()
+                && !matches!(bytes[idx - 1], b'!' | b'/' | b'<' | b'>' | b':' | b'=')
+                && !matches!(bytes[idx + 1], b'=' | b'>'))
             || (b == b'+'
                 && idx > 0
                 && !(matches!(bytes[idx - 1], b'e' | b'E')
@@ -1019,20 +1300,64 @@ fn split_compact_math_atom(s: &str, base_span: Span, out: &mut Vec<Expr>) {
         }
     };
 
-    let push_seg = |slice: &str, off_delta: usize, out: &mut Vec<Expr>| {
+    let push_seg = |slice: &str, off_delta: usize, followed_by_pow: bool, out: &mut Vec<Expr>| {
         if slice.is_empty() {
+            return;
+        }
+        let sp = make_span(off_delta, slice.len());
+        if allow_compound_unit
+            && let Some(dur) = try_parse_compound_duration(slice, sp)
+        {
+            out.push(dur);
+            return;
+        }
+        if allow_compound_unit
+            && let Some((num_part, unit_part)) = split_num_compound_unit(slice)
+        {
+            let mut fb_toks = Vec::new();
+            split_compact_math_atom_inner(slice, sp, &mut fb_toks, false);
+            let fb_expr = if fb_toks.len() == 1 {
+                fb_toks.pop().unwrap()
+            } else if is_algebraic_infix(&fb_toks)
+                && let Some(e) = shunting_yard_infix(&fb_toks, sp)
+            {
+                e
+            } else {
+                Expr::new(ExprKind::List(fb_toks), sp)
+            };
+            out.push(Expr::new(
+                ExprKind::List(vec![
+                    Expr::new(ExprKind::Sym("__num-unit-or-math".to_string()), sp),
+                    Expr::new(ExprKind::Num(num_part.to_string()), sp),
+                    Expr::new(ExprKind::Str(unit_part.to_string()), sp),
+                    fb_expr,
+                ]),
+                sp,
+            ));
             return;
         }
         if let Some((num_part, id_part)) = split_num_ident_suffix(slice) {
             let num_sp = make_span(off_delta, num_part.len());
             let mul_sp = make_span(off_delta + num_part.len(), 0);
             let id_sp = make_span(off_delta + num_part.len(), id_part.len());
-            out.push(Expr::new(ExprKind::Num(num_part.to_string()), num_sp));
-            out.push(Expr::new(ExprKind::Sym("*".to_string()), mul_sp));
-            out.push(Expr::new(ExprKind::Sym(id_part.to_string()), id_sp));
+            if followed_by_pow || !allow_compound_unit {
+                // Keep `2x^2` as `2 * (x^2)` when `^` binds to the identifier
+                out.push(Expr::new(ExprKind::Num(num_part.to_string()), num_sp));
+                out.push(Expr::new(ExprKind::Sym("*".to_string()), mul_sp));
+                out.push(Expr::new(ExprKind::Sym(id_part.to_string()), id_sp));
+            } else {
+                // Defer unit vs variable vs SI-suffix resolution to runtime so user vars shadow units/SI!
+                out.push(Expr::new(
+                    ExprKind::List(vec![
+                        Expr::new(ExprKind::Sym("__num-suffix".to_string()), sp),
+                        Expr::new(ExprKind::Num(num_part.to_string()), num_sp),
+                        Expr::new(ExprKind::Sym(id_part.to_string()), id_sp),
+                    ]),
+                    sp,
+                ));
+            }
             return;
         }
-        let sp = make_span(off_delta, slice.len());
         let kind = if crate::engine::lexer::looks_like_number(slice) {
             ExprKind::Num(slice.to_string())
         } else {
@@ -1043,8 +1368,39 @@ fn split_compact_math_atom(s: &str, base_span: Span, out: &mut Vec<Expr>) {
 
     while i < bytes.len() {
         let b = bytes[i];
+        // When scanning a segment that starts with a number followed by a compound unit (`25m/s+10m/s`),
+        // skip splitting on `/` and `^` inside that valid compound unit segment!
+        if allow_compound_unit && matches!(b, b'/' | b'^') && i > seg_start {
+            // Find end of current term (next `+`, binary `-`, `*`, `=`)
+            let mut term_end = i;
+            while term_end < bytes.len() {
+                let tb = bytes[term_end];
+                if tb == b'*'
+                    || tb == b'='
+                    || (tb == b'+' && term_end > seg_start)
+                    || (tb == b'-'
+                        && term_end > seg_start
+                        && bytes[term_end - 1] != b'^'
+                        && is_binary_minus_in_atom(s, term_end, seg_start, has_other_op))
+                {
+                    break;
+                }
+                term_end += 1;
+            }
+            if split_num_compound_unit(&s[seg_start..term_end]).is_some() {
+                i = term_end;
+                continue;
+            }
+        }
         let is_op = match b {
             b'^' | b'*' | b'/' => true,
+            b'=' if i > seg_start
+                && i + 1 < bytes.len()
+                && !matches!(bytes[i - 1], b'!' | b'/' | b'<' | b'>' | b':' | b'=')
+                && !matches!(bytes[i + 1], b'=' | b'>') =>
+            {
+                true
+            }
             b'+' if i > seg_start => {
                 let prev = bytes[i - 1];
                 !(matches!(prev, b'e' | b'E')
@@ -1055,9 +1411,9 @@ fn split_compact_math_atom(s: &str, base_span: Span, out: &mut Vec<Expr>) {
             _ => false,
         };
         if is_op {
-            push_seg(&s[seg_start..i], seg_start, out);
-            // Handle `**` as single exponent operator
             let op_len = if b == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'*' { 2 } else { 1 };
+            let is_pow_op = b == b'^' || (b == b'*' && op_len == 2);
+            push_seg(&s[seg_start..i], seg_start, is_pow_op, out);
             let op_sp = make_span(i, op_len);
             out.push(Expr::new(ExprKind::Sym(s[i..i + op_len].to_string()), op_sp));
             i += op_len;
@@ -1066,7 +1422,7 @@ fn split_compact_math_atom(s: &str, base_span: Span, out: &mut Vec<Expr>) {
             i += 1;
         }
     }
-    push_seg(&s[seg_start..], seg_start, out);
+    push_seg(&s[seg_start..], seg_start, false, out);
 }
 
 /// True when a bare line starts with a symbol/operator followed by arguments (not starting with `(`):
@@ -1081,10 +1437,12 @@ fn should_wrap_bare_prefix(items: &[Expr]) -> bool {
 const fn infix_prec(sym: &str) -> Option<(u8, bool)> {
     // Returns (precedence, right_associative)
     match sym.as_bytes() {
-        b"+-" => Some((0, false)),
-        b"+" | b"-" => Some((1, false)),
-        b"*" | b"/" | b"%" => Some((2, false)),
-        b"^" | b"**" => Some((3, true)),
+        b"=" => Some((0, false)),
+        b"+-" => Some((1, false)),
+        b"+" | b"-" => Some((2, false)),
+        b"*" | b"/" | b"%" => Some((3, false)),
+        b"^" | b"**" => Some((4, true)),
+        b"@" | [0xE2, 0x88, 0xA0] => Some((5, false)),
         _ => None,
     }
 }
@@ -1174,6 +1532,7 @@ fn apply_infix_op(vals: &mut Vec<Expr>, op: String, op_span: Span) -> Option<()>
     let fn_sym = match op.as_str() {
         "^" | "**" => "expt".to_string(),
         "%" => "mod".to_string(),
+        "∠" | "@" => "polar".to_string(),
         _ => op,
     };
     vals.push(Expr::new(

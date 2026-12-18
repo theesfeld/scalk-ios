@@ -152,6 +152,9 @@ public struct AppearanceSheet: View {
         .onDisappear {
             syncFeedbackTask?.cancel()
         }
+        .animation(.easeInOut(duration: 0.22), value: preferences.theme)
+        .animation(.easeInOut(duration: 0.22), value: preferences.outputAccent)
+        .animation(.easeInOut(duration: 0.22), value: preferences.customOutputHex)
     }
 
     // MARK: - Live Preview
@@ -273,7 +276,9 @@ public struct AppearanceSheet: View {
                     let isSelected = preferences.theme == theme
                     Button {
                         haptics.selectionChanged()
-                        preferences.theme = theme
+                        withAnimation(.easeInOut(duration: 0.22)) {
+                            preferences.theme = theme
+                        }
                     } label: {
                         HStack(spacing: 10) {
                             ZStack {
@@ -357,8 +362,10 @@ public struct AppearanceSheet: View {
                         let isSelected = !preferences.hasValidCustomOutputHex && preferences.outputAccent == accent
                         Button {
                             haptics.selectionChanged()
-                            preferences.selectOutputAccent(accent)
-                            customHexDraft = ""
+                            withAnimation(.easeInOut(duration: 0.22)) {
+                                preferences.selectOutputAccent(accent)
+                                customHexDraft = ""
+                            }
                         } label: {
                             VStack(spacing: 4) {
                                 ZStack {
@@ -403,17 +410,23 @@ public struct AppearanceSheet: View {
                         .onChange(of: customHexDraft) { _, newValue in
                             let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
                             if trimmed.isEmpty {
-                                preferences.customOutputHex = ""
+                                withAnimation(.easeInOut(duration: 0.22)) {
+                                    preferences.customOutputHex = ""
+                                }
                             } else if let normalized = normalizedCustomHex(trimmed) {
-                                preferences.customOutputHex = normalized
+                                withAnimation(.easeInOut(duration: 0.22)) {
+                                    preferences.customOutputHex = normalized
+                                }
                             }
                         }
 
                     if !customHexDraft.isEmpty {
                         Button {
                             haptics.utilityTap()
-                            customHexDraft = ""
-                            preferences.customOutputHex = ""
+                            withAnimation(.easeInOut(duration: 0.22)) {
+                                customHexDraft = ""
+                                preferences.customOutputHex = ""
+                            }
                         } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .font(.system(size: 16, weight: .semibold))
@@ -973,8 +986,10 @@ public struct AppearanceSheet: View {
             Button(role: .destructive) {
                 haptics.utilityTap()
                 focusedField = nil
-                preferences.resetAppearanceToDefaults()
-                customHexDraft = ""
+                withAnimation(.easeInOut(duration: 0.22)) {
+                    preferences.resetAppearanceToDefaults()
+                    customHexDraft = ""
+                }
             } label: {
                 Text("Reset Appearance Defaults")
                     .font(.caption.weight(.semibold))

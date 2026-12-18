@@ -21,6 +21,8 @@ public struct ScalkRootView: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     @State private var showConverterSheet = false
+    @State private var converterPrefillValue: String? = nil
+    @State private var converterPrefillUnit: String? = nil
     @State private var showFunctionsSheet = false
     @State private var showAppearanceSheet = false
     @State private var showNotebooksSheet = false
@@ -70,6 +72,9 @@ public struct ScalkRootView: View {
                     iPhonePortraitLayout(size: geo.size)
                 }
             }
+            .animation(.easeInOut(duration: 0.22), value: preferences.theme)
+            .animation(.easeInOut(duration: 0.22), value: preferences.outputAccent)
+            .animation(.easeInOut(duration: 0.22), value: preferences.customOutputHex)
         }
         .preferredColorScheme(preferences.theme.preferredColorScheme)
         .tint(palette.accent)
@@ -109,15 +114,21 @@ public struct ScalkRootView: View {
             store.syncWidgetAndLiveActivity(preferences: preferences, palette: palette)
         }
         // MARK: Sheets
-        .sheet(isPresented: $showConverterSheet) {
+        .sheet(isPresented: $showConverterSheet, onDismiss: {
+            converterPrefillValue = nil
+            converterPrefillUnit = nil
+        }) {
             UnitConverterSheet(
                 store: store,
                 preferences: preferences,
                 haptics: haptics,
-                palette: palette
+                palette: palette,
+                initialValue: converterPrefillValue,
+                initialUnit: converterPrefillUnit
             )
             .presentationDetents([.large])
             .presentationDragIndicator(.visible)
+            .presentationCornerRadius(28)
             .presentationBackground(palette.bgCanvas)
         }
         .sheet(isPresented: $showFunctionsSheet) {
@@ -129,6 +140,7 @@ public struct ScalkRootView: View {
             )
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
+            .presentationCornerRadius(28)
             .presentationBackground(palette.bgCanvas)
         }
         .sheet(isPresented: $showAppearanceSheet) {
@@ -142,6 +154,7 @@ public struct ScalkRootView: View {
             )
             .presentationDetents([.large])
             .presentationDragIndicator(.visible)
+            .presentationCornerRadius(28)
             .presentationBackground(palette.bgCanvas)
         }
         .sheet(isPresented: $showNotebooksSheet) {
@@ -156,6 +169,7 @@ public struct ScalkRootView: View {
             )
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
+            .presentationCornerRadius(28)
             .presentationBackground(palette.bgCanvas)
         }
         .sheet(isPresented: $showHelpSheet) {
@@ -167,6 +181,7 @@ public struct ScalkRootView: View {
             )
             .presentationDetents([.large])
             .presentationDragIndicator(.visible)
+            .presentationCornerRadius(28)
             .presentationBackground(palette.bgCanvas)
         }
         .sheet(isPresented: $showAboutSheet) {
@@ -177,6 +192,7 @@ public struct ScalkRootView: View {
             )
             .presentationDetents([.large])
             .presentationDragIndicator(.visible)
+            .presentationCornerRadius(28)
             .presentationBackground(palette.bgCanvas)
         }
         // MARK: File Import & Export (.scalk, .md, .json, .csv)
@@ -243,7 +259,7 @@ public struct ScalkRootView: View {
                     haptics: haptics,
                     palette: palette,
                     showScientificColumn: false,
-                    onOpenConverter: { showConverterSheet = true },
+                    onOpenConverter: { openConverter() },
                     onOpenFunctions: { showFunctionsSheet = true },
                     onToggleScratchpad: {
                         withAnimation(.spring(duration: 0.28)) {
@@ -277,7 +293,7 @@ public struct ScalkRootView: View {
                     haptics: haptics,
                     palette: palette,
                     showScientificColumn: true,
-                    onOpenConverter: { showConverterSheet = true },
+                    onOpenConverter: { openConverter() },
                     onOpenFunctions: { showFunctionsSheet = true },
                     onToggleScratchpad: {
                         withAnimation(.spring(duration: 0.28)) {
@@ -313,11 +329,16 @@ public struct ScalkRootView: View {
                 Divider().overlay(palette.borderSubtle)
             }
 
-            tapeView(showSidebarToggle: true)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            ZStack {
+                palette.bgCanvas
+                tapeView(showSidebarToggle: true)
+                    .frame(maxWidth: 720, maxHeight: .infinity)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             if !store.isScratchpadMode {
-                Divider().overlay(palette.borderSubtle)
+                let deckShape = RoundedRectangle(cornerRadius: 28, style: .continuous)
+                let deckWidth = size.width >= 900 ? min(500, size.width * 0.45) : min(360, size.width * 0.44)
 
                 VStack(spacing: 0) {
                     Spacer(minLength: 0)
@@ -327,7 +348,7 @@ public struct ScalkRootView: View {
                         haptics: haptics,
                         palette: palette,
                         showScientificColumn: size.width >= 900,
-                        onOpenConverter: { showConverterSheet = true },
+                        onOpenConverter: { openConverter() },
                         onOpenFunctions: { showFunctionsSheet = true },
                         onToggleScratchpad: {
                             withAnimation(.spring(duration: 0.28)) {
@@ -336,15 +357,30 @@ public struct ScalkRootView: View {
                         }
                     )
                     .frame(maxHeight: 520)
-                }
-                .frame(width: size.width >= 900 ? min(500, size.width * 0.46) : min(360, size.width * 0.44))
-                .padding(.vertical, 12)
-                .background {
-                    ZStack {
-                        palette.bgChrome.opacity(0.45)
+                    .padding(.top, 8)
+                    .padding(.bottom, 6)
+                    .background {
                         keypadAmbientBackdrop
+                            .clipShape(deckShape)
                     }
+                    .scalkGlassSurface(
+                        palette: palette,
+                        in: deckShape,
+                        tint: palette.isDark
+                            ? palette.bgSurface.opacity(0.28)
+                            : palette.bgSurface.opacity(0.42)
+                    )
+                    .shadow(
+                        color: palette.isHighContrast ? Color.clear : Color.black.opacity(palette.isDark ? 0.28 : 0.08),
+                        radius: 22,
+                        x: 0,
+                        y: 8
+                    )
                 }
+                .frame(width: deckWidth)
+                .padding(.vertical, 16)
+                .padding(.trailing, 16)
+                .padding(.leading, 8)
                 .transition(.move(edge: .trailing).combined(with: .opacity))
             }
         }
@@ -392,10 +428,19 @@ public struct ScalkRootView: View {
             },
             onOpenHelp: { showHelpSheet = true },
             onOpenAbout: { showAboutSheet = true },
-            onOpenConverter: { showConverterSheet = true },
+            onOpenConverter: { openConverter() },
+            onOpenConverterWith: { value, unit in
+                openConverter(value: value, unit: unit)
+            },
             onImportFile: { showFileImporter = true },
             onExportFormat: triggerExport(format:)
         )
+    }
+
+    private func openConverter(value: String? = nil, unit: String? = nil) {
+        converterPrefillValue = value
+        converterPrefillUnit = unit
+        showConverterSheet = true
     }
 
     private func triggerExport(format: ScalkExportFormat) {

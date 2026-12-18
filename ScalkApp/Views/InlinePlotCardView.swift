@@ -51,8 +51,47 @@ public struct PlottableFunctionInfo: Sendable, Equatable {
         return nil
     }
 
+    /// Extracts a 1-argument function info from a `ScalkUserBinding` if it represents a 1-arg function.
+    public static func fromUserBinding(_ binding: ScalkUserBinding) -> PlottableFunctionInfo? {
+        guard binding.isFunction, !binding.name.isEmpty else { return nil }
+        let sig = binding.signature.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Check `g(x)` or `g(x) = ...`
+        if let open = sig.firstIndex(of: "("),
+           let close = sig[sig.index(after: open)...].firstIndex(of: ")"),
+           !sig.hasPrefix("(") {
+            let inner = String(sig[sig.index(after: open)..<close]).trimmingCharacters(in: .whitespaces)
+            if !inner.isEmpty, !inner.contains(","), !inner.contains(where: { $0.isWhitespace }) {
+                return PlottableFunctionInfo(functionName: binding.name, sampleExpr: binding.name, varName: inner)
+            }
+            return nil
+        }
+
+        // Check `(g x)` or `(defun g (x) ...)`
+        if sig.hasPrefix("("), sig.hasSuffix(")") {
+            let inner = String(sig.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+            let parts = splitTopLevelSExprParts(inner)
+            if parts.count == 2, !parts[1].hasPrefix("("), !parts[1].contains("&") {
+                return PlottableFunctionInfo(functionName: binding.name, sampleExpr: binding.name, varName: parts[1])
+            }
+            if parts.count >= 3, (parts[0].lowercased() == "defun" || parts[0].lowercased() == "define") {
+                let params = unwrapParenAtoms(parts[2])
+                if params.count == 1 {
+                    return PlottableFunctionInfo(functionName: binding.name, sampleExpr: binding.name, varName: params[0])
+                }
+                return nil
+            }
+            return nil
+        }
+
+        // Fallback: if signature has no parens (bare name), assume 1-arg `x`
+        if !sig.contains("(") && !sig.contains(",") {
+            return PlottableFunctionInfo(functionName: binding.name, sampleExpr: binding.name, varName: "x")
+        }
+        return nil
+    }
+
     private static func parseLispOneArgFunction(_ expr: String) -> PlottableFunctionInfo? {
-        // Strip outer matching parentheses
         guard expr.hasPrefix("("), expr.hasSuffix(")") else { return nil }
         let inner = String(expr.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
         let tokens = splitTopLevelSExprParts(inner)
@@ -180,11 +219,12 @@ public struct PlottableFunctionInfo: Sendable, Equatable {
     }
 }
 
-// MARK: - Zero-Chrome Inline 2D Graphing Card
+// MARK: - Editorial Smart Inline 2D Graphing Card
 
 /// Compact inline Swift Charts 2D function plot embedded directly inside a tape card.
-/// Supports pinch-to-zoom, drag-to-scrub crosshair `(x, f(x))`, drag-to-pan mode,
-/// asymptote break handling, and 1-tap Reset Zoom / Collapse.
+/// Supports soft editorial area fills, catmull-Rom curves, root/extremum/y-intercept markers
+/// with 3% magnetic crosshair snap, `f'(x)` derivative overlay, shaded `∫` definite integral,
+/// `+ g(x)` multi-curve comparison with auto-detected intersections, pan/zoom, and auto-hiding hints.
 public struct InlinePlotCardView: View {
     let store: ScalkSessionStore
     let preferences: AppPreferences
@@ -200,9 +240,25 @@ public struct InlinePlotCardView: View {
         let y: Double
     }
 
+    private enum FeatureKind: String, Sendable {
+        case root = "Root"
+        case localMax = "Max"
+        case localMin = "Min"
+        case yIntercept = "y-int"
+        case intersection = "f=g"
+    }
+
+    private struct SnappableFeature: Identifiable, Equatable, Sendable {
+        let id: String
+        let x: Double
+        let y: Double
+        let kind: FeatureKind
+    }
+
     private static let defaultMinX: Double = -10.0
     private static let defaultMaxX: Double = 10.0
     private static let sampleCount: Int = 180
+    private static let analysisSampleCount: Int = 120
 
     @State private var xMin: Double = defaultMinX
     @State private var xMax: Double = defaultMaxX
@@ -211,8 +267,20 @@ public struct InlinePlotCardView: View {
     @State private var segments: [[PlotPoint]] = []
     @State private var allFinitePoints: [PlotPoint] = []
     @State private var selectedPoint: PlotPoint?
+    @State private var snappedFeature: SnappableFeature?
     @State private var lastCrosshairIndex: Int?
+    @State private var lastSnappedFeatureID: String?
     @State private var isPanMode: Bool = false
+    @State private var hasInteracted: Bool = false
+
+    // Smart analysis & overlays
+    @State private var analysis: ScalkFnAnalysis?
+    @State private var features: [SnappableFeature] = []
+    @State private var derivSegments: [[PlotPoint]] = []
+    @State private var showDerivative: Bool = false
+    @State private var showIntegral: Bool = false
+    @State private var overlayFunction: PlottableFunctionInfo?
+    @State private var overlaySegments: [[PlotPoint]] = []
 
     // Gesture baselines
     @State private var zoomStartDomain: (Double, Double)?
@@ -241,10 +309,24 @@ public struct InlinePlotCardView: View {
         abs(xMin - Self.defaultMinX) > 1e-6 || abs(xMax - Self.defaultMaxX) > 1e-6
     }
 
+    private var otherOneArgFunctions: [PlottableFunctionInfo] {
+        store.userBindings.compactMap { binding in
+            guard binding.name != info.functionName else { return nil }
+            return PlottableFunctionInfo.fromUserBinding(binding)
+        }
+    }
+
+    private var visibleFeatures: [SnappableFeature] {
+        features.filter { feat in
+            feat.x >= xMin && feat.x <= xMax && feat.y >= yMin && feat.y <= yMax
+        }
+    }
+
     public var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             plotHeader
             chartCanvas
+            smartToolsBar
             plotFooter
         }
         .padding(10)
@@ -257,13 +339,17 @@ public struct InlinePlotCardView: View {
                 .strokeBorder(palette.borderSubtle, lineWidth: palette.isHighContrast ? 1.5 : 1)
         )
         .onAppear {
-            resample()
+            resample(includeAnalysis: true)
         }
         .onChange(of: revisionToken) { _, _ in
-            resample()
+            if let currentOverlay = overlayFunction,
+               !otherOneArgFunctions.contains(where: { $0.functionName == currentOverlay.functionName }) {
+                overlayFunction = nil
+            }
+            resample(includeAnalysis: true)
         }
         .onChange(of: preferences.angleDeg) { _, _ in
-            resample()
+            resample(includeAnalysis: true)
         }
     }
 
@@ -277,24 +363,52 @@ public struct InlinePlotCardView: View {
             if let pt = selectedPoint {
                 Button {
                     haptics.evalSuccess()
-                    let val = formatCompact(pt.y)
-                    store.copyText(val, label: "Copied \(info.functionName)(\(formatCompact(pt.x))) = \(val)")
+                    let val = Self.formatCompact(pt.y)
+                    let xStr = Self.formatCompact(pt.x)
+                    store.copyText(val, label: "Copied \(info.functionName)(\(xStr)) = \(val)")
                 } label: {
-                    Text("\(info.varName)=\(formatCompact(pt.x))  \(info.functionName)=\(formatCompact(pt.y))")
-                        .scalkMonoFont(preferences.fontChoice, size: 11, weight: .semibold, relativeTo: .caption2)
-                        .foregroundStyle(palette.ok)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-                        .padding(.vertical, 4)
-                        .contentShape(Rectangle())
+                    HStack(spacing: 5) {
+                        if let snapped = snappedFeature {
+                            Text(snapped.kind.rawValue)
+                                .font(.system(size: 9.5, weight: .bold))
+                                .foregroundStyle(featureColor(for: snapped.kind))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(
+                                    Capsule()
+                                        .fill(featureColor(for: snapped.kind).opacity(palette.isDark ? 0.22 : 0.14))
+                                )
+                                .transition(.opacity.combined(with: .scale(scale: 0.9)))
+                        }
+
+                        Text("\(info.varName)=\(Self.formatCompact(pt.x))  \(info.functionName)=\(Self.formatCompact(pt.y))")
+                            .scalkMonoFont(preferences.fontChoice, size: 11, weight: .semibold, relativeTo: .caption2)
+                            .monospacedDigit()
+                            .contentTransition(.numericText())
+                            .foregroundStyle(snappedFeature.map { featureColor(for: $0.kind) } ?? palette.ok)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                    }
+                    .padding(.vertical, 4)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Copy traced value \(formatCompact(pt.y))")
+                .animation(.snappy(duration: 0.14), value: pt.x)
+                .accessibilityLabel("Copy traced value \(Self.formatCompact(pt.y))")
             } else {
-                Text("\(info.functionName)(\(info.varName))")
-                    .scalkMonoFont(preferences.fontChoice, size: 12, weight: .semibold, relativeTo: .caption)
-                    .foregroundStyle(palette.accent)
-                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    Text("\(info.functionName)(\(info.varName))")
+                        .scalkMonoFont(preferences.fontChoice, size: 12, weight: .semibold, relativeTo: .caption)
+                        .foregroundStyle(palette.accent)
+                        .lineLimit(1)
+
+                    if let overlay = overlayFunction {
+                        Text("vs \(overlay.functionName)")
+                            .scalkMonoFont(preferences.fontChoice, size: 11, weight: .semibold, relativeTo: .caption2)
+                            .foregroundStyle(palette.ok)
+                            .lineLimit(1)
+                    }
+                }
             }
 
             Spacer(minLength: 4)
@@ -306,6 +420,8 @@ public struct InlinePlotCardView: View {
                 panStartDomain = nil
                 if isPanMode {
                     selectedPoint = nil
+                    snappedFeature = nil
+                    lastSnappedFeatureID = nil
                 }
             } label: {
                 Image(systemName: isPanMode ? "hand.draw.fill" : "scope")
@@ -331,11 +447,13 @@ public struct InlinePlotCardView: View {
                     xMin = Self.defaultMinX
                     xMax = Self.defaultMaxX
                     selectedPoint = nil
+                    snappedFeature = nil
                     lastCrosshairIndex = nil
+                    lastSnappedFeatureID = nil
                     panStartDomain = nil
                     zoomStartDomain = nil
                     isMagnifying = false
-                    resample()
+                    resample(includeAnalysis: true)
                 } label: {
                     Image(systemName: "arrow.counterclockwise")
                         .font(.system(size: 12, weight: .semibold))
@@ -372,6 +490,8 @@ public struct InlinePlotCardView: View {
         let axisOpacity: Double = palette.isHighContrast ? 0.9 : (palette.isDark ? 0.55 : 0.68)
         let gridOpacity: Double = palette.isHighContrast ? 0.85 : (palette.isDark ? 0.55 : 0.78)
         let plotFill: Color = palette.isDark ? palette.bgCanvas.opacity(0.65) : palette.bgChrome.opacity(0.55)
+        let areaBaselineY: Double = min(max(0.0, yMin), yMax)
+        let crosshairColor: Color = snappedFeature.map { featureColor(for: $0.kind) } ?? palette.ok
 
         return ZStack {
             Chart {
@@ -387,7 +507,86 @@ public struct InlinePlotCardView: View {
                         .lineStyle(StrokeStyle(lineWidth: 1))
                 }
 
-                // Function curve broken cleanly at asymptotes / domain gaps
+                // Editorial soft vertical gradient fill OR definite integral shading toward y = 0
+                if showIntegral {
+                    ForEach(Array(segments.enumerated()), id: \.offset) { segIdx, segment in
+                        ForEach(segment) { point in
+                            AreaMark(
+                                x: .value("x", point.x),
+                                yStart: .value("Baseline", areaBaselineY),
+                                yEnd: .value("y", point.y),
+                                series: .value("IntegralSegment", "i\(segIdx)")
+                            )
+                            .foregroundStyle(
+                                LinearGradient(
+                                    colors: [
+                                        palette.ok.opacity(palette.isHighContrast ? 0.30 : 0.24),
+                                        palette.ok.opacity(palette.isHighContrast ? 0.12 : 0.05),
+                                    ],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                            )
+                            .interpolationMethod(.catmullRom)
+                        }
+                    }
+                } else if !palette.isHighContrast {
+                    ForEach(Array(segments.enumerated()), id: \.offset) { segIdx, segment in
+                        ForEach(segment) { point in
+                            AreaMark(
+                                x: .value("x", point.x),
+                                yStart: .value("Baseline", areaBaselineY),
+                                yEnd: .value("y", point.y),
+                                series: .value("FillSegment", "a\(segIdx)")
+                            )
+                            .foregroundStyle(
+                                LinearGradient(
+                                    colors: [
+                                        palette.accent.opacity(0.14),
+                                        Color.clear,
+                                    ],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                            )
+                            .interpolationMethod(.catmullRom)
+                        }
+                    }
+                }
+
+                // Derivative overlay f'(x) (dashed)
+                if showDerivative {
+                    ForEach(Array(derivSegments.enumerated()), id: \.offset) { segIdx, segment in
+                        ForEach(segment) { point in
+                            LineMark(
+                                x: .value("x", point.x),
+                                y: .value("y", point.y),
+                                series: .value("DerivSegment", "d\(segIdx)")
+                            )
+                            .foregroundStyle(palette.tokKeyword.opacity(palette.isHighContrast ? 1.0 : 0.85))
+                            .lineStyle(StrokeStyle(lineWidth: 1.6, lineCap: .round, lineJoin: .round, dash: [5, 4]))
+                            .interpolationMethod(.catmullRom)
+                        }
+                    }
+                }
+
+                // Second overlaid function g(x)
+                if overlayFunction != nil {
+                    ForEach(Array(overlaySegments.enumerated()), id: \.offset) { segIdx, segment in
+                        ForEach(segment) { point in
+                            LineMark(
+                                x: .value("x", point.x),
+                                y: .value("y", point.y),
+                                series: .value("OverlaySegment", "g\(segIdx)")
+                            )
+                            .foregroundStyle(palette.ok)
+                            .lineStyle(StrokeStyle(lineWidth: 2.0, lineCap: .round, lineJoin: .round))
+                            .interpolationMethod(.catmullRom)
+                        }
+                    }
+                }
+
+                // Primary function curve f(x) broken cleanly at asymptotes / domain gaps
                 ForEach(Array(segments.enumerated()), id: \.offset) { segIdx, segment in
                     ForEach(segment) { point in
                         LineMark(
@@ -397,11 +596,28 @@ public struct InlinePlotCardView: View {
                         )
                         .foregroundStyle(palette.accent)
                         .lineStyle(StrokeStyle(lineWidth: 2.2, lineCap: .round, lineJoin: .round))
-                        .interpolationMethod(.linear)
+                        .interpolationMethod(.catmullRom)
                     }
                 }
 
-                // Live crosshair & active sample highlight
+                // Quiet markers for roots, local extrema, y-intercept & f=g intersections
+                ForEach(visibleFeatures) { feat in
+                    PointMark(
+                        x: .value("Feature X", feat.x),
+                        y: .value("Feature Y", feat.y)
+                    )
+                    .foregroundStyle(palette.bgSurface)
+                    .symbolSize(48)
+
+                    PointMark(
+                        x: .value("Feature X", feat.x),
+                        y: .value("Feature Y", feat.y)
+                    )
+                    .foregroundStyle(featureColor(for: feat.kind))
+                    .symbolSize(24)
+                }
+
+                // Live crosshair & halo ring around active sample dot
                 if let pt = selectedPoint {
                     RuleMark(x: .value("Selected X", pt.x))
                         .foregroundStyle(palette.fgMuted.opacity(palette.isDark ? 0.6 : 0.75))
@@ -411,18 +627,28 @@ public struct InlinePlotCardView: View {
                         .foregroundStyle(palette.fgMuted.opacity(palette.isDark ? 0.4 : 0.55))
                         .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
 
+                    // Soft outer halo ring
+                    PointMark(
+                        x: .value("Selected X", pt.x),
+                        y: .value("Selected Y", pt.y)
+                    )
+                    .foregroundStyle(crosshairColor.opacity(palette.isHighContrast ? 0.38 : 0.24))
+                    .symbolSize(210)
+
+                    // Crisp inner cutout ring
                     PointMark(
                         x: .value("Selected X", pt.x),
                         y: .value("Selected Y", pt.y)
                     )
                     .foregroundStyle(palette.bgSurface)
-                    .symbolSize(92)
+                    .symbolSize(96)
 
+                    // Solid center crosshair dot
                     PointMark(
                         x: .value("Selected X", pt.x),
                         y: .value("Selected Y", pt.y)
                     )
-                    .foregroundStyle(palette.ok)
+                    .foregroundStyle(crosshairColor)
                     .symbolSize(48)
                 }
             }
@@ -434,7 +660,7 @@ public struct InlinePlotCardView: View {
                         .foregroundStyle(palette.borderSubtle.opacity(gridOpacity))
                     AxisValueLabel {
                         if let d = value.as(Double.self) {
-                            Text(formatAxisTick(d))
+                            Text(Self.formatAxisTick(d))
                                 .font(.system(size: 9, design: .monospaced))
                                 .foregroundStyle(palette.fgMuted)
                         }
@@ -447,7 +673,7 @@ public struct InlinePlotCardView: View {
                         .foregroundStyle(palette.borderSubtle.opacity(gridOpacity))
                     AxisValueLabel {
                         if let d = value.as(Double.self) {
-                            Text(formatAxisTick(d))
+                            Text(Self.formatAxisTick(d))
                                 .font(.system(size: 9, design: .monospaced))
                                 .foregroundStyle(palette.fgMuted)
                         }
@@ -474,6 +700,7 @@ public struct InlinePlotCardView: View {
                         .highPriorityGesture(
                             DragGesture(minimumDistance: 0)
                                 .onChanged { value in
+                                    markInteracted()
                                     guard !isMagnifying, let plotFrame = proxy.plotFrame else { return }
                                     let frame = geo[plotFrame]
                                     let plotWidth = max(1, frame.width)
@@ -487,7 +714,7 @@ public struct InlinePlotCardView: View {
                                             let dx = -Double(value.translation.width / plotWidth) * span
                                             xMin = base.0 + dx
                                             xMax = base.1 + dx
-                                            resample()
+                                            resample(includeAnalysis: false)
                                         }
                                     } else {
                                         let localX = min(max(0, value.location.x - frame.origin.x), frame.width)
@@ -496,12 +723,17 @@ public struct InlinePlotCardView: View {
                                     }
                                 }
                                 .onEnded { _ in
+                                    let wasPanning = panStartDomain != nil
                                     panStartDomain = nil
+                                    if wasPanning {
+                                        resample(includeAnalysis: true)
+                                    }
                                 }
                         )
                         .simultaneousGesture(
                             MagnifyGesture()
                                 .onChanged { value in
+                                    markInteracted()
                                     if !isMagnifying {
                                         isMagnifying = true
                                         panStartDomain = nil
@@ -517,11 +749,14 @@ public struct InlinePlotCardView: View {
                                     xMin = center - newHalf
                                     xMax = center + newHalf
                                     selectedPoint = nil
-                                    resample()
+                                    snappedFeature = nil
+                                    lastSnappedFeatureID = nil
+                                    resample(includeAnalysis: false)
                                 }
                                 .onEnded { _ in
                                     zoomStartDomain = nil
                                     isMagnifying = false
+                                    resample(includeAnalysis: true)
                                 }
                         )
                 }
@@ -537,29 +772,210 @@ public struct InlinePlotCardView: View {
                     .allowsHitTesting(false)
             }
         }
-        .frame(height: 168)
+        .frame(height: 172)
         .clipped()
+    }
+
+    // MARK: - Compact Smart Tool Pills (f'(x), ∫, + g(x))
+
+    private var smartToolsBar: some View {
+        let controlFill = palette.bgChrome.opacity(palette.isDark ? 0.78 : 0.94)
+        let controlBorder = palette.isHighContrast ? palette.borderControl : palette.borderSubtle
+        let candidates = otherOneArgFunctions
+
+        return HStack(spacing: 6) {
+            // f'(x) derivative toggle pill
+            Button {
+                haptics.selectionChanged()
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    showDerivative.toggle()
+                }
+                if showDerivative && analysis == nil {
+                    resample(includeAnalysis: true)
+                }
+            } label: {
+                Text("f′(\(info.varName))")
+                    .scalkMonoFont(preferences.fontChoice, size: 11, weight: .semibold, relativeTo: .caption2)
+                    .foregroundStyle(showDerivative ? palette.tokKeyword : palette.fgPrimary.opacity(0.85))
+                    .padding(.horizontal, 9)
+                    .frame(minHeight: 28)
+                    .background(
+                        Capsule()
+                            .fill(showDerivative ? palette.tokKeyword.opacity(palette.isDark ? 0.22 : 0.14) : controlFill)
+                    )
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(showDerivative ? palette.tokKeyword.opacity(0.6) : controlBorder, lineWidth: 1)
+                    )
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(showDerivative ? "Hide derivative curve" : "Show derivative curve")
+
+            // ∫ definite integral toggle pill (+ exact area readout)
+            Button {
+                haptics.selectionChanged()
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    showIntegral.toggle()
+                }
+                if showIntegral && analysis == nil {
+                    resample(includeAnalysis: true)
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Text("∫")
+                        .scalkMonoFont(preferences.fontChoice, size: 12, weight: .bold, relativeTo: .caption2)
+                    if showIntegral, let area = analysis?.integral, area.isFinite {
+                        Text("= \(Self.formatCompact(area))")
+                            .scalkMonoFont(preferences.fontChoice, size: 10.5, weight: .semibold, relativeTo: .caption2)
+                            .monospacedDigit()
+                            .contentTransition(.numericText())
+                    }
+                }
+                .foregroundStyle(showIntegral ? palette.ok : palette.fgPrimary.opacity(0.85))
+                .padding(.horizontal, 9)
+                .frame(minHeight: 28)
+                .background(
+                    Capsule()
+                        .fill(showIntegral ? palette.ok.opacity(palette.isDark ? 0.22 : 0.14) : controlFill)
+                )
+                .overlay(
+                    Capsule()
+                        .strokeBorder(showIntegral ? palette.ok.opacity(0.6) : controlBorder, lineWidth: 1)
+                )
+                .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .contextMenu {
+                if let area = analysis?.integral, area.isFinite {
+                    Button {
+                        haptics.evalSuccess()
+                        let formatted = Self.formatCompact(area)
+                        store.copyText(formatted, label: "Copied ∫ = \(formatted)")
+                    } label: {
+                        Label("Copy Area (\(Self.formatCompact(area)))", systemImage: "doc.on.doc")
+                    }
+                }
+            }
+            .accessibilityLabel(showIntegral ? "Hide definite integral shading" : "Shade definite integral")
+
+            // + g(x) multi-curve comparison pill
+            if !candidates.isEmpty {
+                Menu {
+                    if overlayFunction != nil {
+                        Button(role: .destructive) {
+                            haptics.selectionChanged()
+                            overlayFunction = nil
+                            overlaySegments = []
+                            resample(includeAnalysis: true)
+                        } label: {
+                            Label("Hide Overlay", systemImage: "eye.slash")
+                        }
+                        Divider()
+                    }
+                    ForEach(candidates, id: \.functionName) { candidate in
+                        Button {
+                            haptics.selectionChanged()
+                            overlayFunction = candidate
+                            resample(includeAnalysis: true)
+                        } label: {
+                            let isCurrent = overlayFunction?.functionName == candidate.functionName
+                            Label(
+                                "\(candidate.functionName)(\(candidate.varName))",
+                                systemImage: isCurrent ? "checkmark.circle.fill" : "waveform.path.ecg"
+                            )
+                        }
+                    }
+                } label: {
+                    let isActive = overlayFunction != nil
+                    Text(overlayFunction.map { "+\($0.functionName)(\($0.varName))" } ?? "+ g(x)")
+                        .scalkMonoFont(preferences.fontChoice, size: 11, weight: .semibold, relativeTo: .caption2)
+                        .foregroundStyle(isActive ? palette.ok : palette.fgPrimary.opacity(0.85))
+                        .padding(.horizontal, 9)
+                        .frame(minHeight: 28)
+                        .background(
+                            Capsule()
+                                .fill(isActive ? palette.ok.opacity(palette.isDark ? 0.22 : 0.14) : controlFill)
+                        )
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(isActive ? palette.ok.opacity(0.6) : controlBorder, lineWidth: 1)
+                        )
+                        .contentShape(Capsule())
+                }
+                .accessibilityLabel("Overlay another 1-argument function")
+            } else {
+                Button {
+                    haptics.utilityTap()
+                    store.showStatus("Define another 1-arg function (e.g. g(x) = x) to overlay")
+                } label: {
+                    Text("+ g(x)")
+                        .scalkMonoFont(preferences.fontChoice, size: 11, weight: .medium, relativeTo: .caption2)
+                        .foregroundStyle(palette.fgMuted.opacity(0.85))
+                        .padding(.horizontal, 9)
+                        .frame(minHeight: 28)
+                        .background(Capsule().fill(controlFill.opacity(0.65)))
+                        .overlay(Capsule().strokeBorder(controlBorder.opacity(0.7), lineWidth: 1))
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Overlay a second function")
+            }
+
+            Spacer(minLength: 0)
+        }
     }
 
     // MARK: - Footer
 
     private var plotFooter: some View {
-        HStack {
-            Text("[\(formatAxisTick(xMin)), \(formatAxisTick(xMax))]")
+        HStack(spacing: 8) {
+            Text("[\(Self.formatAxisTick(xMin)), \(Self.formatAxisTick(xMax))]")
                 .font(.system(size: 10, design: .monospaced))
                 .foregroundStyle(palette.fgMuted)
 
-            Spacer()
+            Spacer(minLength: 4)
 
-            Text(isPanMode ? "Drag to pan · Pinch to zoom" : "Drag to trace · Pinch to zoom")
-                .font(.system(size: 10, weight: .medium))
-                .foregroundStyle(palette.fgMuted.opacity(palette.isHighContrast ? 1.0 : 0.85))
+            if !hasInteracted {
+                Text(isPanMode ? "Drag to pan · Pinch to zoom" : "Drag to trace · Pinch to zoom")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(palette.fgMuted.opacity(palette.isHighContrast ? 1.0 : 0.85))
+                    .transition(.opacity)
+            } else if showIntegral, let area = analysis?.integral, area.isFinite {
+                Button {
+                    haptics.evalSuccess()
+                    let val = Self.formatCompact(area)
+                    store.copyText(val, label: "Copied ∫ = \(val)")
+                } label: {
+                    Text("Area \(Self.formatCompact(area))")
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(palette.ok)
+                }
+                .buttonStyle(.plain)
+            }
         }
     }
 
-    // MARK: - Sampling & Range Fitting
+    // MARK: - Sampling, Analysis & Range Fitting
 
-    private func resample() {
+    private func markInteracted() {
+        guard !hasInteracted else { return }
+        withAnimation(.easeOut(duration: 0.22)) {
+            hasInteracted = true
+        }
+    }
+
+    private func featureColor(for kind: FeatureKind) -> Color {
+        switch kind {
+        case .root: palette.accent
+        case .localMax, .localMin: palette.warn
+        case .yIntercept: palette.tokUnit
+        case .intersection: palette.ok
+        }
+    }
+
+    private func resample(includeAnalysis: Bool) {
         let rawSamples = store.sampleFunctionForPlot(
             expr: info.sampleExpr,
             varName: info.varName,
@@ -568,19 +984,198 @@ public struct InlinePlotCardView: View {
             count: Self.sampleCount
         )
 
+        var overlayRaw: [(x: Double, y: Double?)] = []
+        if let overlay = overlayFunction {
+            overlayRaw = store.sampleFunctionForPlot(
+                expr: overlay.sampleExpr,
+                varName: overlay.varName,
+                xMin: xMin,
+                xMax: xMax,
+                count: Self.sampleCount
+            )
+        }
+
         var finiteYs: [Double] = []
-        finiteYs.reserveCapacity(rawSamples.count)
+        finiteYs.reserveCapacity(rawSamples.count + overlayRaw.count)
         for sample in rawSamples {
             if let y = sample.y, y.isFinite {
                 finiteYs.append(y)
             }
         }
+        for sample in overlayRaw {
+            if let y = sample.y, y.isFinite {
+                finiteYs.append(y)
+            }
+        }
 
-        // Compute robust Y bounds so vertical asymptotes don't flatten the curve
-        let (fittedMin, fittedMax) = computeRobustYBounds(from: finiteYs)
+        let (fittedMin, fittedMax) = Self.computeRobustYBounds(from: finiteYs)
         yMin = fittedMin
         yMax = fittedMax
 
+        let (builtSegments, flatFinite) = Self.buildSegments(
+            from: rawSamples,
+            fittedMin: fittedMin,
+            fittedMax: fittedMax
+        )
+        segments = builtSegments
+        allFinitePoints = flatFinite
+
+        if !overlayRaw.isEmpty {
+            let (builtOverlay, _) = Self.buildSegments(
+                from: overlayRaw,
+                fittedMin: fittedMin,
+                fittedMax: fittedMax
+            )
+            overlaySegments = builtOverlay
+        } else {
+            overlaySegments = []
+        }
+
+        if includeAnalysis {
+            let fnAnalysis = store.analyzeFunction(
+                expr: info.sampleExpr,
+                variable: info.varName,
+                xMin: xMin,
+                xMax: xMax,
+                count: Self.analysisSampleCount
+            )
+            analysis = fnAnalysis
+
+            let derivPairs: [(x: Double, y: Double?)] = fnAnalysis.derivSamples.map { sample in
+                (x: sample.x, y: sample.y.isFinite ? sample.y : nil)
+            }
+            let (builtDeriv, _) = Self.buildSegments(
+                from: derivPairs,
+                fittedMin: fittedMin,
+                fittedMax: fittedMax
+            )
+            derivSegments = builtDeriv
+
+            features = buildFeatures(
+                from: fnAnalysis,
+                primaryRaw: rawSamples,
+                overlayRaw: overlayRaw,
+                ySpan: max(1e-9, fittedMax - fittedMin)
+            )
+        }
+
+        if let sel = selectedPoint {
+            updateCrosshair(near: sel.x, silent: true)
+        }
+    }
+
+    private func buildFeatures(
+        from fnAnalysis: ScalkFnAnalysis,
+        primaryRaw: [(x: Double, y: Double?)],
+        overlayRaw: [(x: Double, y: Double?)],
+        ySpan: Double
+    ) -> [SnappableFeature] {
+        var result: [SnappableFeature] = []
+        let dedupTol = max(1e-6, (xMax - xMin) * 0.008)
+
+        if fnAnalysis.ok {
+            for (idx, root) in fnAnalysis.roots.prefix(16).enumerated() where root.x.isFinite && root.y.isFinite {
+                result.append(
+                    SnappableFeature(
+                        id: "root_\(idx)_\(Self.formatCompact(root.x))",
+                        x: root.x,
+                        y: root.y,
+                        kind: .root
+                    )
+                )
+            }
+
+            for (idx, ext) in fnAnalysis.extrema.prefix(16).enumerated() where ext.x.isFinite && ext.y.isFinite {
+                let kind: FeatureKind = (ext.kind?.lowercased().contains("max") == true) ? .localMax : .localMin
+                result.append(
+                    SnappableFeature(
+                        id: "ext_\(kind.rawValue)_\(idx)_\(Self.formatCompact(ext.x))",
+                        x: ext.x,
+                        y: ext.y,
+                        kind: kind
+                    )
+                )
+            }
+
+            if let yInt = fnAnalysis.yIntercept, yInt.isFinite, xMin <= 0.0 && xMax >= 0.0 {
+                let alreadyAtOrigin = result.contains { abs($0.x) <= dedupTol && abs($0.y - yInt) <= ySpan * 0.03 }
+                if !alreadyAtOrigin {
+                    result.append(
+                        SnappableFeature(
+                            id: "yint_0",
+                            x: 0.0,
+                            y: yInt,
+                            kind: .yIntercept
+                        )
+                    )
+                }
+            }
+        }
+
+        // Auto-detect f(x) - g(x) zero crossings when overlay is active
+        if overlayFunction != nil, primaryRaw.count == overlayRaw.count, primaryRaw.count >= 2 {
+            var intersectionXs: [Double] = []
+            let asymptoteGuard = ySpan * 0.9
+
+            for i in 0..<(primaryRaw.count - 1) {
+                guard let f0 = primaryRaw[i].y, f0.isFinite,
+                      let f1 = primaryRaw[i + 1].y, f1.isFinite,
+                      let g0 = overlayRaw[i].y, g0.isFinite,
+                      let g1 = overlayRaw[i + 1].y, g1.isFinite
+                else { continue }
+
+                if abs(f1 - f0) > asymptoteGuard || abs(g1 - g0) > asymptoteGuard {
+                    continue
+                }
+
+                let d0 = f0 - g0
+                let d1 = f1 - g1
+                let x0 = primaryRaw[i].x
+                let x1 = primaryRaw[i + 1].x
+
+                if abs(d0) < 1e-12 {
+                    if !intersectionXs.contains(where: { abs($0 - x0) <= dedupTol }) {
+                        intersectionXs.append(x0)
+                        result.append(
+                            SnappableFeature(
+                                id: "ix_\(intersectionXs.count)_\(Self.formatCompact(x0))",
+                                x: x0,
+                                y: f0,
+                                kind: .intersection
+                            )
+                        )
+                    }
+                } else if d0 * d1 < 0 {
+                    let denom = abs(d0) + abs(d1)
+                    guard denom > 0 else { continue }
+                    let t = abs(d0) / denom
+                    let xi = x0 + t * (x1 - x0)
+                    let yi = f0 + t * (f1 - f0)
+                    if xi.isFinite && yi.isFinite,
+                       !intersectionXs.contains(where: { abs($0 - xi) <= dedupTol }) {
+                        intersectionXs.append(xi)
+                        result.append(
+                            SnappableFeature(
+                                id: "ix_\(intersectionXs.count)_\(Self.formatCompact(xi))",
+                                x: xi,
+                                y: yi,
+                                kind: .intersection
+                            )
+                        )
+                    }
+                }
+                if intersectionXs.count >= 16 { break }
+            }
+        }
+
+        return result
+    }
+
+    private static func buildSegments(
+        from rawSamples: [(x: Double, y: Double?)],
+        fittedMin: Double,
+        fittedMax: Double
+    ) -> ([[PlotPoint]], [PlotPoint]) {
         let ySpan = max(1e-9, fittedMax - fittedMin)
         let asymptoteJump = ySpan * 1.4
         let yClipLo = fittedMin - ySpan * 0.6
@@ -589,7 +1184,7 @@ public struct InlinePlotCardView: View {
         var builtSegments: [[PlotPoint]] = []
         var currentSegment: [PlotPoint] = []
         var flatFinite: [PlotPoint] = []
-        flatFinite.reserveCapacity(finiteYs.count)
+        flatFinite.reserveCapacity(rawSamples.count)
 
         for (index, sample) in rawSamples.enumerated() {
             guard let y = sample.y, y.isFinite, y >= yClipLo, y <= yClipHi else {
@@ -617,15 +1212,10 @@ public struct InlinePlotCardView: View {
             builtSegments.append(currentSegment)
         }
 
-        segments = builtSegments
-        allFinitePoints = flatFinite
-
-        if let sel = selectedPoint {
-            updateCrosshair(near: sel.x, silent: true)
-        }
+        return (builtSegments, flatFinite)
     }
 
-    private func computeRobustYBounds(from finiteYs: [Double]) -> (Double, Double) {
+    private static func computeRobustYBounds(from finiteYs: [Double]) -> (Double, Double) {
         guard !finiteYs.isEmpty else {
             return (-10.0, 10.0)
         }
@@ -635,7 +1225,6 @@ public struct InlinePlotCardView: View {
         var lo = sorted[loIdx]
         var hi = sorted[hiIdx]
 
-        // Prefer full min/max when there are no extreme outliers
         let rawMin = sorted[0]
         let rawMax = sorted[sorted.count - 1]
         let robustSpan = max(1e-6, hi - lo)
@@ -658,9 +1247,36 @@ public struct InlinePlotCardView: View {
     private func updateCrosshair(near targetX: Double, silent: Bool = false) {
         guard !allFinitePoints.isEmpty else {
             selectedPoint = nil
+            snappedFeature = nil
             return
         }
-        // Binary-style / linear scan over <=180 points is sub-microsecond
+
+        // Magnetic snap within 3% of visible domain width to roots / extrema / y-intercept / intersections
+        let snapThreshold = max(1e-12, (xMax - xMin) * 0.03)
+        var closestFeature: SnappableFeature?
+        var closestFeatureDist = Double.greatestFiniteMagnitude
+        for feat in visibleFeatures {
+            let dist = abs(feat.x - targetX)
+            if dist <= snapThreshold && dist < closestFeatureDist {
+                closestFeature = feat
+                closestFeatureDist = dist
+            }
+        }
+
+        if let feat = closestFeature {
+            if !silent, lastSnappedFeatureID != feat.id {
+                lastSnappedFeatureID = feat.id
+                lastCrosshairIndex = nil
+                haptics.selectionChanged()
+            }
+            snappedFeature = feat
+            selectedPoint = PlotPoint(id: -1, x: feat.x, y: feat.y)
+            return
+        }
+
+        snappedFeature = nil
+        lastSnappedFeatureID = nil
+
         var best = allFinitePoints[0]
         var bestDist = abs(best.x - targetX)
         for pt in allFinitePoints {
@@ -677,7 +1293,7 @@ public struct InlinePlotCardView: View {
         selectedPoint = best
     }
 
-    private func formatCompact(_ value: Double) -> String {
+    private static func formatCompact(_ value: Double) -> String {
         if abs(value) < 1e-12 { return "0" }
         if abs(value) >= 1e5 || abs(value) < 1e-3 {
             return String(format: "%.3g", value)
@@ -685,7 +1301,1013 @@ public struct InlinePlotCardView: View {
         return String(format: "%.4g", value)
     }
 
-    private func formatAxisTick(_ value: Double) -> String {
+    private static func formatAxisTick(_ value: Double) -> String {
+        if abs(value) < 1e-9 { return "0" }
+        if abs(value.rounded() - value) < 1e-6 && abs(value) < 1e5 {
+            return String(format: "%.0f", value)
+        }
+        return String(format: "%.3g", value)
+    }
+}
+
+// MARK: - Inline Data & Signal Plots (Vectors, linreg, fft, ode-table)
+
+/// Compact inline Swift Charts card for numeric vectors (sparkline / histogram + `μ` & `±1σ`),
+/// `linreg` OLS fits (scatter + trendline + `R²`), `fft` magnitude spectra, and `ode-table` trajectories.
+public struct InlineDataPlotCardView: View {
+    let entry: TapeEntry
+    let palette: ScalkPalette
+    let fontChoice: ScalkFontChoice
+    let haptics: HapticsEngine
+
+    private struct IndexedPoint: Identifiable, Sendable {
+        let id: Int
+        let x: Double
+        let y: Double
+        let secondaryText: String?
+    }
+
+    private struct HistogramBin: Identifiable, Sendable {
+        let id: Int
+        let lo: Double
+        let hi: Double
+        let mid: Double
+        let count: Int
+    }
+
+    private enum VectorStyle: String, Sendable {
+        case sparkline = "Line"
+        case histogram = "Hist"
+    }
+
+    private enum ParsedDataPlot: Sendable {
+        case vector(values: [Double], mean: Double, stdev: Double)
+        case linreg(slope: Double, intercept: Double, r2: Double, r: Double?, scatter: [IndexedPoint])
+        case fft(bins: [IndexedPoint])
+        case odeTable(points: [IndexedPoint])
+    }
+
+    @State private var vectorStyle: VectorStyle = .sparkline
+    @State private var tracedIndex: Int?
+    @State private var tracedPoint: IndexedPoint?
+    @State private var tracedBin: HistogramBin?
+    @State private var hasInteracted: Bool = false
+
+    public init(
+        entry: TapeEntry,
+        palette: ScalkPalette,
+        fontChoice: ScalkFontChoice,
+        haptics: HapticsEngine
+    ) {
+        self.entry = entry
+        self.palette = palette
+        self.fontChoice = fontChoice
+        self.haptics = haptics
+    }
+
+    /// Returns `true` for plottable numeric vectors (`[1, 2, 3, ...]`), `linreg`, `fft`, and `ode-table` rows.
+    public static func canPlot(entry: TapeEntry) -> Bool {
+        parse(entry: entry) != nil
+    }
+
+    private var parsed: ParsedDataPlot? {
+        Self.parse(entry: entry)
+    }
+
+    public var body: some View {
+        if let data = parsed {
+            VStack(alignment: .leading, spacing: 8) {
+                headerView(for: data)
+                chartBody(for: data)
+                footerView(for: data)
+            }
+            .padding(10)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(palette.bgSurface)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(palette.borderSubtle, lineWidth: palette.isHighContrast ? 1.5 : 1)
+            )
+        }
+    }
+
+    // MARK: - Header
+
+    @ViewBuilder
+    private func headerView(for data: ParsedDataPlot) -> some View {
+        let controlFill = palette.bgChrome.opacity(palette.isDark ? 0.85 : 0.96)
+        let controlBorder = palette.isHighContrast ? palette.borderControl : palette.borderSubtle
+
+        HStack(spacing: 6) {
+            switch data {
+            case .vector(let values, let mean, let stdev):
+                if vectorStyle == .histogram, let bin = tracedBin {
+                    Text("[\(Self.formatCompact(bin.lo)), \(Self.formatCompact(bin.hi))]  n=\(bin.count)")
+                        .scalkMonoFont(fontChoice, size: 11, weight: .semibold, relativeTo: .caption2)
+                        .monospacedDigit()
+                        .contentTransition(.numericText())
+                        .foregroundStyle(palette.ok)
+                        .lineLimit(1)
+                } else if let pt = tracedPoint {
+                    Text("i=\(pt.id)  y=\(Self.formatCompact(pt.y))")
+                        .scalkMonoFont(fontChoice, size: 11, weight: .semibold, relativeTo: .caption2)
+                        .monospacedDigit()
+                        .contentTransition(.numericText())
+                        .foregroundStyle(palette.ok)
+                        .lineLimit(1)
+                } else {
+                    Text("n=\(values.count)  μ=\(Self.formatCompact(mean))  σ=\(Self.formatCompact(stdev))")
+                        .scalkMonoFont(fontChoice, size: 11, weight: .semibold, relativeTo: .caption2)
+                        .monospacedDigit()
+                        .foregroundStyle(palette.accent)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                }
+
+                Spacer(minLength: 4)
+
+                if values.count >= 4 {
+                    HStack(spacing: 2) {
+                        ForEach([VectorStyle.sparkline, VectorStyle.histogram], id: \.rawValue) { style in
+                            let active = vectorStyle == style
+                            Button {
+                                haptics.selectionChanged()
+                                vectorStyle = style
+                                tracedPoint = nil
+                                tracedBin = nil
+                                tracedIndex = nil
+                            } label: {
+                                Text(style.rawValue)
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(active ? palette.accent : palette.fgMuted)
+                                    .padding(.horizontal, 8)
+                                    .frame(minHeight: 24)
+                                    .background(
+                                        Capsule()
+                                            .fill(active ? palette.accent.opacity(palette.isDark ? 0.22 : 0.14) : Color.clear)
+                                    )
+                                    .contentShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(2)
+                    .background(Capsule().fill(controlFill))
+                    .overlay(Capsule().strokeBorder(controlBorder, lineWidth: 1))
+                }
+
+            case .linreg(let slope, let intercept, let r2, _, _):
+                if let pt = tracedPoint {
+                    Text("x=\(Self.formatCompact(pt.x))  ŷ=\(Self.formatCompact(pt.y))")
+                        .scalkMonoFont(fontChoice, size: 11, weight: .semibold, relativeTo: .caption2)
+                        .monospacedDigit()
+                        .contentTransition(.numericText())
+                        .foregroundStyle(palette.ok)
+                        .lineLimit(1)
+                } else {
+                    let sign = intercept >= 0 ? "+" : "−"
+                    Text("y = \(Self.formatCompact(slope))x \(sign) \(Self.formatCompact(abs(intercept)))")
+                        .scalkMonoFont(fontChoice, size: 11, weight: .semibold, relativeTo: .caption2)
+                        .foregroundStyle(palette.accent)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                }
+
+                Spacer(minLength: 4)
+
+                Text("R² = \(Self.formatR2(r2))")
+                    .scalkMonoFont(fontChoice, size: 10.5, weight: .bold, relativeTo: .caption2)
+                    .monospacedDigit()
+                    .foregroundStyle(palette.ok)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Capsule().fill(palette.ok.opacity(palette.isDark ? 0.20 : 0.14)))
+                    .overlay(Capsule().strokeBorder(palette.ok.opacity(0.45), lineWidth: 1))
+
+            case .fft(let bins):
+                if let pt = tracedPoint {
+                    Text("k=\(pt.id)  |X|=\(Self.formatCompact(pt.y))")
+                        .scalkMonoFont(fontChoice, size: 11, weight: .semibold, relativeTo: .caption2)
+                        .monospacedDigit()
+                        .contentTransition(.numericText())
+                        .foregroundStyle(palette.ok)
+                        .lineLimit(1)
+                } else {
+                    let peak = bins.max(by: { $0.y < $1.y })
+                    Text("FFT · N=\(bins.count)  peak k=\(peak?.id ?? 0)")
+                        .scalkMonoFont(fontChoice, size: 11, weight: .semibold, relativeTo: .caption2)
+                        .foregroundStyle(palette.accent)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+
+            case .odeTable(let points):
+                if let pt = tracedPoint {
+                    Text("t=\(Self.formatCompact(pt.x))  y=\(Self.formatCompact(pt.y))")
+                        .scalkMonoFont(fontChoice, size: 11, weight: .semibold, relativeTo: .caption2)
+                        .monospacedDigit()
+                        .contentTransition(.numericText())
+                        .foregroundStyle(palette.ok)
+                        .lineLimit(1)
+                } else {
+                    Text("ODE Trajectory · \(points.count) pts")
+                        .scalkMonoFont(fontChoice, size: 11, weight: .semibold, relativeTo: .caption2)
+                        .foregroundStyle(palette.accent)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+            }
+        }
+    }
+
+    // MARK: - Chart Renderers
+
+    @ViewBuilder
+    private func chartBody(for data: ParsedDataPlot) -> some View {
+        switch data {
+        case .vector(let values, let mean, let stdev):
+            if vectorStyle == .histogram && values.count >= 4 {
+                histogramChart(values: values, mean: mean, stdev: stdev)
+            } else {
+                vectorSparklineChart(values: values, mean: mean, stdev: stdev)
+            }
+        case .linreg(let slope, let intercept, _, _, let scatter):
+            linregChart(slope: slope, intercept: intercept, scatter: scatter)
+        case .fft(let bins):
+            fftSpectrumChart(bins: bins)
+        case .odeTable(let points):
+            odeTrajectoryChart(points: points)
+        }
+    }
+
+    private func vectorSparklineChart(values: [Double], mean: Double, stdev: Double) -> some View {
+        let points: [IndexedPoint] = values.enumerated().map { idx, val in
+            IndexedPoint(id: idx, x: Double(idx), y: val, secondaryText: nil)
+        }
+        let loRaw = min(values.min() ?? 0, mean - stdev)
+        let hiRaw = max(values.max() ?? 1, mean + stdev)
+        let (yLo, yHi) = Self.paddedBounds(lo: loRaw, hi: hiRaw)
+        let baselineY = min(max(yLo, mean), yHi)
+
+        return Chart {
+            // μ & ±1σ dashed guides
+            RuleMark(y: .value("Mean", mean))
+                .foregroundStyle(palette.ok.opacity(palette.isHighContrast ? 0.95 : 0.8))
+                .lineStyle(StrokeStyle(lineWidth: 1.2, dash: [4, 3]))
+
+            if stdev > 1e-12 {
+                RuleMark(y: .value("+1σ", mean + stdev))
+                    .foregroundStyle(palette.warn.opacity(palette.isHighContrast ? 0.85 : 0.55))
+                    .lineStyle(StrokeStyle(lineWidth: 1, dash: [2, 3]))
+
+                RuleMark(y: .value("-1σ", mean - stdev))
+                    .foregroundStyle(palette.warn.opacity(palette.isHighContrast ? 0.85 : 0.55))
+                    .lineStyle(StrokeStyle(lineWidth: 1, dash: [2, 3]))
+            }
+
+            if !palette.isHighContrast {
+                ForEach(points) { pt in
+                    AreaMark(
+                        x: .value("Index", pt.x),
+                        yStart: .value("Base", baselineY),
+                        yEnd: .value("Value", pt.y)
+                    )
+                    .foregroundStyle(
+                        LinearGradient(
+                            colors: [palette.accent.opacity(0.14), Color.clear],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                    .interpolationMethod(.catmullRom)
+                }
+            }
+
+            ForEach(points) { pt in
+                LineMark(
+                    x: .value("Index", pt.x),
+                    y: .value("Value", pt.y)
+                )
+                .foregroundStyle(palette.accent)
+                .lineStyle(StrokeStyle(lineWidth: 2.0, lineCap: .round, lineJoin: .round))
+                .interpolationMethod(.catmullRom)
+
+                if points.count <= 24 {
+                    PointMark(
+                        x: .value("Index", pt.x),
+                        y: .value("Value", pt.y)
+                    )
+                    .foregroundStyle(palette.accent)
+                    .symbolSize(24)
+                }
+            }
+
+            if let pt = tracedPoint {
+                crosshairMarks(x: pt.x, y: pt.y)
+            }
+        }
+        .chartYScale(domain: yLo...yHi)
+        .modifier(DataChartChromeModifier(palette: palette))
+        .chartOverlay { proxy in
+            dragTraceOverlay(proxy: proxy, points: points)
+        }
+        .frame(height: 146)
+        .clipped()
+    }
+
+    private func histogramChart(values: [Double], mean: Double, stdev: Double) -> some View {
+        let bins = Self.buildHistogramBins(values: values)
+        let xLo = bins.first?.lo ?? 0
+        let xHi = bins.last?.hi ?? 1
+        let maxCount = max(1, bins.map(\.count).max() ?? 1)
+
+        return Chart {
+            ForEach(bins) { bin in
+                let isSelected = tracedBin?.id == bin.id
+                let inset = (bin.hi - bin.lo) * 0.06
+                RectangleMark(
+                    xStart: .value("Lo", bin.lo + inset),
+                    xEnd: .value("Hi", bin.hi - inset),
+                    yStart: .value("Zero", 0.0),
+                    yEnd: .value("Count", Double(bin.count))
+                )
+                .foregroundStyle(
+                    isSelected
+                        ? palette.ok.opacity(0.88)
+                        : palette.accent.opacity(palette.isHighContrast ? 0.9 : 0.68)
+                )
+                .cornerRadius(4)
+            }
+
+            if mean >= xLo && mean <= xHi {
+                RuleMark(x: .value("Mean", mean))
+                    .foregroundStyle(palette.ok)
+                    .lineStyle(StrokeStyle(lineWidth: 1.4, dash: [4, 3]))
+            }
+            if stdev > 1e-12 {
+                if mean - stdev >= xLo && mean - stdev <= xHi {
+                    RuleMark(x: .value("-1σ", mean - stdev))
+                        .foregroundStyle(palette.warn.opacity(0.75))
+                        .lineStyle(StrokeStyle(lineWidth: 1, dash: [2, 3]))
+                }
+                if mean + stdev >= xLo && mean + stdev <= xHi {
+                    RuleMark(x: .value("+1σ", mean + stdev))
+                        .foregroundStyle(palette.warn.opacity(0.75))
+                        .lineStyle(StrokeStyle(lineWidth: 1, dash: [2, 3]))
+                }
+            }
+        }
+        .chartXScale(domain: xLo...max(xLo + 1e-6, xHi))
+        .chartYScale(domain: 0...Double(maxCount) * 1.18)
+        .modifier(DataChartChromeModifier(palette: palette))
+        .chartOverlay { proxy in
+            GeometryReader { geo in
+                Rectangle()
+                    .fill(Color.clear)
+                    .contentShape(Rectangle())
+                    .highPriorityGesture(
+                        DragGesture(minimumDistance: 0)
+                            .onChanged { value in
+                                markInteracted()
+                                guard let plotFrame = proxy.plotFrame else { return }
+                                let frame = geo[plotFrame]
+                                let localX = min(max(0, value.location.x - frame.origin.x), frame.width)
+                                guard let targetX: Double = proxy.value(atX: localX) else { return }
+                                if let match = bins.min(by: { abs($0.mid - targetX) < abs($1.mid - targetX) }) {
+                                    if tracedBin?.id != match.id {
+                                        tracedBin = match
+                                        haptics.scrubTick()
+                                    }
+                                }
+                            }
+                    )
+            }
+        }
+        .frame(height: 146)
+        .clipped()
+    }
+
+    private func linregChart(slope: Double, intercept: Double, scatter: [IndexedPoint]) -> some View {
+        let xMin: Double
+        let xMax: Double
+        if let lo = scatter.map(\.x).min(), let hi = scatter.map(\.x).max(), hi > lo {
+            let pad = (hi - lo) * 0.08
+            xMin = lo - pad
+            xMax = hi + pad
+        } else {
+            xMin = 0
+            xMax = 10
+        }
+
+        let sampleCount = 48
+        let linePoints: [IndexedPoint] = (0..<sampleCount).map { i in
+            let t = Double(i) / Double(sampleCount - 1)
+            let x = xMin + t * (xMax - xMin)
+            return IndexedPoint(id: i, x: x, y: slope * x + intercept, secondaryText: nil)
+        }
+
+        let allYs = linePoints.map(\.y) + scatter.map(\.y)
+        let (yLo, yHi) = Self.paddedBounds(lo: allYs.min() ?? 0, hi: allYs.max() ?? 1)
+
+        return Chart {
+            ForEach(linePoints) { pt in
+                LineMark(
+                    x: .value("x", pt.x),
+                    y: .value("y", pt.y)
+                )
+                .foregroundStyle(palette.accent)
+                .lineStyle(StrokeStyle(lineWidth: 2.2, lineCap: .round))
+            }
+
+            ForEach(scatter) { pt in
+                PointMark(
+                    x: .value("x", pt.x),
+                    y: .value("y", pt.y)
+                )
+                .foregroundStyle(palette.bgSurface)
+                .symbolSize(60)
+
+                PointMark(
+                    x: .value("x", pt.x),
+                    y: .value("y", pt.y)
+                )
+                .foregroundStyle(palette.ok)
+                .symbolSize(34)
+            }
+
+            if let pt = tracedPoint {
+                crosshairMarks(x: pt.x, y: pt.y)
+            }
+        }
+        .chartXScale(domain: xMin...xMax)
+        .chartYScale(domain: yLo...yHi)
+        .modifier(DataChartChromeModifier(palette: palette))
+        .chartOverlay { proxy in
+            dragTraceOverlay(proxy: proxy, points: scatter.isEmpty ? linePoints : scatter)
+        }
+        .frame(height: 146)
+        .clipped()
+    }
+
+    private func fftSpectrumChart(bins: [IndexedPoint]) -> some View {
+        let maxMag = max(1e-6, bins.map(\.y).max() ?? 1)
+
+        return Chart {
+            ForEach(bins) { bin in
+                let isSelected = tracedPoint?.id == bin.id
+                BarMark(
+                    x: .value("Bin", bin.x),
+                    y: .value("|X|", bin.y),
+                    width: bins.count <= 24 ? .ratio(0.55) : .automatic
+                )
+                .foregroundStyle(
+                    isSelected
+                        ? palette.ok
+                        : palette.accent.opacity(palette.isHighContrast ? 0.95 : 0.78)
+                )
+                .cornerRadius(3)
+            }
+
+            if let pt = tracedPoint {
+                crosshairMarks(x: Double(pt.id), y: pt.y)
+            }
+        }
+        .chartYScale(domain: 0...(maxMag * 1.15))
+        .modifier(DataChartChromeModifier(palette: palette))
+        .chartOverlay { proxy in
+            dragTraceOverlay(proxy: proxy, points: bins)
+        }
+        .frame(height: 146)
+        .clipped()
+    }
+
+    private func odeTrajectoryChart(points: [IndexedPoint]) -> some View {
+        let xs = points.map(\.x)
+        let ys = points.map(\.y)
+        let xLo = xs.min() ?? 0
+        let xHi = max(xLo + 1e-6, xs.max() ?? 1)
+        let (yLo, yHi) = Self.paddedBounds(lo: ys.min() ?? 0, hi: ys.max() ?? 1)
+        let baselineY = min(max(0.0, yLo), yHi)
+
+        return Chart {
+            if yLo <= 0 && yHi >= 0 {
+                RuleMark(y: .value("Zero", 0.0))
+                    .foregroundStyle(palette.borderControl.opacity(0.55))
+                    .lineStyle(StrokeStyle(lineWidth: 1))
+            }
+
+            if !palette.isHighContrast {
+                ForEach(points) { pt in
+                    AreaMark(
+                        x: .value("t", pt.x),
+                        yStart: .value("Base", baselineY),
+                        yEnd: .value("y", pt.y)
+                    )
+                    .foregroundStyle(
+                        LinearGradient(
+                            colors: [palette.accent.opacity(0.14), Color.clear],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                    .interpolationMethod(.catmullRom)
+                }
+            }
+
+            ForEach(points) { pt in
+                LineMark(
+                    x: .value("t", pt.x),
+                    y: .value("y", pt.y)
+                )
+                .foregroundStyle(palette.accent)
+                .lineStyle(StrokeStyle(lineWidth: 2.1, lineCap: .round, lineJoin: .round))
+                .interpolationMethod(.catmullRom)
+
+                if points.count <= 32 {
+                    PointMark(
+                        x: .value("t", pt.x),
+                        y: .value("y", pt.y)
+                    )
+                    .foregroundStyle(palette.accent)
+                    .symbolSize(22)
+                }
+            }
+
+            if let pt = tracedPoint {
+                crosshairMarks(x: pt.x, y: pt.y)
+            }
+        }
+        .chartXScale(domain: xLo...xHi)
+        .chartYScale(domain: yLo...yHi)
+        .modifier(DataChartChromeModifier(palette: palette))
+        .chartOverlay { proxy in
+            dragTraceOverlay(proxy: proxy, points: points)
+        }
+        .frame(height: 146)
+        .clipped()
+    }
+
+    @ChartContentBuilder
+    private func crosshairMarks(x: Double, y: Double) -> some ChartContent {
+        RuleMark(x: .value("Trace X", x))
+            .foregroundStyle(palette.fgMuted.opacity(0.65))
+            .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
+
+        PointMark(x: .value("Trace X", x), y: .value("Trace Y", y))
+            .foregroundStyle(palette.ok.opacity(0.24))
+            .symbolSize(196)
+
+        PointMark(x: .value("Trace X", x), y: .value("Trace Y", y))
+            .foregroundStyle(palette.bgSurface)
+            .symbolSize(88)
+
+        PointMark(x: .value("Trace X", x), y: .value("Trace Y", y))
+            .foregroundStyle(palette.ok)
+            .symbolSize(44)
+    }
+
+    private func dragTraceOverlay(proxy: ChartProxy, points: [IndexedPoint]) -> some View {
+        GeometryReader { geo in
+            Rectangle()
+                .fill(Color.clear)
+                .contentShape(Rectangle())
+                .highPriorityGesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { value in
+                            markInteracted()
+                            guard !points.isEmpty, let plotFrame = proxy.plotFrame else { return }
+                            let frame = geo[plotFrame]
+                            let localX = min(max(0, value.location.x - frame.origin.x), frame.width)
+                            let targetX: Double
+                            if let val: Double = proxy.value(atX: localX) {
+                                targetX = val
+                            } else if let idxVal: Int = proxy.value(atX: localX) {
+                                targetX = Double(idxVal)
+                            } else {
+                                return
+                            }
+                            if let best = points.min(by: { abs($0.x - targetX) < abs($1.x - targetX) }) {
+                                if tracedIndex != best.id {
+                                    tracedIndex = best.id
+                                    tracedPoint = best
+                                    haptics.scrubTick()
+                                }
+                            }
+                        }
+                )
+        }
+    }
+
+    // MARK: - Footer
+
+    private func footerView(for data: ParsedDataPlot) -> some View {
+        HStack {
+            switch data {
+            case .vector(let values, _, _):
+                let lo = values.min() ?? 0
+                let hi = values.max() ?? 0
+                Text("min \(Self.formatCompact(lo)) · max \(Self.formatCompact(hi))")
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(palette.fgMuted)
+            case .linreg(_, _, _, let r, let scatter):
+                let rText = r.map { "r = \(Self.formatR2($0))" } ?? "OLS fit"
+                Text(scatter.isEmpty ? rText : "\(scatter.count) pts · \(rText)")
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(palette.fgMuted)
+            case .fft(let bins):
+                let maxMag = bins.map(\.y).max() ?? 0
+                Text("max |X| = \(Self.formatCompact(maxMag))")
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(palette.fgMuted)
+            case .odeTable(let points):
+                let t0 = points.first?.x ?? 0
+                let t1 = points.last?.x ?? 0
+                Text("t ∈ [\(Self.formatCompact(t0)), \(Self.formatCompact(t1))]")
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(palette.fgMuted)
+            }
+
+            Spacer(minLength: 4)
+
+            if !hasInteracted {
+                Text("Drag to inspect")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(palette.fgMuted.opacity(palette.isHighContrast ? 1.0 : 0.85))
+                    .transition(.opacity)
+            }
+        }
+    }
+
+    private func markInteracted() {
+        guard !hasInteracted else { return }
+        withAnimation(.easeOut(duration: 0.22)) {
+            hasInteracted = true
+        }
+    }
+
+    // MARK: - Safe Zero-Crash Data Parsers
+
+    private static func parse(entry: TapeEntry) -> ParsedDataPlot? {
+        guard !entry.isComment, let res = entry.result, res.ok else { return nil }
+
+        let exprLower = entry.expression.lowercased()
+        let rawText = (res.copyAscii.isEmpty ? res.primary : res.copyAscii)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawText.isEmpty else { return nil }
+
+        // 1. `linreg` output: `((slope m) (intercept b) (r2 r2) (r r))`
+        if let linreg = parseLinreg(rawText: rawText, expression: entry.expression) {
+            return linreg
+        }
+
+        // 2. `ode-table` or nested `[[t0 y0] [t1 y1] ...]` trajectory pairs
+        let isOdeExpr = exprLower.contains("ode-table")
+        if isOdeExpr || (res.typeName.lowercased() == "vector" && rawText.hasPrefix("[[")) {
+            if let pairs = parsePairTable(rawText), pairs.count >= 2 {
+                return .odeTable(points: pairs)
+            }
+        }
+
+        // 3. `fft` / `ifft` or complex vector `[re+imi ...]`
+        let isFFTExpr = exprLower.contains("fft")
+        if rawText.hasPrefix("["), rawText.hasSuffix("]"), !rawText.hasPrefix("[[") {
+            let tokens = splitFlatBracketTokens(rawText)
+            guard tokens.count >= 2, tokens.count <= 512 else { return nil }
+
+            let hasImaginary = tokens.contains(where: { $0.contains("i") || $0.contains("I") })
+            if isFFTExpr || hasImaginary {
+                var bins: [IndexedPoint] = []
+                bins.reserveCapacity(tokens.count)
+                var allParsed = true
+                for (idx, tok) in tokens.enumerated() {
+                    guard let c = parseComplexToken(tok) else {
+                        allParsed = false
+                        break
+                    }
+                    let mag = hypot(c.re, c.im)
+                    guard mag.isFinite else {
+                        allParsed = false
+                        break
+                    }
+                    bins.append(IndexedPoint(id: idx, x: Double(idx), y: mag, secondaryText: tok))
+                }
+                if allParsed && bins.count >= 2 {
+                    return .fft(bins: bins)
+                }
+            }
+
+            // 4. Real numeric vector `[1 2 3 ...]` or `[1, 2, 3, ...]`
+            var reals: [Double] = []
+            reals.reserveCapacity(tokens.count)
+            for tok in tokens {
+                guard let v = parseRealToken(tok), v.isFinite else {
+                    return nil
+                }
+                reals.append(v)
+            }
+            guard reals.count >= 2 else { return nil }
+            let mean = reals.reduce(0, +) / Double(reals.count)
+            let sumSq = reals.reduce(0.0) { acc, v in
+                let d = v - mean
+                return acc + d * d
+            }
+            let stdev = reals.count > 1 ? sqrt(sumSq / Double(reals.count - 1)) : 0.0
+            return .vector(values: reals, mean: mean, stdev: stdev)
+        }
+
+        return nil
+    }
+
+    private static func parseLinreg(rawText: String, expression: String) -> ParsedDataPlot? {
+        guard rawText.contains("slope"), rawText.contains("intercept") else { return nil }
+        guard let slope = extractAssocNumber(key: "slope", from: rawText),
+              let intercept = extractAssocNumber(key: "intercept", from: rawText)
+        else { return nil }
+
+        let r = extractAssocNumber(key: "r", from: rawText)
+        let r2 = extractAssocNumber(key: "r2", from: rawText) ?? (r.map { $0 * $0 } ?? 1.0)
+        guard slope.isFinite, intercept.isFinite, r2.isFinite else { return nil }
+
+        // Opportunistically extract inline scatter vectors e.g. `(linreg [1 2 3] [2.1 3.9 6.2])`
+        let inlineVectors = extractInlineNumericVectors(from: expression)
+        var scatter: [IndexedPoint] = []
+        if inlineVectors.count >= 2 {
+            let xs = inlineVectors[0]
+            let ys = inlineVectors[1]
+            if xs.count == ys.count && xs.count >= 2 {
+                scatter = zip(xs, ys).enumerated().map { idx, pair in
+                    IndexedPoint(id: idx, x: pair.0, y: pair.1, secondaryText: nil)
+                }
+            }
+        }
+        return .linreg(slope: slope, intercept: intercept, r2: r2, r: r, scatter: scatter)
+    }
+
+    private static func extractAssocNumber(key: String, from raw: String) -> Double? {
+        let needle = "(\(key) "
+        guard let range = raw.range(of: needle) else { return nil }
+        let after = raw[range.upperBound...]
+        guard let closeIdx = after.firstIndex(of: ")") else { return nil }
+        let valToken = String(after[..<closeIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+        return parseRealToken(valToken)
+    }
+
+    private static func extractInlineNumericVectors(from expr: String) -> [[Double]] {
+        var result: [[Double]] = []
+        var current = ""
+        var depth = 0
+        for ch in expr {
+            if ch == "[" {
+                if depth == 0 {
+                    current = "["
+                } else {
+                    current.append(ch)
+                }
+                depth += 1
+            } else if ch == "]" {
+                if depth > 0 {
+                    depth -= 1
+                    current.append(ch)
+                    if depth == 0 {
+                        let tokens = splitFlatBracketTokens(current)
+                        let reals = tokens.compactMap(parseRealToken)
+                        if reals.count == tokens.count && reals.count >= 2 {
+                            result.append(reals)
+                        }
+                        current = ""
+                    }
+                }
+            } else if depth > 0 {
+                current.append(ch)
+            }
+        }
+        return result
+    }
+
+    private static func parsePairTable(_ raw: String) -> [IndexedPoint]? {
+        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("["), trimmed.hasSuffix("]") else { return nil }
+        trimmed.removeFirst()
+        trimmed.removeLast()
+
+        var points: [IndexedPoint] = []
+        var inside = false
+        var current = ""
+        for ch in trimmed {
+            if ch == "[" {
+                inside = true
+                current = ""
+            } else if ch == "]" {
+                if inside {
+                    let parts = current
+                        .replacingOccurrences(of: ",", with: " ")
+                        .split(whereSeparator: { $0.isWhitespace })
+                        .map(String.init)
+                    guard parts.count == 2,
+                          let t = parseRealToken(parts[0]), t.isFinite,
+                          let y = parseRealToken(parts[1]), y.isFinite
+                    else { return nil }
+                    points.append(IndexedPoint(id: points.count, x: t, y: y, secondaryText: nil))
+                    inside = false
+                    if points.count > 512 { break }
+                }
+            } else if inside {
+                current.append(ch)
+            }
+        }
+        return points.count >= 2 ? points : nil
+    }
+
+    private static func splitFlatBracketTokens(_ raw: String) -> [String] {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard s.hasPrefix("["), s.hasSuffix("]") else { return [] }
+        s.removeFirst()
+        s.removeLast()
+        if s.contains("[") || s.contains("]") || s.contains("\"") {
+            return []
+        }
+        return s
+            .replacingOccurrences(of: ",", with: " ")
+            .split(whereSeparator: { $0.isWhitespace })
+            .map(String.init)
+    }
+
+    private static func parseRealToken(_ raw: String) -> Double? {
+        let cleaned = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "−", with: "-")
+        guard !cleaned.isEmpty else { return nil }
+        if let direct = Double(cleaned), direct.isFinite {
+            return direct
+        }
+        // Exact rational `a/b`
+        if let slash = cleaned.firstIndex(of: "/"),
+           cleaned.firstIndex(of: "/") == cleaned.lastIndex(of: "/") {
+            let numStr = String(cleaned[..<slash])
+            let denStr = String(cleaned[cleaned.index(after: slash)...])
+            if let num = Double(numStr), let den = Double(denStr), den != 0 {
+                let ratio = num / den
+                return ratio.isFinite ? ratio : nil
+            }
+        }
+        return nil
+    }
+
+    private static func parseComplexToken(_ raw: String) -> (re: Double, im: Double)? {
+        let cleaned = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "−", with: "-")
+            .replacingOccurrences(of: "I", with: "i")
+        guard !cleaned.isEmpty else { return nil }
+
+        if let real = parseRealToken(cleaned) {
+            return (re: real, im: 0.0)
+        }
+        guard cleaned.hasSuffix("i") else { return nil }
+        let body = String(cleaned.dropLast())
+
+        if body.isEmpty || body == "+" { return (re: 0.0, im: 1.0) }
+        if body == "-" { return (re: 0.0, im: -1.0) }
+
+        // Find last binary `+` or `-` not at index 0 and not immediately after `e`/`E`
+        let chars = Array(body)
+        var splitIdx: Int?
+        for i in stride(from: chars.count - 1, through: 1, by: -1) {
+            let c = chars[i]
+            if c == "+" || c == "-" {
+                let prev = chars[i - 1]
+                if prev != "e" && prev != "E" {
+                    splitIdx = i
+                    break
+                }
+            }
+        }
+
+        if let splitIdx {
+            let rePart = String(chars[0..<splitIdx])
+            let imPart = String(chars[splitIdx..<chars.count])
+            guard let re = parseRealToken(rePart) else { return nil }
+            let im: Double
+            if imPart == "+" {
+                im = 1.0
+            } else if imPart == "-" {
+                im = -1.0
+            } else if let parsedIm = parseRealToken(imPart) {
+                im = parsedIm
+            } else {
+                return nil
+            }
+            return (re: re, im: im)
+        } else {
+            // Pure imaginary like `3.5i` or `-2/3i`
+            guard let im = parseRealToken(body) else { return nil }
+            return (re: 0.0, im: im)
+        }
+    }
+
+    private static func buildHistogramBins(values: [Double]) -> [HistogramBin] {
+        guard let lo = values.min(), let hi = values.max(), !values.isEmpty else { return [] }
+        let n = values.count
+        let binCount = min(max(4, Int(ceil(log2(Double(n)) + 1.0))), 12)
+        let span = max(1e-6, hi - lo)
+        let step = span / Double(binCount)
+        var counts = [Int](repeating: 0, count: binCount)
+
+        for v in values {
+            var idx = Int((v - lo) / step)
+            if idx < 0 { idx = 0 }
+            if idx >= binCount { idx = binCount - 1 }
+            counts[idx] += 1
+        }
+
+        return (0..<binCount).map { i in
+            let bLo = lo + Double(i) * step
+            let bHi = lo + Double(i + 1) * step
+            return HistogramBin(id: i, lo: bLo, hi: bHi, mid: (bLo + bHi) * 0.5, count: counts[i])
+        }
+    }
+
+    private static func paddedBounds(lo: Double, hi: Double) -> (Double, Double) {
+        if abs(hi - lo) < 1e-9 {
+            let pad = max(1.0, abs(lo) * 0.2)
+            return (lo - pad, hi + pad)
+        }
+        let pad = (hi - lo) * 0.14
+        return (lo - pad, hi + pad)
+    }
+
+    private static func formatCompact(_ value: Double) -> String {
+        if abs(value) < 1e-12 { return "0" }
+        if abs(value) >= 1e5 || abs(value) < 1e-3 {
+            return String(format: "%.3g", value)
+        }
+        return String(format: "%.4g", value)
+    }
+
+    private static func formatR2(_ value: Double) -> String {
+        String(format: "%.4f", value)
+    }
+}
+
+private struct DataChartChromeModifier: ViewModifier {
+    let palette: ScalkPalette
+
+    func body(content: Content) -> some View {
+        let gridOpacity: Double = palette.isHighContrast ? 0.85 : (palette.isDark ? 0.55 : 0.78)
+        let plotFill: Color = palette.isDark ? palette.bgCanvas.opacity(0.65) : palette.bgChrome.opacity(0.55)
+
+        content
+            .chartXAxis {
+                AxisMarks(values: .automatic(desiredCount: 4)) { value in
+                    AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
+                        .foregroundStyle(palette.borderSubtle.opacity(gridOpacity))
+                    AxisValueLabel {
+                        if let d = value.as(Double.self) {
+                            Text(Self.tick(d))
+                                .font(.system(size: 9, design: .monospaced))
+                                .foregroundStyle(palette.fgMuted)
+                        } else if let i = value.as(Int.self) {
+                            Text("\(i)")
+                                .font(.system(size: 9, design: .monospaced))
+                                .foregroundStyle(palette.fgMuted)
+                        }
+                    }
+                }
+            }
+            .chartYAxis {
+                AxisMarks(values: .automatic(desiredCount: 4)) { value in
+                    AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
+                        .foregroundStyle(palette.borderSubtle.opacity(gridOpacity))
+                    AxisValueLabel {
+                        if let d = value.as(Double.self) {
+                            Text(Self.tick(d))
+                                .font(.system(size: 9, design: .monospaced))
+                                .foregroundStyle(palette.fgMuted)
+                        } else if let i = value.as(Int.self) {
+                            Text("\(i)")
+                                .font(.system(size: 9, design: .monospaced))
+                                .foregroundStyle(palette.fgMuted)
+                        }
+                    }
+                }
+            }
+            .chartPlotStyle { plotArea in
+                plotArea
+                    .background(plotFill)
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(
+                                palette.borderSubtle.opacity(palette.isHighContrast ? 0.9 : 0.6),
+                                lineWidth: 1
+                            )
+                    )
+            }
+    }
+
+    private static func tick(_ value: Double) -> String {
         if abs(value) < 1e-9 { return "0" }
         if abs(value.rounded() - value) < 1e-6 && abs(value) < 1e5 {
             return String(format: "%.0f", value)

@@ -226,6 +226,9 @@ public struct NotebookSidebarView: View {
         } message: {
             Text(exportErrorMessage ?? "")
         }
+        .animation(.easeInOut(duration: 0.22), value: preferences.theme)
+        .animation(.easeInOut(duration: 0.22), value: preferences.outputAccent)
+        .animation(.easeInOut(duration: 0.22), value: preferences.customOutputHex)
     }
 
     // MARK: - iCloud Drive Sync Status Banner

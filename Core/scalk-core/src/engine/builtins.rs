@@ -12,7 +12,7 @@ use crate::engine::big::{Complex, Float, Integer};
 
 use crate::engine::chem::{lookup_element_by_name_or_sym, lookup_element_by_z, parse_formula_counts};
 use crate::engine::constants::lookup_phys_const;
-use crate::engine::dim::DimVec;
+use crate::engine::dim::{DimVec, UnitTag};
 use crate::engine::dsp::{convolve_or_correlate, fft_vec};
 use crate::engine::limits::{MAX_LIST_LEN, MAX_MPZ_BITS};
 use crate::engine::linalg;
@@ -24,11 +24,10 @@ use crate::engine::num::{
 use crate::engine::poly::poly_roots;
 use crate::engine::span::{Diagnostic, EvalResult, Span};
 use crate::engine::special;
-use crate::engine::units::{coherent_si_symbol, parse_unit_expr, prettify_unit_label};
+use crate::engine::units::{coherent_si_symbol, parse_unit_expr};
 use crate::engine::value::{
-    AngleMode, ComplexVal, FormatMode, FormatOpts, MatrixVal, Quantity, UncVal, Val,
-    format_float_str, make_exact_val, make_inexact_val, make_si_quantity,
-    quantity_display_magnitude,
+    AngleMode, ComplexVal, FormatMode, FormatOpts, MatrixVal, UncVal, Val,
+    format_eng_quantity, format_float_str, make_exact_val, make_inexact_val, make_si_quantity,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -234,7 +233,7 @@ pub const BUILTIN_DOCS: &[BuiltinDoc] = &[
     BuiltinDoc { name: "eye", sig: "(eye n)", summary: "n×n identity matrix", cat: DocCat::Math },
     BuiltinDoc { name: "det", sig: "(det A)", summary: "Matrix determinant (exact on rationals)", cat: DocCat::Math },
     BuiltinDoc { name: "inv", sig: "(inv A)", summary: "Matrix inverse A^-1", cat: DocCat::Math },
-    BuiltinDoc { name: "solve", sig: "(solve A b)", summary: "Solve linear system A*x = b", cat: DocCat::Math },
+    BuiltinDoc { name: "solve", sig: "solve(lhs = rhs, x [, [lo hi]]) | (solve A b)", summary: "Solve algebraic/nonlinear equation or linear system A*x = b", cat: DocCat::Math },
     BuiltinDoc { name: "rank", sig: "(rank A)", summary: "Matrix rank via RREF", cat: DocCat::Math },
     BuiltinDoc { name: "rref", sig: "(rref A)", summary: "Reduced row echelon form", cat: DocCat::Math },
     BuiltinDoc { name: "lu", sig: "(lu A)", summary: "LU decomposition with partial pivoting -> ((L L) (U U) (P P) (sign s))", cat: DocCat::Math },
@@ -278,6 +277,9 @@ pub const BUILTIN_DOCS: &[BuiltinDoc] = &[
     BuiltinDoc { name: "molar-mass", sig: "(molar-mass \"H2SO4\")", summary: "Molar mass in g/mol (supports (), [], hydrates ·)", cat: DocCat::ConstElem },
     BuiltinDoc { name: "formula-counts", sig: "(formula-counts \"Fe2(SO4)3\")", summary: "Element atom counts alist from chemical formula", cat: DocCat::ConstElem },
     BuiltinDoc { name: "const-info", sig: "(const-info 'phys:G)", summary: "CODATA 2022 constant value, unit, and uncertainty", cat: DocCat::ConstElem },
+    BuiltinDoc { name: "today", sig: "today | (today)", summary: "Current UTC Gregorian calendar date", cat: DocCat::Eng },
+    BuiltinDoc { name: "date-diff", sig: "(date-diff d1 d2)", summary: "Exact days between two Gregorian calendar dates", cat: DocCat::Eng },
+    BuiltinDoc { name: "date?", sig: "(date? x)", summary: "True if x is a Gregorian calendar date", cat: DocCat::Math },
     // Bitwise, Radix & Formatting
     BuiltinDoc { name: "bit-and", sig: "(bit-and a b ...)", summary: "Bitwise AND on integers", cat: DocCat::Eng },
     BuiltinDoc { name: "bit-or", sig: "(bit-or a b ...)", summary: "Bitwise OR on integers", cat: DocCat::Eng },
@@ -584,13 +586,63 @@ pub fn call_builtin(
         }
         "polar" => {
             check_arity(name, args, 2, span)?;
-            let r = expect_float(&args[0], ctx.prec, "polar", span)?;
-            let mut th = expect_float(&args[1], ctx.prec, "polar", span)?;
-            if ctx.angle_mode == AngleMode::Deg {
-                let pi = Float::with_val(ctx.prec, crate::engine::big::float::Constant::Pi);
-                th = th * pi / 180;
+            let (angle_rad, exact_quadrant) = match &args[1] {
+                Val::Qty(q) if q.tag == UnitTag::AngleDeg => {
+                    let deg = q.mag.to_float(ctx.prec).ok_or_else(|| {
+                        Diagnostic::type_err(span, "'polar' angle must be real")
+                    })?;
+                    let quad = exact_deg_quadrant(&deg);
+                    let pi = Float::with_val(ctx.prec, crate::engine::big::float::Constant::Pi);
+                    (deg * pi / 180, quad)
+                }
+                Val::Qty(q) if q.tag == UnitTag::AngleRad => {
+                    let rad = q.mag.to_float(ctx.prec).ok_or_else(|| {
+                        Diagnostic::type_err(span, "'polar' angle must be real")
+                    })?;
+                    (rad, None)
+                }
+                Val::Qty(q) => {
+                    return Err(Diagnostic::dimension(
+                        span,
+                        format!("'polar' angle expects angle unit (°/deg/rad), got [{}]", q.disp_pretty),
+                    ));
+                }
+                other => {
+                    let mut th = expect_float(other, ctx.prec, "polar", span)?;
+                    let quad = if ctx.angle_mode == AngleMode::Deg {
+                        let q = exact_deg_quadrant(&th);
+                        let pi = Float::with_val(ctx.prec, crate::engine::big::float::Constant::Pi);
+                        th = th * pi / 180;
+                        q
+                    } else {
+                        None
+                    };
+                    (th, quad)
+                }
+            };
+            let (cos_v, sin_v) = match exact_quadrant {
+                Some(0) => (Float::with_val(ctx.prec, 1), Float::with_val(ctx.prec, 0)),
+                Some(1) => (Float::with_val(ctx.prec, 0), Float::with_val(ctx.prec, 1)),
+                Some(2) => (Float::with_val(ctx.prec, -1), Float::with_val(ctx.prec, 0)),
+                Some(3) => (Float::with_val(ctx.prec, 0), Float::with_val(ctx.prec, -1)),
+                _ => (angle_rad.clone().cos(), angle_rad.sin()),
+            };
+            if let Val::Qty(q) = &args[0] {
+                let r = q.mag.to_float(ctx.prec).ok_or_else(|| {
+                    Diagnostic::type_err(span, "'polar' magnitude must be real")
+                })?;
+                let mut out = q.clone();
+                out.mag = Box::new(Val::complex_float(Complex::with_val(
+                    ctx.prec,
+                    (&r * cos_v, &r * sin_v),
+                )));
+                return Ok(Val::Qty(out));
             }
-            Ok(Val::complex_float(Complex::with_val(ctx.prec, (&r * th.clone().cos(), &r * th.sin()))))
+            let r = expect_float(&args[0], ctx.prec, "polar", span)?;
+            Ok(Val::complex_float(Complex::with_val(
+                ctx.prec,
+                (&r * cos_v, &r * sin_v),
+            )))
         }
         "re" | "im" | "conj" | "arg" => eval_complex_accessor(name, args, ctx, span),
         // Special Functions & PRNG
@@ -913,6 +965,19 @@ pub fn call_builtin(
             check_arity(name, args, 1, span)?;
             let seq = expect_seq(&args[0], "poly-roots", span)?;
             Ok(Val::Vec(poly_roots(seq, ctx, span)?))
+        }
+        "date-diff" => {
+            check_arity(name, args, 2, span)?;
+            let (Val::Date(d1), Val::Date(d2)) = (&args[0], &args[1]) else {
+                return Err(Diagnostic::type_err(
+                    span,
+                    "'date-diff' expects two calendar dates (e.g. date-diff(@2026-01-01, @2026-12-31))",
+                ));
+            };
+            let diff = d2
+                .checked_sub(*d1)
+                .ok_or_else(|| Diagnostic::overflow(span, "Date difference overflow"))?;
+            Ok(crate::engine::num::make_days_qty(diff))
         }
         // Units, Uncertainty, Chemistry, Constants
         "si" | "si-base" | "dim" | "same-dim?" | "+-" | "val" | "err" | "rel-err"
@@ -1552,51 +1617,28 @@ fn eval_bitwise_and_format(
     }
 }
 
-fn format_eng_quantity(q: &Quantity, opts: FormatOpts) -> String {
-    let base_sym = coherent_si_symbol(q.dim, false);
-    let mag_f = quantity_display_magnitude(
-        &Quantity {
-            disp_scale: crate::engine::units::ScaleVal::one(),
-            disp_offset: None,
-            ..q.clone()
-        },
-        opts.precision,
-    )
-    .to_float(opts.precision)
-    .unwrap_or_else(|| Float::with_val(opts.precision, 0));
-
-    let abs_m = mag_f.clone().abs();
-    if abs_m.is_zero() || !abs_m.is_finite() || base_sym.contains('/') || base_sym.contains('*') || base_sym.contains('^') {
-        let s = format_float_str(&mag_f, FormatOpts { mode: FormatMode::Eng, ..opts });
-        let u = if opts.pretty_units { prettify_unit_label(&base_sym) } else { base_sym };
-        return format!("{s} {u}");
+/// Detect exact multiples of 90° (`0°`, `90°`, `180°`, `270°`, `-90°`, etc.) so phasor literals
+/// like `120∠0°` and `10∠90°` produce exact zeros without `1e-77` trig rounding residue.
+fn exact_deg_quadrant(deg: &Float) -> Option<u8> {
+    if !deg.is_finite() {
+        return None;
     }
-    let exp10 = abs_m.log10().floor().to_integer().and_then(|n| n.to_i32()).unwrap_or(0);
-    let eng_exp = exp10.div_euclid(3) * 3;
-    let prefix = match eng_exp {
-        15 => Some(("P", "P")),
-        12 => Some(("T", "T")),
-        9 => Some(("G", "G")),
-        6 => Some(("M", "M")),
-        3 => Some(("k", "k")),
-        0 => Some(("", "")),
-        -3 => Some(("m", "m")),
-        -6 => Some(("u", "μ")),
-        -9 => Some(("n", "n")),
-        -12 => Some(("p", "p")),
-        -15 => Some(("f", "f")),
-        _ => None,
-    };
-    if let Some((pa, pp)) = prefix {
-        let scaled = mag_f / Float::with_val(opts.precision, 10).pow(eng_exp);
-        let num_s = format_float_str(&scaled, FormatOpts { mode: FormatMode::Auto, ..opts });
-        let p_str = if opts.pretty_units { pp } else { pa };
-        let u_str = if opts.pretty_units { prettify_unit_label(&base_sym) } else { base_sym };
-        format!("{num_s} {p_str}{u_str}")
-    } else {
-        let s = format_float_str(&mag_f, FormatOpts { mode: FormatMode::Eng, ..opts });
-        format!("{s} {}", if opts.pretty_units { prettify_unit_label(&base_sym) } else { base_sym })
+    let f = deg.to_f64();
+    if f.abs() > 1e12 {
+        return None;
     }
+    let r = f.round();
+    if (f - r).abs() > 1e-13 {
+        return None;
+    }
+    let iv = r as i64;
+    if iv % 90 != 0 {
+        return None;
+    }
+    if *deg != Float::with_val(deg.prec(), iv) {
+        return None;
+    }
+    Some(((iv / 90).rem_euclid(4)) as u8)
 }
 
 fn eval_collections_and_preds(op: &str, args: &[Val], ctx: NumCtx, span: Span) -> EvalResult<Val> {
@@ -1845,6 +1887,7 @@ fn eval_collections_and_preds(op: &str, args: &[Val], ctx: NumCtx, span: Span) -
         "inexact?" => { check_arity(op, args, 1, span)?; Ok(Val::Bool(args[0].is_number() && !args[0].is_exact())) }
         "qty?" => { check_arity(op, args, 1, span)?; Ok(Val::Bool(matches!(args[0], Val::Qty(_)))) }
         "unc?" => { check_arity(op, args, 1, span)?; Ok(Val::Bool(matches!(args[0], Val::Unc(_)))) }
+        "date?" => { check_arity(op, args, 1, span)?; Ok(Val::Bool(matches!(args[0], Val::Date(_)))) }
         "list?" => { check_arity(op, args, 1, span)?; Ok(Val::Bool(matches!(args[0], Val::List(_) | Val::Nil))) }
         "pair?" | "cons?" => { check_arity(op, args, 1, span)?; Ok(Val::Bool(matches!(&args[0], Val::List(xs) if !xs.is_empty()))) }
         "empty?" | "null?" => { check_arity(op, args, 1, span)?; Ok(Val::Bool(matches!(&args[0], Val::Nil) || matches!(&args[0], Val::List(xs) | Val::Vec(xs) if xs.is_empty()))) }

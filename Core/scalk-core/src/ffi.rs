@@ -143,6 +143,29 @@ struct UserBindingJson {
 }
 
 #[derive(Serialize)]
+struct FnPointJson {
+    x: f64,
+    y: f64,
+}
+
+#[derive(Serialize)]
+struct FnExtremumJson {
+    x: f64,
+    y: f64,
+    kind: &'static str,
+}
+
+#[derive(Serialize)]
+struct FnAnalysisJson {
+    ok: bool,
+    roots: Vec<FnPointJson>,
+    extrema: Vec<FnExtremumJson>,
+    y_intercept: Option<f64>,
+    integral: Option<f64>,
+    deriv_samples: Vec<FnPointJson>,
+}
+
+#[derive(Serialize)]
 struct ToggleCommentJson {
     text: String,
     cursor_byte: usize,
@@ -166,6 +189,7 @@ fn val_type_slug(val: &Val) -> &'static str {
         Val::Complex(_) => "complex",
         Val::Unc(_) => "unc",
         Val::Qty(_) => "qty",
+        Val::Date(_) => "date",
         Val::Sym(_) => "sym",
         Val::Str(_) => "str",
         Val::List(_) => "list",
@@ -815,6 +839,53 @@ pub unsafe extern "C" fn scalk_sample_fn_f64( // SAFETY: FFI contract documented
         engine.inner.sample_fn_f64(src, var, x_min, x_max, out_slice)
     }))
     .unwrap_or(0)
+}
+
+/// # Safety
+/// `engine` must be null or valid from `scalk_engine_new`; `expr` and `var` must be null or valid
+/// NUL-terminated UTF-8 C strings. The returned string must be freed with `scalk_string_free`.
+// SAFETY: Exported C ABI symbol `scalk_analyze_fn_json`; null-checked, bounded, and panic-guarded.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn scalk_analyze_fn_json( // SAFETY: FFI contract documented above.
+    engine: *mut ScalkEngine,
+    expr: *const c_char,
+    var: *const c_char,
+    x_min: f64,
+    x_max: f64,
+    sample_count: usize,
+) -> *mut c_char {
+    const EMPTY_ERR: &str = r#"{"ok":false,"roots":[],"extrema":[],"y_intercept":null,"integral":null,"deriv_samples":[]}"#;
+    let out = catch_unwind(AssertUnwindSafe(|| {
+        if engine.is_null() || expr.is_null() {
+            return EMPTY_ERR.to_string();
+        }
+        let Some(src) = read_c_str(expr) else {
+            return EMPTY_ERR.to_string();
+        };
+        let var_name = read_c_str(var).unwrap_or("x");
+        // SAFETY: `engine` is a valid, uniquely accessed pointer returned by `scalk_engine_new`.
+        let eng = unsafe { &mut *engine };
+        let res = eng.inner.analyze_fn(src, var_name, x_min, x_max, sample_count);
+        let payload = FnAnalysisJson {
+            ok: res.ok,
+            roots: res.roots.into_iter().map(|p| FnPointJson { x: p.x, y: p.y }).collect(),
+            extrema: res
+                .extrema
+                .into_iter()
+                .map(|e| FnExtremumJson { x: e.x, y: e.y, kind: e.kind })
+                .collect(),
+            y_intercept: res.y_intercept,
+            integral: res.integral,
+            deriv_samples: res
+                .deriv_samples
+                .into_iter()
+                .map(|p| FnPointJson { x: p.x, y: p.y })
+                .collect(),
+        };
+        serde_json::to_string(&payload).unwrap_or_else(|_| EMPTY_ERR.to_string())
+    }))
+    .unwrap_or_else(|_| EMPTY_ERR.to_string());
+    to_c_string(out)
 }
 
 /// # Safety

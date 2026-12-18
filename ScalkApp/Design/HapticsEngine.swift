@@ -61,6 +61,15 @@ public final class HapticsEngine {
         #endif
     }
 
+    /// Pre-warms light and medium impact generators on touch-down so Taptic Engine has zero cold-start latency.
+    public func prepareForKeyPress() {
+        guard isEnabled else { return }
+        #if canImport(UIKit)
+        lightImpact.prepare()
+        mediumImpact.prepare()
+        #endif
+    }
+
     /// Trigger a tactile key click by semantic category.
     public func keyClick(_ style: ScalkKeyHapticStyle) {
         switch style {

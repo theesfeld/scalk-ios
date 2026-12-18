@@ -318,6 +318,50 @@ pub fn tokenize(src: &str, include_comments: bool) -> EvalResult<Vec<Token>> {
             continue;
         }
 
+        // Unicode phasor angle operator `∠` (U+2220)
+        if b == 0xE2 && i + 2 < bytes.len() && bytes[i + 1] == 0x88 && bytes[i + 2] == 0xA0 {
+            tokens.push(Token {
+                kind: TokKind::Sym("∠".to_string()),
+                span: Span::new(i, 3, line, col),
+            });
+            i += 3;
+            col = col.saturating_add(1);
+            continue;
+        }
+
+        // Unicode right arrow `→` (U+2192) -> `->` (inline unit conversion)
+        if b == 0xE2 && i + 2 < bytes.len() && bytes[i + 1] == 0x86 && bytes[i + 2] == 0x92 {
+            tokens.push(Token {
+                kind: TokKind::Sym("->".to_string()),
+                span: Span::new(i, 3, line, col),
+            });
+            i += 3;
+            col = col.saturating_add(1);
+            continue;
+        }
+
+        // ISO calendar date literal `@YYYY-MM-DD` vs standalone phasor `@` operator
+        if b == b'@' {
+            if is_iso_date_at(bytes, i) {
+                let start = i;
+                let start_col = col;
+                i += 11;
+                col = col.saturating_add(11);
+                tokens.push(Token {
+                    kind: TokKind::Sym(src[start..i].to_string()),
+                    span: Span::new(start, 11, line, start_col),
+                });
+                continue;
+            }
+            tokens.push(Token {
+                kind: TokKind::Sym("@".to_string()),
+                span: Span::new(i, 1, line, col),
+            });
+            i += 1;
+            col = col.saturating_add(1);
+            continue;
+        }
+
         // Atom (number or symbol or dot)
         let start = i;
         let start_col = col;
@@ -445,12 +489,19 @@ fn advance_atom(src: &str, i: &mut usize, col: &mut u32) {
         if b == b'/' && *i + 1 < bytes.len() && bytes[*i + 1] == b'/' {
             break;
         }
-        // Stop before standalone Unicode operators `±` (U+00B1) and `√` (U+221A)
+        // Stop before standalone Unicode operators `±` (U+00B1), `√` (U+221A), `∠` (U+2220), `→` (U+2192), and `@`
+        if b == b'@' {
+            break;
+        }
         if b == 0xC2 && *i + 1 < bytes.len() && bytes[*i + 1] == 0xB1 {
             break;
         }
-        if b == 0xE2 && *i + 2 < bytes.len() && bytes[*i + 1] == 0x88 && bytes[*i + 2] == 0x9A {
-            break;
+        if b == 0xE2 && *i + 2 < bytes.len() {
+            let b1 = bytes[*i + 1];
+            let b2 = bytes[*i + 2];
+            if (b1 == 0x88 && (b2 == 0x9A || b2 == 0xA0)) || (b1 == 0x86 && b2 == 0x92) {
+                break;
+            }
         }
         let ch_len = utf8_char_len(b);
         *i = (*i + ch_len).min(bytes.len());
@@ -484,6 +535,33 @@ fn normalize_unicode_ops(raw: &str) -> std::borrow::Cow<'_, str> {
         }
     }
     std::borrow::Cow::Owned(out)
+}
+
+/// Returns true when `bytes[pos..]` starts with an exact 11-byte ISO date literal `@YYYY-MM-DD`
+/// followed by end-of-input or a delimiter/operator (never matching `@2026-05-01extra`).
+fn is_iso_date_at(bytes: &[u8], pos: usize) -> bool {
+    if pos + 11 > bytes.len() || bytes[pos] != b'@' {
+        return false;
+    }
+    let d = &bytes[pos + 1..pos + 11];
+    let ok_fmt = d[0].is_ascii_digit()
+        && d[1].is_ascii_digit()
+        && d[2].is_ascii_digit()
+        && d[3].is_ascii_digit()
+        && d[4] == b'-'
+        && d[5].is_ascii_digit()
+        && d[6].is_ascii_digit()
+        && d[7] == b'-'
+        && d[8].is_ascii_digit()
+        && d[9].is_ascii_digit();
+    if !ok_fmt {
+        return false;
+    }
+    if pos + 11 == bytes.len() {
+        return true;
+    }
+    let next = bytes[pos + 11];
+    is_delimiter(next) || matches!(next, b'+' | b'-' | b'*' | b'/' | b'=' | b'<' | b'>' | b'!')
 }
 
 pub const fn is_delimiter(b: u8) -> bool {

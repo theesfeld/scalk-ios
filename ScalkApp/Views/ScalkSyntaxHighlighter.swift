@@ -42,7 +42,7 @@ public enum ScalkSyntaxHighlighter: Sendable {
     ]
 
     private static let builtins: Set<String> = [
-        "cv", "conv", "convert", "u", "qty", "to", "mag",
+        "cv", "conv", "convert", "u", "qty", "to", "mag", "si", "si-base", "rel-err",
         "sin", "cos", "tan", "asin", "acos", "atan", "atan2",
         "sinh", "cosh", "tanh", "asinh", "acosh", "atanh",
         "sqrt", "cbrt", "expt", "exp", "ln", "log", "log10", "log2",
@@ -50,9 +50,12 @@ public enum ScalkSyntaxHighlighter: Sendable {
         "min", "max", "clamp", "mod", "rem", "quot",
         "gcd", "lcm", "fact", "factorial", "fib", "prime?", "factor", "nCr", "nPr", "ncr", "npr",
         "sum", "prod", "mean", "median", "var", "variance", "stdev", "linreg", "pmt",
-        "det", "inv", "solve", "solve-eq", "solve-linear", "transpose", "trace", "dot", "cross", "norm", "mat*",
+        "det", "inv", "rref", "eig", "svd", "rank", "lu", "qr", "chol",
+        "solve", "solve-eq", "solve-linear", "solve-quad", "poly-roots",
+        "transpose", "trace", "dot", "cross", "norm", "mat*",
         "deriv", "integrate", "newton", "root", "sym-deriv", "sym-integrate", "simplify", "expand", "taylor",
-        "fft", "ifft", "element", "molar-mass", "formula-counts",
+        "fft", "ifft", "ode-table", "date-diff", "today",
+        "element", "molar-mass", "formula-counts",
         "ans", "pi", "tau", "e", "phi", "i", "inf",
     ]
 
@@ -71,7 +74,7 @@ public enum ScalkSyntaxHighlighter: Sendable {
     ]
 
     private static let operators: Set<Character> = [
-        "+", "-", "*", "/", "^", "=", "<", ">", "!", "×", "÷", "−",
+        "+", "-", "*", "/", "^", "=", "<", ">", "!", "×", "÷", "−", "∠",
     ]
 
     /// Produces a syntax-highlighted `AttributedString` matching the active `ScalkPalette`,
@@ -331,6 +334,76 @@ public enum ScalkSyntaxHighlighter: Sendable {
 
     public static func isFullLineComment(_ trimmed: String) -> Bool {
         trimmed.hasPrefix(";") || trimmed.hasPrefix("#") || trimmed.hasPrefix("//")
+    }
+
+    /// Returns whisper-faint rainbow-matched ghost closing delimiters (`)` / `]`) for any currently
+    /// unclosed opening delimiters in `source`, or `nil` when all delimiters are balanced.
+    public static func unclosedClosingDelimiters(
+        for source: String,
+        palette: ScalkPalette,
+        fontChoice: ScalkFontChoice,
+        fontSize: CGFloat,
+        opacity: Double = 0.28
+    ) -> AttributedString? {
+        guard !source.isEmpty else { return nil }
+        let chars = Array(source)
+        let count = chars.count
+        var stack: [(closer: Character, depth: Int)] = []
+        var parenDepth = 0
+        var inString = false
+        var escaped = false
+
+        var idx = 0
+        while idx < count {
+            let ch = chars[idx]
+            if escaped {
+                escaped = false
+                idx += 1
+                continue
+            }
+            if ch == "\\" && inString {
+                escaped = true
+                idx += 1
+                continue
+            }
+            if ch == "\"" {
+                inString.toggle()
+                idx += 1
+                continue
+            }
+            if !inString {
+                if ch == ";" ||
+                    (ch == "/" && idx + 1 < count && chars[idx + 1] == "/") ||
+                    (ch == "#" && (idx + 1 >= count || !["x", "X", "b", "B", "o", "O", "t", "f", "("].contains(String(chars[idx + 1])))) {
+                    break
+                }
+                if ch == "(" {
+                    stack.append((")", parenDepth))
+                    parenDepth += 1
+                } else if ch == "[" {
+                    stack.append(("]", parenDepth))
+                    parenDepth += 1
+                } else if ch == ")" || ch == "]" {
+                    if let top = stack.last, top.closer == ch {
+                        stack.removeLast()
+                    }
+                    parenDepth = max(0, parenDepth - 1)
+                }
+            }
+            idx += 1
+        }
+
+        guard !stack.isEmpty else { return nil }
+        let boldFont = ScalkFonts.font(choice: fontChoice, size: fontSize, weight: .semibold)
+        var ghost = AttributedString()
+        for item in stack.reversed() {
+            let baseColor = palette.parens.isEmpty ? palette.accent : palette.parens[item.depth % palette.parens.count]
+            var seg = AttributedString(String(item.closer))
+            seg.foregroundColor = baseColor.opacity(opacity)
+            seg.font = boldFont
+            ghost.append(seg)
+        }
+        return ghost
     }
 
     private static func isUnitLike(_ token: String) -> Bool {

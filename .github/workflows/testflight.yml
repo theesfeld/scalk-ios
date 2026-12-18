@@ -112,7 +112,8 @@ jobs:
                 MVER="${GITHUB_REF_NAME#v}"
                 ;;
               *)
-                MVER="1.0.0"
+                MVER="$(sed -n 's/^[[:space:]]*MARKETING_VERSION:[[:space:]]*"\{0,1\}\([^"]*\)"\{0,1\}[[:space:]]*$/\1/p' project.yml | head -n 1)"
+                MVER="${MVER:-1.1.0}"
                 ;;
             esac
           fi
@@ -216,8 +217,12 @@ jobs:
           APP_BUNDLE="${RUNNER_TEMP}/scalk.xcarchive/Products/Applications/scalk.app"
           sed "s|\$(AppIdentifierPrefix)|${CLEAN_TEAM}.|g" ScalkApp/Scalk.entitlements > "${RUNNER_TEMP}/Scalk.entitlements"
           sed "s|\$(AppIdentifierPrefix)|${CLEAN_TEAM}.|g" ScalkWidgets/ScalkWidgets.entitlements > "${RUNNER_TEMP}/ScalkWidgets.entitlements"
+          sed "s|\$(AppIdentifierPrefix)|${CLEAN_TEAM}.|g" ScalkActionExtension/ScalkActionExtension.entitlements > "${RUNNER_TEMP}/ScalkActionExtension.entitlements"
           if [ -d "$APP_BUNDLE/PlugIns/ScalkWidgets.appex" ]; then
             codesign --entitlements "${RUNNER_TEMP}/ScalkWidgets.entitlements" --force --sign "-" "$APP_BUNDLE/PlugIns/ScalkWidgets.appex"
+          fi
+          if [ -d "$APP_BUNDLE/PlugIns/ScalkActionExtension.appex" ]; then
+            codesign --entitlements "${RUNNER_TEMP}/ScalkActionExtension.entitlements" --force --sign "-" "$APP_BUNDLE/PlugIns/ScalkActionExtension.appex"
           fi
           codesign --entitlements "${RUNNER_TEMP}/Scalk.entitlements" --force --sign "-" "$APP_BUNDLE"
 

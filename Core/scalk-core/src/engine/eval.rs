@@ -19,10 +19,13 @@ use crate::engine::lexer::Token;
 use crate::engine::limits::{
     DEFAULT_DISPLAY_DIGITS, DEFAULT_MPFR_PREC, MAX_AST_DEPTH, MAX_BRENT_ITERS, MAX_CALL_DEPTH,
     MAX_DISPLAY_DIGITS, MAX_EVAL_STEPS, MAX_HISTORY, MAX_IMPORT_DEPTH, MAX_MPFR_PREC,
-    MAX_NEWTON_ITERS, MAX_ODE_STEPS, MAX_PRELUDE_STEPS, MAX_QUAD_PANELS, MAX_SAMPLE_POINTS,
-    MIN_DISPLAY_DIGITS, MIN_MPFR_PREC, PREVIEW_EVAL_STEPS,
+    MAX_NEWTON_ITERS, MAX_ODE_STEPS, MAX_POLY_DEG, MAX_PRELUDE_STEPS, MAX_QUAD_PANELS,
+    MAX_SAMPLE_POINTS, MIN_DISPLAY_DIGITS, MIN_MPFR_PREC, PREVIEW_EVAL_STEPS,
 };
-use crate::engine::num::{NumCtx, div_vals, mul_vals};
+use crate::engine::num::{
+    NumCtx, add_vals, coerce_inline_m_to_minutes, div_vals, mul_vals, neg_val, sub_vals,
+};
+use crate::engine::poly::poly_roots;
 use crate::engine::parser::{
     Expr, ExprKind, parse_preview_program, parse_program, parse_program_with_tokens,
     parse_strict_lisp,
@@ -71,6 +74,45 @@ pub struct FormEvalOutcome {
     pub result: EvalResult<Val>,
 }
 
+/// 2D point for smart inline plot analysis.
+#[derive(Debug, Clone, Copy)]
+pub struct FnPoint {
+    pub x: f64,
+    pub y: f64,
+}
+
+/// Local extremum (`"min"` or `"max"`) for smart inline plot analysis.
+#[derive(Debug, Clone, Copy)]
+pub struct FnExtremum {
+    pub x: f64,
+    pub y: f64,
+    pub kind: &'static str,
+}
+
+/// Complete mathematical analysis of a 1D real function over `[x_min, x_max]`.
+#[derive(Debug, Clone)]
+pub struct FnAnalysis {
+    pub ok: bool,
+    pub roots: Vec<FnPoint>,
+    pub extrema: Vec<FnExtremum>,
+    pub y_intercept: Option<f64>,
+    pub integral: Option<f64>,
+    pub deriv_samples: Vec<FnPoint>,
+}
+
+impl FnAnalysis {
+    pub const fn empty_err() -> Self {
+        Self {
+            ok: false,
+            roots: Vec::new(),
+            extrema: Vec::new(),
+            y_intercept: None,
+            integral: None,
+            deriv_samples: Vec::new(),
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // CEK Machine Control & Continuation Frames (Strictly Iterative, Zero Recursion)
 // ---------------------------------------------------------------------------
@@ -109,6 +151,7 @@ enum Cont {
     UnitConvert3 { from_expr: Expr, to_expr: Expr, span: Span },
     UnitMag { unit_expr: Option<Expr>, span: Span },
     DefUnit { name: String, unit_expr: Option<Expr>, span: Span },
+    NumSuffix { suffix: String, env: usize, span: Span },
     QuasiquoteBuild { items: Vec<Expr>, done: Vec<Val>, idx: usize, is_vec: bool, env: usize, span: Span },
     QuasiquoteSplice { items: Vec<Expr>, done: Vec<Val>, idx: usize, is_vec: bool, env: usize, span: Span },
     // Iterative HOF Continuations (zero Rust stack recursion!)
@@ -285,6 +328,7 @@ const ALL_BUILTIN_NAMES: &[&str] = &[
     "mat-ref", "mat-rows", "mat-cols", "mat-from-rows",
     "fft", "ifft", "convolve", "correlate", "poly-roots",
     "si", "si-base", "dim", "same-dim?", "+-", "val", "err", "rel-err",
+    "date-diff",
     "element", "molar-mass", "formula-counts", "const-info",
     "bit-and", "bit-or", "bit-xor", "bit-not", "bit-shl", "bit-shr",
     "popcount", "bit-len", "ctz", "ieee754-bits", "bits->ieee754",
@@ -295,7 +339,7 @@ const ALL_BUILTIN_NAMES: &[&str] = &[
     "list->vec", "vec->list", "vec-set", "symbol<?",
     "str-len", "str-ref", "substr", "str-concat",
     "number?", "integer?", "rational?", "real?", "complex?", "exact?", "inexact?",
-    "qty?", "unc?", "list?", "pair?", "cons?", "empty?", "null?", "vec?", "mat?",
+    "qty?", "unc?", "date?", "list?", "pair?", "cons?", "empty?", "null?", "vec?", "mat?",
     "string?", "symbol?", "bool?", "fn?", "procedure?",
     "finite?", "infinite?", "nan?", "zero?", "positive?", "negative?", "even?", "odd?",
     // HOFs, Numerical Callbacks, Session & Mode Builtins handled directly in Engine
@@ -599,6 +643,385 @@ impl Engine {
         n
     }
 
+    /// Analyze a 1D real function over `[x_min, x_max]` for smart inline plots:
+    /// real roots (sign-change + Brent/bisection + touch-roots), local extrema (golden-section),
+    /// y-intercept, adaptive Simpson definite integral, and central-difference derivative samples.
+    /// All loops are strictly bounded (Power of 10); runs in a discarded read-only overlay frame.
+    pub fn analyze_fn(
+        &mut self,
+        expr: &str,
+        var_name: &str,
+        x_min: f64,
+        x_max: f64,
+        sample_count: usize,
+    ) -> FnAnalysis {
+        const MAX_FEATURES: usize = 32;
+        const BISECT_ITERS: usize = 60;
+        const GOLDEN_ITERS: usize = 50;
+        const MAX_SIMPSON_DEPTH: usize = 12;
+        const MAX_SIMPSON_PANELS: usize = 128;
+
+        struct SimpsonPanel {
+            a: f64,
+            b: f64,
+            fa: f64,
+            fm: f64,
+            fb: f64,
+            whole: f64,
+            tol: f64,
+            depth: usize,
+        }
+
+        if !x_min.is_finite() || !x_max.is_finite() || x_max <= x_min {
+            return FnAnalysis::empty_err();
+        }
+        let Ok(forms) = parse_program(expr) else {
+            return FnAnalysis::empty_err();
+        };
+        let Some(form) = forms.into_iter().last() else {
+            return FnAnalysis::empty_err();
+        };
+        let var = if var_name.is_empty() { "x" } else { var_name };
+        let eval_form = if let ExprKind::Sym(ref fname) = form.kind
+            && matches!(
+                self.lookup_env(self.session_env, fname),
+                Some(Val::Closure(_) | Val::Builtin(_))
+            )
+        {
+            let sp = form.span;
+            Expr::new(
+                ExprKind::List(vec![form, Expr::new(ExprKind::Sym(var.to_string()), sp)]),
+                sp,
+            )
+        } else {
+            form
+        };
+        if check_preview_safe_ast(&eval_form).is_err() {
+            return FnAnalysis::empty_err();
+        }
+
+        let n_deriv = sample_count.clamp(2, MAX_SAMPLE_POINTS);
+        let scan_n = sample_count.clamp(96, 256);
+        let span_x = x_max - x_min;
+
+        let overlay_mark = self.envs.len();
+        let overlay_env = self.alloc_env(self.session_env);
+        let prev_ro = self.read_only_preview;
+        let saved_prec = self.prec;
+        self.read_only_preview = true;
+        self.prec = saved_prec.min(64);
+
+        let eval_at = |eng: &mut Self, x: f64| -> f64 {
+            if !x.is_finite() {
+                return f64::NAN;
+            }
+            eng.envs[overlay_env]
+                .bindings
+                .insert(var.to_string(), Val::Float(Float::with_val(eng.prec, x)));
+            let y = match eng.eval_expr_with_budget(
+                eval_form.clone(),
+                overlay_env,
+                PREVIEW_EVAL_STEPS,
+            ) {
+                Ok(val) => val_to_sample_f64(&val, eng.prec),
+                Err(_) => f64::NAN,
+            };
+            eng.envs.truncate(overlay_env + 1);
+            if y.is_finite() { y } else { f64::NAN }
+        };
+
+        // 1. Dense grid scan
+        let mut xs = Vec::with_capacity(scan_n);
+        let mut ys = Vec::with_capacity(scan_n);
+        let mut any_finite = false;
+        for i in 0..scan_n {
+            let x = x_min + span_x * (i as f64) / ((scan_n - 1) as f64);
+            let y = eval_at(self, x);
+            if y.is_finite() {
+                any_finite = true;
+            }
+            xs.push(x);
+            ys.push(y);
+        }
+        if !any_finite {
+            self.prec = saved_prec;
+            self.read_only_preview = prev_ro;
+            self.envs.truncate(overlay_mark);
+            return FnAnalysis::empty_err();
+        }
+
+        // 2. Real roots via grid zero hits + sign-change bisection/secant refinement
+        let mut roots: Vec<FnPoint> = Vec::new();
+        let root_dedup = (span_x * 1e-4).max(1e-9);
+        for i in 0..scan_n {
+            if roots.len() >= MAX_FEATURES {
+                break;
+            }
+            if ys[i].is_finite() && ys[i].abs() <= 1e-11 {
+                let rx = snap_f64_zero(xs[i]);
+                if !roots.iter().any(|p| (p.x - rx).abs() < root_dedup) {
+                    roots.push(FnPoint { x: rx, y: 0.0 });
+                }
+            }
+            if i + 1 < scan_n
+                && ys[i].is_finite()
+                && ys[i + 1].is_finite()
+                && ((ys[i] < 0.0 && ys[i + 1] > 0.0) || (ys[i] > 0.0 && ys[i + 1] < 0.0))
+            {
+                let mut a = xs[i];
+                let mut b = xs[i + 1];
+                let mut fa = ys[i];
+                let mut fb = ys[i + 1];
+                let edge_scale = fa.abs().min(fb.abs()).max(1.0);
+                for _ in 0..BISECT_ITERS {
+                    if (b - a).abs() <= 1e-12 * (1.0 + a.abs().max(b.abs())) {
+                        break;
+                    }
+                    // Illinois-style safeguarded secant / midpoint step
+                    let mid = f64::midpoint(a, b);
+                    let cand = if (fb - fa).abs() > 1e-30 {
+                        let s = b - fb * (b - a) / (fb - fa);
+                        if s > a + 0.1 * (b - a) && s < b - 0.1 * (b - a) { s } else { mid }
+                    } else {
+                        mid
+                    };
+                    let fc = eval_at(self, cand);
+                    if !fc.is_finite() {
+                        fa = f64::NAN;
+                        break;
+                    }
+                    if fc.abs() <= 1e-13 {
+                        a = cand;
+                        b = cand;
+                        fa = fc;
+                        fb = fc;
+                        break;
+                    }
+                    if (fa < 0.0 && fc > 0.0) || (fa > 0.0 && fc < 0.0) {
+                        b = cand;
+                        fb = fc;
+                    } else {
+                        a = cand;
+                        fa = fc;
+                    }
+                }
+                if fa.is_finite() && fb.is_finite() {
+                    let rx = f64::midpoint(a, b);
+                    let ry = eval_at(self, rx);
+                    // Pole guard: reject vertical asymptotes (`1/x`, `tan(x)`) where |f(r)| is large
+                    if ry.is_finite() && ry.abs() <= 1e-5 * edge_scale && ry.abs() <= 1e-4 {
+                        let rx_clean = snap_f64_zero(rx);
+                        let ry_clean = snap_f64_zero(ry);
+                        if !roots.iter().any(|p| (p.x - rx_clean).abs() < root_dedup) {
+                            roots.push(FnPoint { x: rx_clean, y: ry_clean });
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Local extrema via interior peak/trough detection + bounded Golden-Section refinement
+        let inv_phi = 0.618_033_988_749_894_9_f64;
+        let mut extrema: Vec<FnExtremum> = Vec::new();
+        let ext_dedup = (span_x * 1e-3).max(1e-7);
+        for i in 1..scan_n.saturating_sub(1) {
+            if extrema.len() >= MAX_FEATURES {
+                break;
+            }
+            let (yl, ym, yr) = (ys[i - 1], ys[i], ys[i + 1]);
+            if !yl.is_finite() || !ym.is_finite() || !yr.is_finite() {
+                continue;
+            }
+            let is_max = ym >= yl && ym >= yr && (ym > yl || ym > yr);
+            let is_min = ym <= yl && ym <= yr && (ym < yl || ym < yr);
+            if !is_max && !is_min {
+                continue;
+            }
+            let mut a = xs[i - 1];
+            let mut b = xs[i + 1];
+            let mut c = b - inv_phi * (b - a);
+            let mut d = a + inv_phi * (b - a);
+            let mut fc = eval_at(self, c);
+            let mut fd = eval_at(self, d);
+            let mut valid = fc.is_finite() && fd.is_finite();
+            for _ in 0..GOLDEN_ITERS {
+                if !valid || (b - a).abs() <= 1e-10 * (1.0 + a.abs().max(b.abs())) {
+                    break;
+                }
+                let take_left = if is_max { fc > fd } else { fc < fd };
+                if take_left {
+                    b = d;
+                    d = c;
+                    fd = fc;
+                    c = b - inv_phi * (b - a);
+                    fc = eval_at(self, c);
+                    if !fc.is_finite() {
+                        valid = false;
+                    }
+                } else {
+                    a = c;
+                    c = d;
+                    fc = fd;
+                    d = a + inv_phi * (b - a);
+                    fd = eval_at(self, d);
+                    if !fd.is_finite() {
+                        valid = false;
+                    }
+                }
+            }
+            if !valid {
+                continue;
+            }
+            let ex = f64::midpoint(a, b);
+            let ey = eval_at(self, ex);
+            if !ey.is_finite() {
+                continue;
+            }
+            // Reject false extrema right on domain boundary or discontinuous pole spikes
+            if ex <= x_min + span_x * 1e-6 || ex >= x_max - span_x * 1e-6 {
+                continue;
+            }
+            let ex_clean = snap_f64_zero(ex);
+            let ey_clean = snap_f64_zero(ey);
+            let kind = if is_max { "max" } else { "min" };
+            if !extrema.iter().any(|p| (p.x - ex_clean).abs() < ext_dedup) {
+                extrema.push(FnExtremum { x: ex_clean, y: ey_clean, kind });
+            }
+            // Also capture even-multiplicity touch roots (e.g. `x^2` touching 0)
+            if ey_clean.abs() <= 1e-7
+                && roots.len() < MAX_FEATURES
+                && !roots.iter().any(|p| (p.x - ex_clean).abs() < root_dedup)
+            {
+                roots.push(FnPoint { x: ex_clean, y: 0.0 });
+            }
+        }
+        roots.sort_by(|a, b| a.x.total_cmp(&b.x));
+        extrema.sort_by(|a, b| a.x.total_cmp(&b.x));
+
+        // 4. Y-intercept if 0 lies in [x_min, x_max]
+        let y_intercept = if x_min <= 0.0 && 0.0 <= x_max {
+            let y0 = eval_at(self, 0.0);
+            y0.is_finite().then(|| snap_f64_zero(y0))
+        } else {
+            None
+        };
+
+        // 5. Definite integral over [x_min, x_max] via bounded iterative Adaptive Simpson's Rule
+        let integral = {
+            let fa = eval_at(self, x_min);
+            let fb = eval_at(self, x_max);
+            let mid0 = f64::midpoint(x_min, x_max);
+            let fm0 = eval_at(self, mid0);
+            if fa.is_finite() && fb.is_finite() && fm0.is_finite() {
+                let s0 = (x_max - x_min) * (fa + 4.0 * fm0 + fb) / 6.0;
+                let mut stack: Vec<SimpsonPanel> = Vec::with_capacity(32);
+                stack.push(SimpsonPanel {
+                    a: x_min,
+                    b: x_max,
+                    fa,
+                    fm: fm0,
+                    fb,
+                    whole: s0,
+                    tol: 1e-8,
+                    depth: 0,
+                });
+                let mut acc = 0.0_f64;
+                let mut ok_int = true;
+                let mut panels = 0usize;
+                while let Some(p) = stack.pop() {
+                    panels += 1;
+                    if panels > MAX_SIMPSON_PANELS {
+                        acc += p.whole;
+                        continue;
+                    }
+                    let m = f64::midpoint(p.a, p.b);
+                    let lm = f64::midpoint(p.a, m);
+                    let rm = f64::midpoint(m, p.b);
+                    let flm = eval_at(self, lm);
+                    let frm = eval_at(self, rm);
+                    if !flm.is_finite() || !frm.is_finite() {
+                        ok_int = false;
+                        break;
+                    }
+                    let left = (m - p.a) * (p.fa + 4.0 * flm + p.fm) / 6.0;
+                    let right = (p.b - m) * (p.fm + 4.0 * frm + p.fb) / 6.0;
+                    let delta = left + right - p.whole;
+                    if p.depth >= MAX_SIMPSON_DEPTH || delta.abs() <= 15.0 * p.tol {
+                        acc += left + right + delta / 15.0;
+                    } else {
+                        stack.push(SimpsonPanel {
+                            a: m,
+                            b: p.b,
+                            fa: p.fm,
+                            fm: frm,
+                            fb: p.fb,
+                            whole: right,
+                            tol: p.tol * 0.5,
+                            depth: p.depth + 1,
+                        });
+                        stack.push(SimpsonPanel {
+                            a: p.a,
+                            b: m,
+                            fa: p.fa,
+                            fm: flm,
+                            fb: p.fm,
+                            whole: left,
+                            tol: p.tol * 0.5,
+                            depth: p.depth + 1,
+                        });
+                    }
+                }
+                if ok_int && acc.is_finite() {
+                    Some(snap_f64_zero(acc))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
+        // 6. Central-difference derivative samples (strictly finite points for valid JSON)
+        let h = (span_x * 1e-5).clamp(1e-8, 1e-4);
+        let mut deriv_samples = Vec::with_capacity(n_deriv);
+        for i in 0..n_deriv {
+            let x = x_min + span_x * (i as f64) / ((n_deriv - 1) as f64);
+            let fp = eval_at(self, x + h);
+            let fm = eval_at(self, x - h);
+            let dy = if fp.is_finite() && fm.is_finite() {
+                (fp - fm) / (2.0 * h)
+            } else {
+                let fc = eval_at(self, x);
+                if fc.is_finite() && fp.is_finite() {
+                    (fp - fc) / h
+                } else if fc.is_finite() && fm.is_finite() {
+                    (fc - fm) / h
+                } else {
+                    f64::NAN
+                }
+            };
+            if dy.is_finite() {
+                deriv_samples.push(FnPoint {
+                    x: snap_f64_zero(x),
+                    y: snap_f64_zero(dy),
+                });
+            }
+        }
+
+        self.prec = saved_prec;
+        self.read_only_preview = prev_ro;
+        self.envs.truncate(overlay_mark);
+
+        FnAnalysis {
+            ok: true,
+            roots,
+            extrema,
+            y_intercept,
+            integral,
+            deriv_samples,
+        }
+    }
+
     fn record_history(&mut self, v: Val) {
         self.ans = Some(v.clone());
         if self.history.len() >= MAX_HISTORY {
@@ -711,6 +1134,27 @@ impl Engine {
         None
     }
 
+    /// Lookup a symbol strictly in lexical/session frames (ignoring immutable root & prelude frames).
+    /// Used so user variables (`k = 5`, `f(t) = 2t + 1`) shadow units/SI suffixes while root builtins
+    /// (`min`, `t`) never shadow inline units (`5min`, `5t`).
+    fn lookup_user_or_local_env(&self, mut env_id: usize, name: &str) -> Option<Val> {
+        for _ in 0..MAX_CALL_DEPTH {
+            if env_id == self.root_env || env_id == self.prelude_env {
+                break;
+            }
+            let frame = self.envs.get(env_id)?;
+            if let Some(v) = frame.bindings.get(name) {
+                return Some(v.clone());
+            }
+            if let Some(p) = frame.parent {
+                env_id = p;
+            } else {
+                break;
+            }
+        }
+        None
+    }
+
     fn bind_env_val(&mut self, env_id: usize, name: String, val: Val) {
         if env_id < self.env_escape_mark && val_contains_closure_ge(&val, self.env_escape_mark) {
             self.env_escaped = true;
@@ -804,9 +1248,17 @@ impl Engine {
     }
 
     fn resolve_symbol(&self, env_id: usize, name: &str, span: Span) -> EvalResult<Val> {
-        // 1. Lexical & session bindings (allows shadowing `pi`, `e`, `i`, `t`, `ans`, etc.)
+        // 0. ISO Gregorian calendar date literal `@YYYY-MM-DD`
+        if name.starts_with('@') {
+            return Ok(Val::Date(crate::engine::value::parse_iso_date(name, span)?));
+        }
+        // 1. Lexical & session bindings (allows shadowing `pi`, `e`, `i`, `t`, `ans`, `today`, etc.)
         if let Some(v) = self.lookup_env(env_id, name) {
             return Ok(v);
+        }
+        // 1b. Dynamic current UTC calendar date (`today`)
+        if name == "today" {
+            return Ok(Val::Date(crate::engine::value::current_utc_date_days()));
         }
         // 2. Interactive history bindings (`ans`, `_`, `$1`..`$N`)
         if name == "ans" || name == "_" {
@@ -1169,7 +1621,48 @@ impl Engine {
                 });
                 Ok(Some(Control::Eval(first_val_expr, eval_env)))
             }
-            // Dedicated Unit Special Forms (zero pollution of bare global variables!)
+            // Dedicated Unit, Inline Suffix, Duration, Calendar & Equation Solver Special Forms
+            "today" => {
+                if !rest.is_empty() {
+                    return Err(Diagnostic::arity(span, "today", "0", rest.len()));
+                }
+                Ok(Some(Control::Apply(Val::Date(
+                    crate::engine::value::current_utc_date_days(),
+                ))))
+            }
+            "__num-suffix" => {
+                if rest.len() != 2 {
+                    return Err(Diagnostic::arity(span, "__num-suffix", "2", rest.len()));
+                }
+                let ExprKind::Sym(suffix) = &rest[1].kind else {
+                    return Err(Diagnostic::syntax(rest[1].span, "Expected suffix identifier"));
+                };
+                stack.push(Cont::NumSuffix { suffix: suffix.clone(), env, span });
+                Ok(Some(Control::Eval(rest[0].clone(), env)))
+            }
+            "__num-unit-or-math" => {
+                if rest.len() != 3 {
+                    return Err(Diagnostic::arity(span, "__num-unit-or-math", "3", rest.len()));
+                }
+                let ExprKind::Str(unit_str) = &rest[1].kind else {
+                    return Err(Diagnostic::syntax(rest[1].span, "Expected unit string"));
+                };
+                if unit_expr_has_bound_ident(self, env, unit_str) {
+                    return Ok(Some(Control::Eval(rest[2].clone(), env)));
+                }
+                let pu = parse_unit_expr_with_custom(unit_str, &self.custom_units, self.prec, span)?;
+                stack.push(Cont::UnitAttach { unit_expr: rest[1].clone(), span });
+                let _ = pu;
+                Ok(Some(Control::Eval(rest[0].clone(), env)))
+            }
+            "__duration" => {
+                let qty = self.eval_compound_duration(rest, span)?;
+                Ok(Some(Control::Apply(qty)))
+            }
+            "solve" if self.is_equation_solve_call(rest, env) => {
+                let res = self.eval_equation_solve(rest, env, span)?;
+                Ok(Some(Control::Apply(res)))
+            }
             "u" | "qty" => {
                 if rest.len() != 2 { return Err(Diagnostic::arity(span, head, "2", rest.len())); }
                 stack.push(Cont::UnitAttach { unit_expr: rest[1].clone(), span });
@@ -1691,6 +2184,10 @@ impl Engine {
                 let one = make_quantity_from_unit(Val::Int(Integer::from(1)), &pu, self.prec);
                 self.custom_units.insert(name, pu);
                 Ok(Control::Apply(one))
+            }
+            Cont::NumSuffix { suffix, env, span } => {
+                let resolved = self.resolve_num_suffix(val, &suffix, env, span)?;
+                Ok(Control::Apply(resolved))
             }
             Cont::QuasiquoteBuild { items, mut done, idx, is_vec, env, span } => {
                 done.push(val);
@@ -2846,8 +3343,16 @@ fn state_vec_to_val(y: &[Float], is_vec: bool) -> Val {
 }
 
 fn convert_quantity_to(val: &Val, target: &ParsedUnit, ctx: NumCtx, span: Span) -> EvalResult<Val> {
-    let Val::Qty(q) = val else {
+    let Val::Qty(q_raw) = val else {
         return Err(Diagnostic::dimension(span, "'to' expects a quantity with units (use '(u val unit)' or '(convert val from to)')"));
+    };
+    // Allow inline `<num>m` (e.g. `45m -> s`, `45m -> h`) to convert as minutes when target is Time
+    let q_coerced;
+    let q = if q_raw.tag == UnitTag::InlineMeterOrMin && target.dim == DimVec::TIME {
+        q_coerced = coerce_inline_m_to_minutes(q_raw, ctx, span)?;
+        &q_coerced
+    } else {
+        q_raw
     };
     let mut mag = (*q.mag).clone();
 
@@ -3177,8 +3682,969 @@ fn edit_distance_bounded(a: &str, b: &str, max_d: usize) -> usize {
     prev[bb.len()]
 }
 
+fn snap_f64_zero(v: f64) -> f64 {
+    if v.abs() < 1e-12 { 0.0 } else { v }
+}
+
+fn unit_expr_has_bound_ident(eng: &Engine, env: usize, unit_str: &str) -> bool {
+    let bytes = unit_str.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphabetic() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            if eng.lookup_user_or_local_env(env, &unit_str[start..i]).is_some() {
+                return true;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+/// Iterative check whether `root` mentions symbol `target` as a free identifier.
+fn expr_mentions_sym(root: &Expr, target: &str) -> bool {
+    let mut stack = vec![root];
+    while let Some(e) = stack.pop() {
+        match &e.kind {
+            ExprKind::Sym(s) if s == target => return true,
+            ExprKind::List(xs) => {
+                if let Some(Expr { kind: ExprKind::Sym(h), .. }) = xs.first() {
+                    if h == "quote" {
+                        continue;
+                    }
+                    if h == "__num-suffix" && xs.len() == 3 {
+                        if matches!(&xs[2].kind, ExprKind::Sym(s) if s == target) {
+                            return true;
+                        }
+                        stack.push(&xs[1]);
+                        continue;
+                    }
+                    if h == "__num-unit-or-math" && xs.len() == 4 {
+                        stack.push(&xs[3]);
+                        continue;
+                    }
+                }
+                for x in xs {
+                    stack.push(x);
+                }
+            }
+            ExprKind::EvalVec(xs) => {
+                for x in xs {
+                    stack.push(x);
+                }
+            }
+            ExprKind::DottedList(xs, tail) => {
+                for x in xs {
+                    stack.push(x);
+                }
+                stack.push(tail);
+            }
+            ExprKind::Quasiquote(inner) | ExprKind::Unquote(inner) | ExprKind::UnquoteSplice(inner) => {
+                stack.push(inner);
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+#[derive(Debug, Clone)]
+struct RatPoly {
+    /// Ascending powers: `num[0] + num[1]*x + ... + num[d]*x^d`.
+    num: Vec<Val>,
+    den: Vec<Val>,
+}
+
+impl RatPoly {
+    fn constant(v: Val) -> Self {
+        Self { num: vec![v], den: vec![Val::Int(Integer::from(1))] }
+    }
+
+    fn var_x() -> Self {
+        Self {
+            num: vec![Val::Int(Integer::from(0)), Val::Int(Integer::from(1))],
+            den: vec![Val::Int(Integer::from(1))],
+        }
+    }
+}
+
+fn poly_is_zero_coeff(v: &Val) -> bool {
+    match v {
+        Val::Int(n) => *n == 0,
+        Val::Rat(r) => *r == 0,
+        Val::Float(f) => f.is_zero(),
+        Val::Complex(crate::engine::value::ComplexVal::Exact(re, im)) => *re == 0 && *im == 0,
+        Val::Complex(crate::engine::value::ComplexVal::Float(z)) => {
+            z.real().is_zero() && z.imag().is_zero()
+        }
+        Val::Qty(q) => poly_is_zero_coeff(&q.mag),
+        _ => false,
+    }
+}
+
+fn poly_trim(mut p: Vec<Val>) -> Vec<Val> {
+    while p.len() > 1 && poly_is_zero_coeff(p.last().unwrap()) {
+        p.pop();
+    }
+    if p.is_empty() {
+        p.push(Val::Int(Integer::from(0)));
+    }
+    p
+}
+
+fn poly_add_raw(a: &[Val], b: &[Val], ctx: NumCtx, span: Span) -> EvalResult<Vec<Val>> {
+    let n = a.len().max(b.len());
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let v = match (a.get(i), b.get(i)) {
+            (Some(x), Some(y)) => {
+                if poly_is_zero_coeff(x) {
+                    y.clone()
+                } else if poly_is_zero_coeff(y) {
+                    x.clone()
+                } else {
+                    add_vals(x, y, ctx, span)?
+                }
+            }
+            (Some(x), None) => x.clone(),
+            (None, Some(y)) => y.clone(),
+            (None, None) => Val::Int(Integer::from(0)),
+        };
+        out.push(v);
+    }
+    Ok(poly_trim(out))
+}
+
+fn poly_neg_raw(a: &[Val], span: Span) -> EvalResult<Vec<Val>> {
+    let mut out = Vec::with_capacity(a.len());
+    for c in a {
+        out.push(if poly_is_zero_coeff(c) {
+            c.clone()
+        } else {
+            neg_val(c, span)?
+        });
+    }
+    Ok(out)
+}
+
+fn poly_mul_raw(a: &[Val], b: &[Val], ctx: NumCtx, span: Span) -> EvalResult<Vec<Val>> {
+    let deg_a = a.len().saturating_sub(1);
+    let deg_b = b.len().saturating_sub(1);
+    if deg_a + deg_b > MAX_POLY_DEG {
+        return Err(Diagnostic::overflow(span, "Polynomial degree exceeds solver cap"));
+    }
+    let mut out = vec![Val::Int(Integer::from(0)); deg_a + deg_b + 1];
+    for (i, ca) in a.iter().enumerate() {
+        if poly_is_zero_coeff(ca) {
+            continue;
+        }
+        for (j, cb) in b.iter().enumerate() {
+            if poly_is_zero_coeff(cb) {
+                continue;
+            }
+            let prod = mul_vals(ca, cb, ctx, span)?;
+            out[i + j] = if poly_is_zero_coeff(&out[i + j]) {
+                prod
+            } else {
+                add_vals(&out[i + j], &prod, ctx, span)?
+            };
+        }
+    }
+    Ok(poly_trim(out))
+}
+
+fn poly_pow_raw(base: &[Val], exp: u32, ctx: NumCtx, span: Span) -> EvalResult<Vec<Val>> {
+    if exp == 0 {
+        return Ok(vec![Val::Int(Integer::from(1))]);
+    }
+    let deg = base.len().saturating_sub(1);
+    if (deg as u64) * u64::from(exp) > MAX_POLY_DEG as u64 {
+        return Err(Diagnostic::overflow(span, "Polynomial exponent exceeds solver cap"));
+    }
+    let mut acc = vec![Val::Int(Integer::from(1))];
+    let mut cur = base.to_vec();
+    let mut e = exp;
+    while e > 0 {
+        if (e & 1) == 1 {
+            acc = poly_mul_raw(&acc, &cur, ctx, span)?;
+        }
+        e >>= 1;
+        if e > 0 {
+            cur = poly_mul_raw(&cur, &cur, ctx, span)?;
+        }
+    }
+    Ok(acc)
+}
+
+fn poly_eval_horner(coeffs_asc: &[Val], x: &Val, ctx: NumCtx, span: Span) -> EvalResult<Val> {
+    let mut acc = Val::Int(Integer::from(0));
+    for c in coeffs_asc.iter().rev() {
+        acc = if poly_is_zero_coeff(&acc) {
+            c.clone()
+        } else {
+            let t = mul_vals(&acc, x, ctx, span)?;
+            if poly_is_zero_coeff(c) { t } else { add_vals(&t, c, ctx, span)? }
+        };
+    }
+    Ok(acc)
+}
+
+fn rat_poly_add(a: &RatPoly, b: &RatPoly, ctx: NumCtx, span: Span) -> EvalResult<RatPoly> {
+    let a_den_one = a.den.len() == 1 && matches!(&a.den[0], Val::Int(n) if *n == 1);
+    let b_den_one = b.den.len() == 1 && matches!(&b.den[0], Val::Int(n) if *n == 1);
+    if a_den_one && b_den_one {
+        return Ok(RatPoly {
+            num: poly_add_raw(&a.num, &b.num, ctx, span)?,
+            den: vec![Val::Int(Integer::from(1))],
+        });
+    }
+    let lhs = poly_mul_raw(&a.num, &b.den, ctx, span)?;
+    let rhs = poly_mul_raw(&b.num, &a.den, ctx, span)?;
+    let num = poly_add_raw(&lhs, &rhs, ctx, span)?;
+    let den = poly_mul_raw(&a.den, &b.den, ctx, span)?;
+    Ok(RatPoly { num, den })
+}
+
+fn rat_poly_mul(a: &RatPoly, b: &RatPoly, ctx: NumCtx, span: Span) -> EvalResult<RatPoly> {
+    let num = poly_mul_raw(&a.num, &b.num, ctx, span)?;
+    let den = poly_mul_raw(&a.den, &b.den, ctx, span)?;
+    Ok(RatPoly { num, den })
+}
+
+fn rat_poly_div(a: &RatPoly, b: &RatPoly, ctx: NumCtx, span: Span) -> EvalResult<RatPoly> {
+    if b.num.len() == 1 && poly_is_zero_coeff(&b.num[0]) {
+        return Err(Diagnostic::div_zero(span));
+    }
+    let num = poly_mul_raw(&a.num, &b.den, ctx, span)?;
+    let den = poly_mul_raw(&a.den, &b.num, ctx, span)?;
+    Ok(RatPoly { num, den })
+}
+
+impl Engine {
+    /// Resolve `(__num-suffix val suffix)` at runtime:
+    /// 1. User/lexical variable shadowing (`x = 4; 3x`, `k = 5; 4k`, `f(t) = 2t + 1`)
+    /// 2. Dynamic math constants (`2pi`, `2π`, `2e`, `2tau`, `2phi`)
+    /// 3. Physical unit attachment (`5ft`, `120V`, `4.7kOhm`, `100nF`, `60mph`, `212°F`, `90°`, custom `defunit`)
+    /// 4. Unambiguous bare EE SI suffixes (`4.7k`, `10M`, `22u`/`22μ`, `100n`, `100p`)
+    /// 5. Standard symbol lookup fallback (helpful diagnostic if unbound).
+    fn resolve_num_suffix(&self, val: Val, suffix: &str, env: usize, span: Span) -> EvalResult<Val> {
+        let ctx = self.num_ctx();
+        // 1. User session / lexical parameter binding shadows units & SI suffixes!
+        if let Some(bound) = self.lookup_user_or_local_env(env, suffix) {
+            return mul_vals(&val, &bound, ctx, span);
+        }
+        // 2. Dynamic math constants (`2pi`, `2π`, `2e`, `2tau`, `2phi`, `2i`)
+        if let Some(mc) = self.eval_dynamic_const(suffix) {
+            return mul_vals(&val, &mc, ctx, span);
+        }
+        // 3. Built-in or custom session unit
+        if val.is_number()
+            && let Ok(pu) = parse_unit_expr_with_custom(suffix, &self.custom_units, self.prec, span)
+        {
+            let mut qty = make_quantity_from_unit(val, &pu, self.prec);
+            if suffix == "m"
+                && let Val::Qty(ref mut q) = qty
+            {
+                q.tag = UnitTag::InlineMeterOrMin;
+            }
+            return Ok(qty);
+        }
+        // 4. Unambiguous bare EE SI suffixes (`k`, `M`, `u`/`μ`/`µ`, `n`, `p`)
+        if val.is_number() {
+            match suffix {
+                "k" => return mul_vals(&val, &Val::Int(Integer::from(1_000)), ctx, span),
+                "M" => return mul_vals(&val, &Val::Int(Integer::from(1_000_000)), ctx, span),
+                "u" | "μ" | "µ" => {
+                    let f = val.to_float(self.prec).ok_or_else(|| {
+                        Diagnostic::type_err(span, "SI suffix requires real magnitude")
+                    })?;
+                    return Ok(Val::Float(f * Float::with_val(self.prec, 10).pow(-6)));
+                }
+                "n" => {
+                    let f = val.to_float(self.prec).ok_or_else(|| {
+                        Diagnostic::type_err(span, "SI suffix requires real magnitude")
+                    })?;
+                    return Ok(Val::Float(f * Float::with_val(self.prec, 10).pow(-9)));
+                }
+                "p" => {
+                    let f = val.to_float(self.prec).ok_or_else(|| {
+                        Diagnostic::type_err(span, "SI suffix requires real magnitude")
+                    })?;
+                    return Ok(Val::Float(f * Float::with_val(self.prec, 10).pow(-12)));
+                }
+                _ => {}
+            }
+        }
+        // 5. Fallback to standard symbol resolution
+        let sym_val = self.resolve_symbol(env, suffix, span)?;
+        mul_vals(&val, &sym_val, ctx, span)
+    }
+
+    /// Evaluate compound duration AST `(__duration sign n1 u1 n2 u2 ...)` into an exact Time `Val::Qty`.
+    fn eval_compound_duration(&self, rest: &[Expr], span: Span) -> EvalResult<Val> {
+        if rest.len() < 5 || !(rest.len() - 1).is_multiple_of(2) {
+            return Err(Diagnostic::syntax(span, "Malformed compound duration literal"));
+        }
+        let sign = match &rest[0].kind {
+            ExprKind::Num(s) if s == "-1" => -1i64,
+            _ => 1i64,
+        };
+        let ctx = self.num_ctx();
+        let mut total_sec = Val::Int(Integer::from(0));
+        let mut last_unit = "s";
+        for pair in rest[1..].chunks(2) {
+            let ExprKind::Num(num_s) = &pair[0].kind else {
+                return Err(Diagnostic::syntax(pair[0].span, "Expected numeric duration component"));
+            };
+            let ExprKind::Sym(unit_s) = &pair[1].kind else {
+                return Err(Diagnostic::syntax(pair[1].span, "Expected unit in duration literal"));
+            };
+            let v = crate::engine::value::parse_number_literal(num_s, self.prec, pair[0].span)?;
+            let pu = parse_unit_expr_with_custom(unit_s, &self.custom_units, self.prec, pair[1].span)?;
+            let q = make_quantity_from_unit(v, &pu, self.prec);
+            let Val::Qty(q_inner) = q else {
+                return Err(Diagnostic::dimension(pair[1].span, "Invalid duration unit"));
+            };
+            total_sec = add_vals(&total_sec, &q_inner.mag, ctx, span)?;
+            last_unit = unit_s.as_str();
+        }
+        if sign < 0 {
+            total_sec = neg_val(&total_sec, span)?;
+        }
+        let disp_pu = parse_unit_expr_with_custom(last_unit, &self.custom_units, self.prec, span)?;
+        Ok(Val::Qty(Quantity {
+            mag: Box::new(total_sec),
+            dim: DimVec::TIME,
+            tag: UnitTag::None,
+            disp_scale: disp_pu.scale,
+            disp_offset: None,
+            disp_ascii: disp_pu.ascii_label,
+            disp_pretty: disp_pu.pretty_label,
+        }))
+    }
+
+    /// Disambiguate equation `solve(lhs = rhs, x [, [lo hi]])` from matrix `(solve A b)`.
+    fn is_equation_solve_call(&self, rest: &[Expr], env: usize) -> bool {
+        if rest.len() < 2 || rest.len() > 3 {
+            return false;
+        }
+        // Explicitly `lhs = rhs` equation form
+        if let ExprKind::List(items) = &rest[0].kind
+            && items.len() == 3
+            && matches!(&items[0].kind, ExprKind::Sym(s) if s == "=")
+        {
+            return true;
+        }
+        // 3-arg form with bracket `[lo hi]` is always equation solve
+        if rest.len() == 3 {
+            return true;
+        }
+        // Quoted variable `'x` is always equation solve
+        if let ExprKind::Quote(inner) = &rest[1].kind
+            && matches!(inner.kind, ExprKind::Sym(_))
+        {
+            return true;
+        }
+        // 2-arg `(solve expr x)` without `=`: only treat as equation if `x` is a symbol NOT bound
+        // to a vector/matrix/list AND `expr` mentions `x`.
+        if let ExprKind::Sym(v) = &rest[1].kind {
+            if matches!(
+                self.lookup_env(env, v),
+                Some(Val::Vec(_) | Val::Matrix(_) | Val::List(_))
+            ) {
+                return false;
+            }
+            return expr_mentions_sym(&rest[0], v);
+        }
+        false
+    }
+
+    /// Unified equation solver:
+    /// 1. Exact polynomial / rational clearing (linear, quadratic, higher-degree polynomial, rational EE equations)
+    /// 2. Auto-bracketing multi-scale Brent + Newton fallback for general nonlinear transcendental equations.
+    fn eval_equation_solve(&mut self, rest: &[Expr], env: usize, span: Span) -> EvalResult<Val> {
+        let var = match &rest[1].kind {
+            ExprKind::Sym(s) => s.clone(),
+            ExprKind::Quote(inner) => match &inner.kind {
+                ExprKind::Sym(s) => s.clone(),
+                _ => return Err(Diagnostic::syntax(rest[1].span, "'solve' variable must be a symbol")),
+            },
+            _ => return Err(Diagnostic::syntax(rest[1].span, "'solve' variable must be a symbol")),
+        };
+
+        // Optional `[lo hi]` bracket
+        let bracket: Option<(f64, f64)> = if rest.len() == 3 {
+            let bv = self.eval_expr_with_budget(rest[2].clone(), env, PREVIEW_EVAL_STEPS)?;
+            let elems = match &bv {
+                Val::Vec(xs) | Val::List(xs) if xs.len() == 2 => xs,
+                _ => {
+                    return Err(Diagnostic::type_err(
+                        rest[2].span,
+                        "'solve' bracket must be a 2-element vector [lo hi]",
+                    ));
+                }
+            };
+            let lo = elems[0]
+                .to_float(self.prec)
+                .ok_or_else(|| Diagnostic::type_err(rest[2].span, "'solve' bracket bounds must be real"))?
+                .to_f64();
+            let hi = elems[1]
+                .to_float(self.prec)
+                .ok_or_else(|| Diagnostic::type_err(rest[2].span, "'solve' bracket bounds must be real"))?
+                .to_f64();
+            if !lo.is_finite() || !hi.is_finite() || (lo - hi).abs() <= f64::EPSILON {
+                return Err(Diagnostic::domain(rest[2].span, "'solve' bracket [lo hi] must be finite with lo != hi"));
+            }
+            Some(if lo < hi { (lo, hi) } else { (hi, lo) })
+        } else {
+            None
+        };
+
+        // Build residual expression `lhs - rhs`
+        let diff_expr = if let ExprKind::List(items) = &rest[0].kind
+            && items.len() == 3
+            && matches!(&items[0].kind, ExprKind::Sym(s) if s == "=")
+        {
+            Expr::new(
+                ExprKind::List(vec![
+                    Expr::new(ExprKind::Sym("-".to_string()), rest[0].span),
+                    items[1].clone(),
+                    items[2].clone(),
+                ]),
+                rest[0].span,
+            )
+        } else {
+            rest[0].clone()
+        };
+
+        // Phase 1: Exact rational / polynomial extraction & root solving
+        if let Some(rp) = self.try_extract_rational_poly(&diff_expr, &var, env, span) {
+            let num = poly_trim(rp.num);
+            let deg = num.len().saturating_sub(1);
+            if deg == 0 {
+                return Err(Diagnostic::domain(
+                    span,
+                    format!("Equation has no unique solution for '{var}'"),
+                ));
+            }
+            let ctx = self.num_ctx();
+            let raw_roots: Vec<Val> = if deg == 1 {
+                // Linear exact solve (also works seamlessly with dimensional quantities!)
+                let neg_b = neg_val(&num[0], span)?;
+                vec![div_vals(&neg_b, &num[1], ctx, span)?]
+            } else {
+                let mut desc = num;
+                desc.reverse();
+                poly_roots(&desc, ctx, span)?
+            };
+
+            // Filter out poles where denominator Q(root) == 0, and apply optional [lo hi] bracket
+            let mut valid_roots: Vec<Val> = Vec::with_capacity(raw_roots.len());
+            for r in raw_roots {
+                if rp.den.len() > 1
+                    && let Ok(q_val) = poly_eval_horner(&rp.den, &r, ctx, span)
+                    && poly_is_zero_coeff(&q_val)
+                {
+                    continue;
+                }
+                if let Some((lo, hi)) = bracket {
+                    let Some(rf) = r.to_float(self.prec.min(64)) else {
+                        continue;
+                    };
+                    let rv = rf.to_f64();
+                    let pad = 1e-9 * (hi - lo).abs().max(1.0);
+                    if !rv.is_finite() || rv < lo - pad || rv > hi + pad {
+                        continue;
+                    }
+                }
+                valid_roots.push(r);
+            }
+            if valid_roots.is_empty() {
+                return Err(Diagnostic::convergence(
+                    span,
+                    format!("No solution found for '{var}' in the specified domain"),
+                ));
+            }
+            if valid_roots.len() == 1 {
+                return Ok(valid_roots.pop().unwrap());
+            }
+            return Ok(Val::Vec(valid_roots));
+        }
+
+        // Phase 2: General nonlinear equation solver (auto-bracketing multi-scale Brent + Newton)
+        self.solve_nonlinear_numeric(&diff_expr, &var, env, bracket, span)
+    }
+
+    /// Iteratively extract `expr` as a rational univariate function `P(var) / Q(var)` (zero recursion).
+    fn try_extract_rational_poly(
+        &mut self,
+        root: &Expr,
+        var: &str,
+        env: usize,
+        span: Span,
+    ) -> Option<RatPoly> {
+        enum Task<'a> {
+            Visit(&'a Expr),
+            Add(usize),
+            Sub(usize),
+            Mul(usize),
+            Div,
+            Pow(i32),
+        }
+        let ctx = self.num_ctx();
+        let mut tasks = vec![Task::Visit(root)];
+        let mut stack: Vec<RatPoly> = Vec::new();
+        let mut steps = 0usize;
+
+        while let Some(task) = tasks.pop() {
+            steps += 1;
+            if steps > 2_048 {
+                return None;
+            }
+            match task {
+                Task::Visit(e) => {
+                    if !expr_mentions_sym(e, var) {
+                        let val = self.eval_expr_with_budget(e.clone(), env, PREVIEW_EVAL_STEPS).ok()?;
+                        if !val.is_number() && !matches!(val, Val::Qty(_)) {
+                            return None;
+                        }
+                        stack.push(RatPoly::constant(val));
+                        continue;
+                    }
+                    match &e.kind {
+                        ExprKind::Sym(s) if s == var => stack.push(RatPoly::var_x()),
+                        ExprKind::List(items) if !items.is_empty() => {
+                            let ExprKind::Sym(op) = &items[0].kind else {
+                                return None;
+                            };
+                            let args = &items[1..];
+                            match op.as_str() {
+                                "__num-suffix" if args.len() == 2 => {
+                                    if matches!(&args[1].kind, ExprKind::Sym(s) if s == var) {
+                                        let coeff = self
+                                            .eval_expr_with_budget(args[0].clone(), env, PREVIEW_EVAL_STEPS)
+                                            .ok()?;
+                                        stack.push(RatPoly {
+                                            num: vec![Val::Int(Integer::from(0)), coeff],
+                                            den: vec![Val::Int(Integer::from(1))],
+                                        });
+                                    } else {
+                                        return None;
+                                    }
+                                }
+                                "__num-unit-or-math" if args.len() == 3 => {
+                                    tasks.push(Task::Visit(&args[2]));
+                                }
+                                "+" if !args.is_empty() => {
+                                    tasks.push(Task::Add(args.len()));
+                                    for a in args.iter().rev() {
+                                        tasks.push(Task::Visit(a));
+                                    }
+                                }
+                                "-" if !args.is_empty() => {
+                                    tasks.push(Task::Sub(args.len()));
+                                    for a in args.iter().rev() {
+                                        tasks.push(Task::Visit(a));
+                                    }
+                                }
+                                "*" if !args.is_empty() => {
+                                    tasks.push(Task::Mul(args.len()));
+                                    for a in args.iter().rev() {
+                                        tasks.push(Task::Visit(a));
+                                    }
+                                }
+                                "/" if args.len() == 2 => {
+                                    tasks.push(Task::Div);
+                                    tasks.push(Task::Visit(&args[1]));
+                                    tasks.push(Task::Visit(&args[0]));
+                                }
+                                "expt" | "^" | "pow" if args.len() == 2 => {
+                                    if expr_mentions_sym(&args[1], var) {
+                                        return None;
+                                    }
+                                    let ev = self
+                                        .eval_expr_with_budget(args[1].clone(), env, PREVIEW_EVAL_STEPS)
+                                        .ok()?;
+                                    let exp_i = ev.as_i64().and_then(|x| i32::try_from(x).ok())?;
+                                    if exp_i.unsigned_abs() > MAX_POLY_DEG as u32 {
+                                        return None;
+                                    }
+                                    tasks.push(Task::Pow(exp_i));
+                                    tasks.push(Task::Visit(&args[0]));
+                                }
+                                _ => return None,
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+                Task::Add(n) => {
+                    let start = stack.len().checked_sub(n)?;
+                    let elems: Vec<RatPoly> = stack.drain(start..).collect();
+                    let mut acc = elems[0].clone();
+                    for item in elems.iter().skip(1) {
+                        acc = rat_poly_add(&acc, item, ctx, span).ok()?;
+                    }
+                    stack.push(acc);
+                }
+                Task::Sub(n) => {
+                    let start = stack.len().checked_sub(n)?;
+                    let elems: Vec<RatPoly> = stack.drain(start..).collect();
+                    if elems.len() == 1 {
+                        let neg_num = poly_neg_raw(&elems[0].num, span).ok()?;
+                        stack.push(RatPoly { num: neg_num, den: elems[0].den.clone() });
+                    } else {
+                        let mut acc = elems[0].clone();
+                        for item in elems.iter().skip(1) {
+                            let neg_item = RatPoly {
+                                num: poly_neg_raw(&item.num, span).ok()?,
+                                den: item.den.clone(),
+                            };
+                            acc = rat_poly_add(&acc, &neg_item, ctx, span).ok()?;
+                        }
+                        stack.push(acc);
+                    }
+                }
+                Task::Mul(n) => {
+                    let start = stack.len().checked_sub(n)?;
+                    let elems: Vec<RatPoly> = stack.drain(start..).collect();
+                    let mut acc = elems[0].clone();
+                    for item in elems.iter().skip(1) {
+                        acc = rat_poly_mul(&acc, item, ctx, span).ok()?;
+                    }
+                    stack.push(acc);
+                }
+                Task::Div => {
+                    let rhs = stack.pop()?;
+                    let lhs = stack.pop()?;
+                    stack.push(rat_poly_div(&lhs, &rhs, ctx, span).ok()?);
+                }
+                Task::Pow(exp_i) => {
+                    let base = stack.pop()?;
+                    let res = if exp_i >= 0 {
+                        let p = exp_i as u32;
+                        RatPoly {
+                            num: poly_pow_raw(&base.num, p, ctx, span).ok()?,
+                            den: poly_pow_raw(&base.den, p, ctx, span).ok()?,
+                        }
+                    } else {
+                        let p = exp_i.unsigned_abs();
+                        RatPoly {
+                            num: poly_pow_raw(&base.den, p, ctx, span).ok()?,
+                            den: poly_pow_raw(&base.num, p, ctx, span).ok()?,
+                        }
+                    };
+                    stack.push(res);
+                }
+            }
+        }
+        if stack.len() == 1 { stack.pop() } else { None }
+    }
+
+    /// Bounded multi-scale auto-bracketing + full-precision Brent + damped Newton fallback
+    /// for general nonlinear equations `diff_expr(var) = 0`.
+    fn solve_nonlinear_numeric(
+        &mut self,
+        diff_expr: &Expr,
+        var: &str,
+        env: usize,
+        bracket: Option<(f64, f64)>,
+        span: Span,
+    ) -> EvalResult<Val> {
+        const MAX_ROOTS: usize = 16;
+
+        let overlay_mark = self.envs.len();
+        let overlay_env = self.alloc_env(env);
+        let prev_ro = self.read_only_preview;
+        self.read_only_preview = true;
+
+        // Build probe grid (strictly bounded)
+        let mut grid: Vec<f64> = Vec::with_capacity(200);
+        if let Some((lo, hi)) = bracket {
+            let n = 64usize;
+            for i in 0..=n {
+                grid.push(lo + (hi - lo) * (i as f64) / (n as f64));
+            }
+        } else {
+            grid.push(0.0);
+            for exp in -12..=-1 {
+                let v = 10.0_f64.powi(exp);
+                grid.push(v);
+                grid.push(-v);
+            }
+            for k in -40..=40 {
+                if k != 0 {
+                    grid.push(f64::from(k) * 0.25);
+                }
+            }
+            for &v in &[15.0, 20.0, 30.0, 50.0, 100.0, 300.0, 1000.0, 1e4, 1e6, 1e9] {
+                grid.push(v);
+                grid.push(-v);
+            }
+            grid.sort_by(f64::total_cmp);
+            grid.dedup();
+        }
+
+        // Fast 64-bit scan to find brackets
+        let saved_prec = self.prec;
+        self.prec = saved_prec.min(64);
+        let mut fvals: Vec<f64> = Vec::with_capacity(grid.len());
+        for &x in &grid {
+            self.envs[overlay_env]
+                .bindings
+                .insert(var.to_string(), Val::Float(Float::with_val(self.prec, x)));
+            let y = match self.eval_expr_with_budget(diff_expr.clone(), overlay_env, PREVIEW_EVAL_STEPS) {
+                Ok(v) => val_to_sample_f64(&v, self.prec),
+                Err(_) => f64::NAN,
+            };
+            self.envs.truncate(overlay_env + 1);
+            fvals.push(if y.is_finite() { y } else { f64::NAN });
+        }
+        self.prec = saved_prec;
+
+        let mut candidates: Vec<(f64, f64)> = Vec::new();
+        let mut exact_hits: Vec<f64> = Vec::new();
+        for i in 0..grid.len() {
+            if fvals[i].is_finite() && fvals[i].abs() <= 1e-13 {
+                exact_hits.push(grid[i]);
+            }
+            if i + 1 < grid.len()
+                && fvals[i].is_finite()
+                && fvals[i + 1].is_finite()
+                && ((fvals[i] < 0.0 && fvals[i + 1] > 0.0) || (fvals[i] > 0.0 && fvals[i + 1] < 0.0))
+            {
+                candidates.push((grid[i], grid[i + 1]));
+            }
+        }
+        // Prioritize brackets closest to 0 if there are many (e.g. periodic trig equations)
+        candidates.sort_by(|a, b| {
+            let ma = f64::midpoint(a.0, a.1).abs();
+            let mb = f64::midpoint(b.0, b.1).abs();
+            ma.total_cmp(&mb)
+        });
+        candidates.truncate(MAX_ROOTS);
+
+        let tol_digits = (self.display_digits.min(36) + 4) as i32;
+        let tol = Float::with_val(self.prec, 10).pow(-tol_digits);
+        let mut roots: Vec<Float> = Vec::new();
+
+        for x0 in exact_hits {
+            let xf = Float::with_val(self.prec, x0);
+            if !roots.iter().any(|r| (Float::with_val(self.prec, r - &xf)).abs() < 1e-9) {
+                roots.push(xf);
+            }
+        }
+
+        // Full-precision Brent refinement on each sign-change bracket
+        for (a0, b0) in candidates {
+            if roots.len() >= MAX_ROOTS {
+                break;
+            }
+            if let Some(r) = self.brent_refine_expr(diff_expr, var, overlay_env, a0, b0, &tol)
+                && !roots.iter().any(|e| (Float::with_val(self.prec, e - &r)).abs() < 1e-9)
+            {
+                roots.push(r);
+            }
+        }
+
+        // Fallback: damped Newton-Raphson for even-multiplicity tangent roots (e.g. `1 - cos(x) = 0`)
+        if roots.is_empty() {
+            let seeds: Vec<f64> = if let Some((lo, hi)) = bracket {
+                vec![f64::midpoint(lo, hi), lo + 0.25 * (hi - lo), lo + 0.75 * (hi - lo)]
+            } else {
+                vec![0.0, 1.0, -1.0, 0.5, -0.5, 2.0, 10.0]
+            };
+            for seed in seeds {
+                if let Some(r) = self.newton_refine_expr(diff_expr, var, overlay_env, seed, &tol) {
+                    let rf = r.to_f64();
+                    let in_bracket = bracket.is_none_or(|(lo, hi)| rf >= lo - 1e-9 && rf <= hi + 1e-9);
+                    if in_bracket && !roots.iter().any(|e| (Float::with_val(self.prec, e - &r)).abs() < 1e-9) {
+                        roots.push(r);
+                        break;
+                    }
+                }
+            }
+        }
+
+        self.read_only_preview = prev_ro;
+        self.envs.truncate(overlay_mark);
+
+        if roots.is_empty() {
+            return Err(Diagnostic::convergence(
+                span,
+                format!("No real solution found for '{var}' (try passing a bracket [lo hi])"),
+            ));
+        }
+        roots.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+        if roots.len() == 1 {
+            Ok(Val::Float(roots.pop().unwrap()))
+        } else {
+            Ok(Val::Vec(roots.into_iter().map(Val::Float).collect()))
+        }
+    }
+
+    fn eval_residual_float(&mut self, expr: &Expr, var: &str, overlay_env: usize, x: &Float) -> Option<Float> {
+        self.envs[overlay_env]
+            .bindings
+            .insert(var.to_string(), Val::Float(x.clone()));
+        let res = match self.eval_expr_with_budget(expr.clone(), overlay_env, PREVIEW_EVAL_STEPS) {
+            Ok(val) => match val {
+                Val::Qty(q) => quantity_display_magnitude(&q, self.prec).to_float(self.prec),
+                other => other.to_float(self.prec),
+            },
+            Err(_) => None,
+        };
+        self.envs.truncate(overlay_env + 1);
+        res.filter(Float::is_finite)
+    }
+
+    fn brent_refine_expr(
+        &mut self,
+        expr: &Expr,
+        var: &str,
+        overlay_env: usize,
+        a0: f64,
+        b0: f64,
+        tol: &Float,
+    ) -> Option<Float> {
+        let prec = self.prec;
+        let mut a = Float::with_val(prec, a0);
+        let mut b = Float::with_val(prec, b0);
+        let mut fa = self.eval_residual_float(expr, var, overlay_env, &a)?;
+        let mut fb = self.eval_residual_float(expr, var, overlay_env, &b)?;
+        let edge_scale = fa.clone().abs().min(&fb.clone().abs()).max(&Float::with_val(prec, 1));
+        if fa.is_zero() {
+            return Some(a);
+        }
+        if fb.is_zero() {
+            return Some(b);
+        }
+        if fa.is_sign_negative() == fb.is_sign_negative() {
+            return None;
+        }
+        let mut c = b.clone();
+        let mut fc = fb.clone();
+        let mut d = Float::with_val(prec, &b - &a);
+        let mut e = d.clone();
+
+        for _ in 0..MAX_BRENT_ITERS {
+            if (fb > 0 && fc > 0) || (fb < 0 && fc < 0) {
+                c = a.clone();
+                fc = fa.clone();
+                d = Float::with_val(prec, &b - &a);
+                e = d.clone();
+            }
+            if fc.clone().abs() < fb.clone().abs() {
+                a = b.clone();
+                b = c.clone();
+                c = a.clone();
+                fa = fb.clone();
+                fb = fc.clone();
+                fc = fa.clone();
+            }
+            let tol1 = Float::with_val(prec, tol) * Float::with_val(prec, 2) * b.clone().abs().max(&Float::with_val(prec, 1));
+            let xm: Float = Float::with_val(prec, &c - &b) / 2;
+            if xm.clone().abs() <= tol1 || fb.clone().abs() <= *tol {
+                break;
+            }
+            if e.clone().abs() >= tol1 && fa.clone().abs() > fb.clone().abs() {
+                let s = Float::with_val(prec, &fb / &fa);
+                let (mut p, mut q) = if a == c {
+                    let p = Float::with_val(prec, 2) * &xm * &s;
+                    let q = Float::with_val(prec, 1) - &s;
+                    (p, q)
+                } else {
+                    let q1 = Float::with_val(prec, &fa / &fc);
+                    let r1 = Float::with_val(prec, &fb / &fc);
+                    let p = &s
+                        * (Float::with_val(prec, 2) * &xm * &q1 * (Float::with_val(prec, &q1 - &r1))
+                            - (Float::with_val(prec, &b - &a)) * (Float::with_val(prec, &r1 - 1)));
+                    let q = (Float::with_val(prec, &q1 - 1))
+                        * (Float::with_val(prec, &r1 - 1))
+                        * (Float::with_val(prec, &s - 1));
+                    (p, q)
+                };
+                if p > 0 {
+                    q = -q;
+                } else {
+                    p = -p;
+                }
+                let cond1 = Float::with_val(prec, 2) * &p
+                    < Float::with_val(prec, 3) * &xm * &q - (Float::with_val(prec, &tol1 * &q)).abs();
+                let cond2 = Float::with_val(prec, 2) * &p < (Float::with_val(prec, &e * &q)).abs();
+                if cond1 && cond2 && !q.is_zero() {
+                    e = d.clone();
+                    d = p / q;
+                } else {
+                    d = xm.clone();
+                    e = d.clone();
+                }
+            } else {
+                d = xm.clone();
+                e = d.clone();
+            }
+            a = b.clone();
+            fa = fb.clone();
+            if d.clone().abs() > tol1 {
+                b += &d;
+            } else if xm > 0 {
+                b += &tol1;
+            } else {
+                b -= &tol1;
+            }
+            fb = self.eval_residual_float(expr, var, overlay_env, &b)?;
+        }
+
+        // Pole guard: reject vertical asymptote discontinuities where residual stays large
+        let res_abs = fb.abs();
+        if res_abs > Float::with_val(prec, 1e-6) * edge_scale || res_abs > Float::with_val(prec, 1e-5) {
+            return None;
+        }
+        Some(b)
+    }
+
+    fn newton_refine_expr(
+        &mut self,
+        expr: &Expr,
+        var: &str,
+        overlay_env: usize,
+        x0: f64,
+        tol: &Float,
+    ) -> Option<Float> {
+        let prec = self.prec;
+        let mut x = Float::with_val(prec, x0);
+        for _ in 0..MAX_NEWTON_ITERS {
+            let fx = self.eval_residual_float(expr, var, overlay_env, &x)?;
+            if fx.clone().abs() <= *tol {
+                return Some(x);
+            }
+            let h = Float::with_val(prec, 1e-7) * x.clone().abs().max(&Float::with_val(prec, 1));
+            let fp = self.eval_residual_float(expr, var, overlay_env, &(Float::with_val(prec, &x + &h)))?;
+            let fm = self.eval_residual_float(expr, var, overlay_env, &(Float::with_val(prec, &x - &h)))?;
+            let df = (fp - fm) / (Float::with_val(prec, 2) * &h);
+            if df.is_zero() || !df.is_finite() {
+                return None;
+            }
+            let step = &fx / &df;
+            x -= &step;
+            if step.abs() <= Float::with_val(prec, tol) * x.clone().abs().max(&Float::with_val(prec, 1)) {
+                let f_final = self.eval_residual_float(expr, var, overlay_env, &x)?;
+                if f_final.abs() <= Float::with_val(prec, 1e-8) {
+                    return Some(x);
+                }
+                return None;
+            }
+        }
+        None
+    }
+}
+
 // Keep unused imports quiet while exposing helpers cleanly
 #[allow(dead_code)]
 fn _keep_unit_helpers(_: &Quantity, _: &Rational) {
-    let _ = (add_rat_to_val, sub_rat_from_val, scale_val_div);
+    let _ = (add_rat_to_val, sub_rat_from_val, scale_val_div, sub_vals);
 }

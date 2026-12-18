@@ -27,6 +27,22 @@ public struct FunctionDrawerSheet: View {
     @State private var customBodyDraft: String = ""
     @FocusState private var composerField: ComposerField?
 
+    // Compact Matrix Builder (2x2 / 3x3 / 4x4)
+    @State private var matrixSize: Int = 2
+    @State private var matrixCells: [[String]] = [
+        ["3", "1", "0", "0"],
+        ["1", "2", "0", "0"],
+        ["0", "0", "1", "0"],
+        ["0", "0", "0", "1"],
+    ]
+    @State private var matrixDetPreview: ScalkEvalResult?
+    @FocusState private var focusedMatrixCell: MatrixCellCoord?
+
+    private struct MatrixCellCoord: Hashable, Sendable {
+        let row: Int
+        let col: Int
+    }
+
     private enum ComposerField: Hashable {
         case title
         case body
@@ -47,6 +63,7 @@ public struct FunctionDrawerSheet: View {
     private enum DrawerTab: String, CaseIterable, Identifiable, Sendable {
         case all = "All"
         case templates = "Templates"
+        case matrix = "Matrix"
         case math = "Math"
         case symStats = "Sym/Stats"
         case eng = "Eng"
@@ -581,7 +598,7 @@ public struct FunctionDrawerSheet: View {
     }
 
     private var filteredItems: [DrawerItem] {
-        guard selectedTab != .templates else { return [] }
+        guard selectedTab != .templates && selectedTab != .matrix else { return [] }
         let q = trimmedQuery
         return cachedItems.filter { item in
             let matchesTab = (selectedTab == .all) || (item.tab == selectedTab)
@@ -592,6 +609,9 @@ public struct FunctionDrawerSheet: View {
     }
 
     private var hasAnyVisibleResult: Bool {
+        if selectedTab == .matrix {
+            return true
+        }
         if selectedTab == .templates {
             if selectedTemplateCategory == .custom {
                 return true
@@ -611,7 +631,9 @@ public struct FunctionDrawerSheet: View {
 
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 18) {
-                        if selectedTab == .templates {
+                        if selectedTab == .matrix {
+                            matrixBuilderSection
+                        } else if selectedTab == .templates {
                             templateCategoryStrip
                             groupedTemplatesContent
                         } else {
@@ -648,20 +670,60 @@ public struct FunctionDrawerSheet: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Close") { dismiss() }
                 }
+                ToolbarItemGroup(placement: .keyboard) {
+                    if let cell = focusedMatrixCell {
+                        Button {
+                            haptics.utilityTap()
+                            toggleMatrixCellSign(row: cell.row, col: cell.col)
+                        } label: {
+                            Text("±")
+                                .font(.body.weight(.bold))
+                                .frame(minWidth: 44, minHeight: 32)
+                        }
+                        .accessibilityLabel("Negate matrix cell")
+
+                        Button {
+                            haptics.selectionChanged()
+                            advanceMatrixCellFocus(from: cell)
+                        } label: {
+                            Label("Next", systemImage: "arrow.right")
+                                .font(.caption.weight(.semibold))
+                        }
+                    }
+                    Spacer()
+                    Button("Done") {
+                        focusedMatrixCell = nil
+                    }
+                    .fontWeight(.semibold)
+                }
             }
             .sheet(isPresented: $showCustomComposer) {
                 customTemplateComposerSheet
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
+                    .presentationCornerRadius(28)
                     .presentationBackground(palette.bgCanvas)
             }
         }
         .onAppear {
             store.ensureCatalogLoaded()
             rebuildCatalogCache()
+            refreshMatrixDetPreview()
         }
         .onChange(of: catalogFingerprint) { _, _ in
             rebuildCatalogCache()
+        }
+        .onChange(of: matrixLiteral) { _, _ in
+            if selectedTab == .matrix {
+                refreshMatrixDetPreview()
+            }
+        }
+        .onChange(of: selectedTab) { _, newTab in
+            if newTab == .matrix {
+                refreshMatrixDetPreview()
+            } else {
+                focusedMatrixCell = nil
+            }
         }
     }
 
@@ -698,6 +760,301 @@ public struct FunctionDrawerSheet: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
         }
+    }
+
+    // MARK: - Compact Matrix Grid Builder (2×2 / 3×3 / 4×4)
+
+    private var matrixLiteral: String {
+        let n = min(max(matrixSize, 2), 4)
+        var rowStrings: [String] = []
+        rowStrings.reserveCapacity(n)
+        for r in 0..<n {
+            var cols: [String] = []
+            cols.reserveCapacity(n)
+            for c in 0..<n {
+                let cleaned = matrixCells[r][c]
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .replacingOccurrences(of: "−", with: "-")
+                    .replacingOccurrences(of: ",", with: ".")
+                cols.append(cleaned.isEmpty ? "0" : cleaned)
+            }
+            rowStrings.append("[\(cols.joined(separator: " "))]")
+        }
+        return "[\(rowStrings.joined(separator: " "))]"
+    }
+
+    private var matrixBuilderSection: some View {
+        let n = min(max(matrixSize, 2), 4)
+        let matrixOps: [(op: String, label: String, subtitle: String)] = [
+            ("det", "det", "Determinant"),
+            ("inv", "inv", "Inverse"),
+            ("rref", "rref", "Row Echelon"),
+            ("eig", "eig", "Eigenvalues"),
+        ]
+
+        return VStack(alignment: .leading, spacing: 14) {
+            // Size picker + Identity / Zero quick presets
+            HStack(spacing: 8) {
+                ForEach([2, 3, 4], id: \.self) { size in
+                    let active = matrixSize == size
+                    Button {
+                        haptics.selectionChanged()
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            matrixSize = size
+                        }
+                    } label: {
+                        Text("\(size)×\(size)")
+                            .scalkMonoFont(preferences.fontChoice, size: 13, weight: .bold, relativeTo: .caption)
+                            .foregroundStyle(active ? palette.accent : palette.fgPrimary)
+                            .padding(.horizontal, 14)
+                            .frame(minHeight: 38)
+                            .background(
+                                Capsule()
+                                    .fill(active ? palette.accent.opacity(0.20) : palette.bgSurface)
+                            )
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(active ? palette.accent : palette.borderSubtle, lineWidth: active ? 1.5 : 1)
+                            )
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(PaletteTapButtonStyle())
+                }
+
+                Spacer(minLength: 4)
+
+                Button {
+                    haptics.utilityTap()
+                    fillIdentityMatrix()
+                } label: {
+                    Text("I")
+                        .scalkMonoFont(preferences.fontChoice, size: 13, weight: .bold, relativeTo: .caption)
+                        .foregroundStyle(palette.ok)
+                        .frame(minWidth: 38, minHeight: 38)
+                        .background(Capsule().fill(palette.ok.opacity(0.14)))
+                        .overlay(Capsule().strokeBorder(palette.ok.opacity(0.35), lineWidth: 1))
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(PaletteTapButtonStyle())
+                .accessibilityLabel("Fill identity matrix")
+
+                Button {
+                    haptics.utilityTap()
+                    clearMatrixCells()
+                } label: {
+                    Text("0")
+                        .scalkMonoFont(preferences.fontChoice, size: 13, weight: .bold, relativeTo: .caption)
+                        .foregroundStyle(palette.fgMuted)
+                        .frame(minWidth: 38, minHeight: 38)
+                        .background(Capsule().fill(palette.bgSurface))
+                        .overlay(Capsule().strokeBorder(palette.borderSubtle, lineWidth: 1))
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(PaletteTapButtonStyle())
+                .accessibilityLabel("Zero all matrix cells")
+            }
+
+            // Numeric cell grid card
+            VStack(spacing: 8) {
+                ForEach(0..<n, id: \.self) { row in
+                    HStack(spacing: 8) {
+                        ForEach(0..<n, id: \.self) { col in
+                            let coord = MatrixCellCoord(row: row, col: col)
+                            let isFocused = focusedMatrixCell == coord
+                            TextField(
+                                "0",
+                                text: Binding(
+                                    get: { matrixCells[row][col] },
+                                    set: { matrixCells[row][col] = $0 }
+                                )
+                            )
+                            .focused($focusedMatrixCell, equals: coord)
+                            .keyboardType(.numbersAndPunctuation)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                            .multilineTextAlignment(.center)
+                            .scalkMonoFont(
+                                preferences.fontChoice,
+                                size: n == 4 ? 14 : 16,
+                                weight: .semibold,
+                                relativeTo: .callout
+                            )
+                            .foregroundStyle(palette.fgPrimary)
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .padding(.horizontal, 4)
+                            .background(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill(palette.bgCanvas.opacity(palette.isDark ? 0.68 : 0.92))
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(
+                                        isFocused ? palette.accent : palette.borderSubtle,
+                                        lineWidth: isFocused ? 1.5 : 1
+                                    )
+                            )
+                            .accessibilityLabel("Row \(row + 1) Column \(col + 1)")
+                        }
+                    }
+                }
+            }
+            .padding(12)
+            .background(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(palette.bgSurface)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(palette.borderSubtle, lineWidth: 1)
+            )
+
+            // Live syntax-highlighted preview + live determinant badge
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("MATRIX LITERAL")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(palette.fgMuted)
+                    Spacer()
+                    if let det = matrixDetPreview, det.ok {
+                        Text("det = \(det.primary)")
+                            .scalkMonoFont(preferences.fontChoice, size: 11.5, weight: .bold, relativeTo: .caption2)
+                            .monospacedDigit()
+                            .contentTransition(.numericText())
+                            .foregroundStyle(palette.ok)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Capsule().fill(palette.ok.opacity(0.15)))
+                    }
+                }
+
+                Text(
+                    ScalkSyntaxHighlighter.highlight(
+                        matrixLiteral,
+                        palette: palette,
+                        fontChoice: preferences.fontChoice,
+                        fontSize: 13.5
+                    )
+                )
+                .lineLimit(3)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(12)
+            .background(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(palette.bgSurface.opacity(0.75))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(palette.borderSubtle, lineWidth: 1)
+            )
+
+            // 1-Tap Insert & Tape Evaluation Actions
+            VStack(spacing: 10) {
+                Button {
+                    focusedMatrixCell = nil
+                    haptics.utilityTap()
+                    insertTokenCleanly(matrixLiteral)
+                    dismiss()
+                } label: {
+                    Label("Insert Matrix into Input", systemImage: "plus.circle.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(palette.isDark ? palette.bgCanvas : Color.white)
+                        .frame(maxWidth: .infinity, minHeight: 46)
+                        .background(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .fill(palette.accent)
+                        )
+                        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
+                .buttonStyle(PaletteTapButtonStyle())
+
+                HStack(spacing: 8) {
+                    ForEach(matrixOps, id: \.op) { item in
+                        Button {
+                            focusedMatrixCell = nil
+                            let expr = "(\(item.op) \(matrixLiteral))"
+                            let res = store.evaluateExpression(expr)
+                            if res.ok {
+                                haptics.equalsTap()
+                            } else {
+                                haptics.evalError()
+                            }
+                            dismiss()
+                        } label: {
+                            VStack(spacing: 2) {
+                                Text(item.label)
+                                    .scalkMonoFont(preferences.fontChoice, size: 14, weight: .bold, relativeTo: .callout)
+                                    .foregroundStyle(palette.accent)
+                                Text(item.subtitle)
+                                    .font(.system(size: 9.5, weight: .medium))
+                                    .foregroundStyle(palette.fgMuted)
+                                    .lineLimit(1)
+                            }
+                            .frame(maxWidth: .infinity, minHeight: 50)
+                            .background(
+                                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                    .fill(palette.bgSurface)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                    .strokeBorder(palette.accent.opacity(0.35), lineWidth: 1)
+                            )
+                            .contentShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+                        }
+                        .buttonStyle(PaletteTapButtonStyle())
+                        .accessibilityLabel("Evaluate \(item.subtitle) on tape")
+                    }
+                }
+            }
+        }
+    }
+
+    private func fillIdentityMatrix() {
+        let n = min(max(matrixSize, 2), 4)
+        for r in 0..<n {
+            for c in 0..<n {
+                matrixCells[r][c] = (r == c) ? "1" : "0"
+            }
+        }
+    }
+
+    private func clearMatrixCells() {
+        let n = min(max(matrixSize, 2), 4)
+        for r in 0..<n {
+            for c in 0..<n {
+                matrixCells[r][c] = "0"
+            }
+        }
+    }
+
+    private func toggleMatrixCellSign(row: Int, col: Int) {
+        guard row >= 0, row < matrixCells.count, col >= 0, col < matrixCells[row].count else { return }
+        var s = matrixCells[row][col]
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "−", with: "-")
+        if s.hasPrefix("-") {
+            s.removeFirst()
+            matrixCells[row][col] = s
+        } else if s.isEmpty || s == "0" {
+            matrixCells[row][col] = "-"
+        } else {
+            matrixCells[row][col] = "-" + s
+        }
+    }
+
+    private func advanceMatrixCellFocus(from cell: MatrixCellCoord) {
+        let n = min(max(matrixSize, 2), 4)
+        if cell.col + 1 < n {
+            focusedMatrixCell = MatrixCellCoord(row: cell.row, col: cell.col + 1)
+        } else if cell.row + 1 < n {
+            focusedMatrixCell = MatrixCellCoord(row: cell.row + 1, col: 0)
+        } else {
+            focusedMatrixCell = nil
+        }
+    }
+
+    private func refreshMatrixDetPreview() {
+        matrixDetPreview = store.evalPreview("(det \(matrixLiteral))")
     }
 
     // MARK: - Top Section: Your Functions & Variables

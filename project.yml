@@ -13,7 +13,7 @@ settings:
     SWIFT_STRICT_CONCURRENCY: complete
     IPHONEOS_DEPLOYMENT_TARGET: "26.0"
     TARGETED_DEVICE_FAMILY: "1,2"
-    MARKETING_VERSION: "1.0.0"
+    MARKETING_VERSION: "1.1.0"
     CURRENT_PROJECT_VERSION: "1"
     CODE_SIGN_STYLE: Automatic
     DEVELOPMENT_TEAM: ""
@@ -57,6 +57,9 @@ targets:
       - target: ScalkWidgets
         embed: true
         codeSign: true
+      - target: ScalkActionExtension
+        embed: true
+        codeSign: true
       - sdk: ActivityKit.framework
       - sdk: WidgetKit.framework
       - sdk: AppIntents.framework
@@ -90,6 +93,36 @@ targets:
       - sdk: ActivityKit.framework
       - sdk: AppIntents.framework
 
+  ScalkActionExtension:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "26.0"
+    sources:
+      - path: ScalkActionExtension
+        excludes:
+          - Info.plist
+          - "*.entitlements"
+          - PrivacyInfo.xcprivacy
+      - path: ScalkActionExtension/PrivacyInfo.xcprivacy
+        buildPhase: resources
+      - path: ScalkApp/App/ScalkSharedTypes.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.theesfeld.scalk.action
+        PRODUCT_NAME: ScalkActionExtension
+        PRODUCT_MODULE_NAME: ScalkActionExtension
+        INFOPLIST_FILE: ScalkActionExtension/Info.plist
+        CODE_SIGN_ENTITLEMENTS: ScalkActionExtension/ScalkActionExtension.entitlements
+        SKIP_INSTALL: YES
+        APPLICATION_EXTENSION_API_ONLY: YES
+    dependencies:
+      - framework: Core/ScalkCore.xcframework
+        embed: false
+      - sdk: SwiftUI.framework
+      - sdk: UIKit.framework
+      - sdk: UniformTypeIdentifiers.framework
+      - sdk: ActivityKit.framework
+
   ScalkTests:
     type: bundle.unit-test
     platform: iOS
@@ -111,6 +144,7 @@ schemes:
       targets:
         ScalkApp: all
         ScalkWidgets: all
+        ScalkActionExtension: all
         ScalkTests: [test]
     run:
       config: Debug

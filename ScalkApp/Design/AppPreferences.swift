@@ -129,6 +129,23 @@ public struct ScalkCustomTemplate: Identifiable, Codable, Hashable, Sendable {
     }
 }
 
+// MARK: - Sticky & Recent Unit Conversion Pairs
+
+/// Persisted unit conversion pair used for sticky converter defaults and quick-access chips.
+public struct ScalkUnitPair: Identifiable, Codable, Hashable, Sendable {
+    public var id: String
+    public var fromUnit: String
+    public var toUnit: String
+    public var category: String
+
+    public init(fromUnit: String, toUnit: String, category: String) {
+        self.id = "\(fromUnit)->\(toUnit)"
+        self.fromUnit = fromUnit
+        self.toUnit = toUnit
+        self.category = category
+    }
+}
+
 // MARK: - Observable User Preferences
 
 @Observable
@@ -149,6 +166,13 @@ public final class AppPreferences {
         "/": "mod ",
         "()": "[ ]",
         "0": "10^"
+    ]
+    public static let maxRecentUnitPairs: Int = 8
+    public static let defaultRecentUnitPairs: [ScalkUnitPair] = [
+        ScalkUnitPair(fromUnit: "degF", toUnit: "degC", category: "Temp"),
+        ScalkUnitPair(fromUnit: "in", toUnit: "mm", category: "Length"),
+        ScalkUnitPair(fromUnit: "lb", toUnit: "kg", category: "Mass"),
+        ScalkUnitPair(fromUnit: "fpm", toUnit: "m/s", category: "Velocity"),
     ]
 
     private enum Keys {
@@ -171,6 +195,7 @@ public final class AppPreferences {
         static let showGhostPreview = "scalk.pref.showGhostPreview"
         static let customKeyMacros = "scalk.pref.customKeyMacros"
         static let customTemplates = "scalk.pref.customTemplates"
+        static let recentUnitPairs = "scalk.pref.recentUnitPairs"
     }
 
     @ObservationIgnored private let defaults: UserDefaults
@@ -274,6 +299,11 @@ public final class AppPreferences {
     /// Persisted user-defined custom templates for the Function & Template drawer.
     public var customTemplates: [ScalkCustomTemplate] {
         didSet { persistJSON(customTemplates, forKey: Keys.customTemplates) }
+    }
+
+    /// Persisted most-recently-used unit conversion pairs (most recent first, capped at 8).
+    public var recentUnitPairs: [ScalkUnitPair] {
+        didSet { persistJSON(recentUnitPairs, forKey: Keys.recentUnitPairs) }
     }
 
     /// Most recently persisted Widget & Dynamic Island state (ignored by SwiftUI observation to prevent double re-renders).
@@ -401,6 +431,14 @@ public final class AppPreferences {
             self.customTemplates = []
         }
 
+        if let pairData = resolvedDefaults.data(forKey: Keys.recentUnitPairs),
+           let decodedPairs = try? JSONDecoder().decode([ScalkUnitPair].self, from: pairData),
+           !decodedPairs.isEmpty {
+            self.recentUnitPairs = Array(decodedPairs.prefix(Self.maxRecentUnitPairs))
+        } else {
+            self.recentUnitPairs = Self.defaultRecentUnitPairs
+        }
+
         self.sharedState = AppGroupSharedState.load(from: resolvedDefaults)
         self.isBootstrapping = false
     }
@@ -497,6 +535,22 @@ public final class AppPreferences {
         customTemplates.removeAll { $0.id == id }
     }
 
+    /// Records a unit conversion pair as the most recent entry, deduplicating and capping at 8 items.
+    public func recordUnitPair(from: String, to: String, category: String) {
+        let cleanFrom = from.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanTo = to.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanCategory = category.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanFrom.isEmpty, !cleanTo.isEmpty, cleanFrom != cleanTo else { return }
+
+        let pair = ScalkUnitPair(fromUnit: cleanFrom, toUnit: cleanTo, category: cleanCategory)
+        var updated = recentUnitPairs.filter { !($0.fromUnit == cleanFrom && $0.toUnit == cleanTo) }
+        updated.insert(pair, at: 0)
+        if updated.count > Self.maxRecentUnitPairs {
+            updated = Array(updated.prefix(Self.maxRecentUnitPairs))
+        }
+        recentUnitPairs = updated
+    }
+
     /// Select a built-in adaptive output accent preset and clear any custom hex override.
     public func selectOutputAccent(_ accent: OutputAccentID) {
         customOutputHex = ""
@@ -575,6 +629,7 @@ public final class AppPreferences {
         showBinaryPreview = false
         showGhostPreview = true
         customKeyMacros = [:]
+        recentUnitPairs = Self.defaultRecentUnitPairs
     }
 
     private func persist(_ value: Any, forKey key: String) {
