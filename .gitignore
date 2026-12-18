@@ -1,0 +1,30 @@
+# Xcode / macOS
+.DS_Store
+*.xcodeproj
+*.xcworkspace
+!*.xcworkspace/contents.xcworkspacedata
+xcuserdata/
+DerivedData/
+build/
+*.ipa
+*.dSYM.zip
+*.dSYM
+*.xcarchive
+
+# Signing / Secrets (NEVER commit)
+*.p8
+*.p12
+*.mobileprovision
+*.cer
+AuthKey_*.p8
+ExportOptions.plist
+
+# Rust build artifacts
+Core/scalk-core/target/
+Core/ScalkCore.xcframework/
+
+# SwiftPM / Misc
+.build/
+.swiftpm/
+*.swp
+*~

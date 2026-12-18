@@ -1,0 +1,40 @@
+#ifndef SCALK_CORE_H
+#define SCALK_CORE_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct ScalkEngine ScalkEngine;
+
+ScalkEngine *scalk_engine_new(void);
+void scalk_engine_free(ScalkEngine *eng);
+void scalk_engine_reset(ScalkEngine *eng);
+void scalk_engine_configure(
+    ScalkEngine *eng,
+    bool exact_mode,
+    bool deg_mode,
+    uint32_t display_digits,
+    uint8_t format_mode,
+    bool pretty_units
+);
+
+char *scalk_eval_json(ScalkEngine *eng, const char *expr);
+char *scalk_eval_buffer_json(ScalkEngine *eng, const char *buffer);
+char *scalk_export_markdown(ScalkEngine *eng, const char *buffer, const char *source_name);
+char *scalk_export_session_json(ScalkEngine *eng, const char *buffer, const char *source_name);
+char *scalk_export_csv(ScalkEngine *eng, const char *buffer);
+char *scalk_catalog_json(const ScalkEngine *eng);
+char *scalk_toggle_comment(const char *buffer, size_t sel_start, size_t sel_end);
+
+void scalk_string_free(char *s);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* SCALK_CORE_H */

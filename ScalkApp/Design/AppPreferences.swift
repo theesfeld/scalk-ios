@@ -1,0 +1,401 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// 🄯 COPYLEFT 2027 william@theesfeld.net — scalk for iOS & iPadOS
+
+import Foundation
+import Observation
+import SwiftUI
+
+// MARK: - App Group Shared Snapshot (Main App <-> Widgets & Dynamic Island)
+
+/// Lightweight Codable snapshot persisted into the App Group container so Home Screen widgets,
+/// Lock Screen widgets, and Dynamic Island Live Activities stay visually synchronized with `scalk`.
+public struct AppGroupSharedState: Codable, Sendable, Equatable {
+    public static let suiteName = "group.com.theesfeld.scalk"
+    public static let storageKey = "scalk.shared.state.v1"
+
+    public var lastExpression: String
+    public var lastAnswer: String
+    public var secondaryPreview: String
+    public var isError: Bool
+    public var exactMode: Bool
+    public var angleDeg: Bool
+    public var themeBgHex: String
+    public var themeSurfaceHex: String
+    public var themeFgHex: String
+    public var themeMutedHex: String
+    public var themeAccentHex: String
+    public var outputHex: String
+    public var isDark: Bool
+    public var updatedAt: Date
+
+    public enum CodingKeys: String, CodingKey {
+        case lastExpression = "last_expression"
+        case lastAnswer = "last_answer"
+        case secondaryPreview = "secondary_preview"
+        case isError = "is_error"
+        case exactMode = "exact_mode"
+        case angleDeg = "angle_deg"
+        case themeBgHex = "theme_bg_hex"
+        case themeSurfaceHex = "theme_surface_hex"
+        case themeFgHex = "theme_fg_hex"
+        case themeMutedHex = "theme_muted_hex"
+        case themeAccentHex = "theme_accent_hex"
+        case outputHex = "output_hex"
+        case isDark = "is_dark"
+        case updatedAt = "updated_at"
+    }
+
+    public init(
+        lastExpression: String,
+        lastAnswer: String,
+        secondaryPreview: String = "",
+        isError: Bool = false,
+        exactMode: Bool = true,
+        angleDeg: Bool = false,
+        themeBgHex: String = "#1A1B26",
+        themeSurfaceHex: String = "#24283B",
+        themeFgHex: String = "#E2E8FA",
+        themeMutedHex: String = "#8C96BD",
+        themeAccentHex: String = "#7AA2F7",
+        outputHex: String = "#A6E3A1",
+        isDark: Bool = true,
+        updatedAt: Date = Date()
+    ) {
+        self.lastExpression = lastExpression
+        self.lastAnswer = lastAnswer
+        self.secondaryPreview = secondaryPreview
+        self.isError = isError
+        self.exactMode = exactMode
+        self.angleDeg = angleDeg
+        self.themeBgHex = themeBgHex
+        self.themeSurfaceHex = themeSurfaceHex
+        self.themeFgHex = themeFgHex
+        self.themeMutedHex = themeMutedHex
+        self.themeAccentHex = themeAccentHex
+        self.outputHex = outputHex
+        self.isDark = isDark
+        self.updatedAt = updatedAt
+    }
+
+    public static let placeholder = AppGroupSharedState(
+        lastExpression: "* 5 6",
+        lastAnswer: "30",
+        secondaryPreview: "",
+        isError: false,
+        exactMode: true,
+        angleDeg: false,
+        themeBgHex: "#1A1B26",
+        themeSurfaceHex: "#24283B",
+        themeFgHex: "#E2E8FA",
+        themeMutedHex: "#8C96BD",
+        themeAccentHex: "#7AA2F7",
+        outputHex: "#A6E3A1",
+        isDark: true,
+        updatedAt: Date(timeIntervalSince1970: 0)
+    )
+
+    public static func load(from defaults: UserDefaults? = nil) -> AppGroupSharedState {
+        let store = defaults ?? UserDefaults(suiteName: suiteName) ?? .standard
+        guard let data = store.data(forKey: storageKey) else {
+            return .placeholder
+        }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return (try? decoder.decode(AppGroupSharedState.self, from: data)) ?? .placeholder
+    }
+
+    public func save(to defaults: UserDefaults? = nil) {
+        let store = defaults ?? UserDefaults(suiteName: Self.suiteName) ?? .standard
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        if let data = try? encoder.encode(self) {
+            store.set(data, forKey: Self.storageKey)
+        }
+    }
+}
+
+// MARK: - Observable User Preferences
+
+@Observable
+@MainActor
+public final class AppPreferences {
+    public static let suiteName = AppGroupSharedState.suiteName
+    public static let minFontSize: Double = 12.0
+    public static let maxFontSize: Double = 24.0
+    public static let defaultFontSize: Double = 16.0
+    public static let minDisplayDigits: Int = 1
+    public static let maxDisplayDigits: Int = 50
+    public static let defaultDisplayDigits: Int = 15
+
+    private enum Keys {
+        static let theme = "scalk.pref.theme"
+        static let outputAccent = "scalk.pref.outputAccent"
+        static let customOutputHex = "scalk.pref.customOutputHex"
+        static let fontChoice = "scalk.pref.fontChoice"
+        static let fontSize = "scalk.pref.fontSize"
+        static let exactMode = "scalk.pref.exactMode"
+        static let angleDeg = "scalk.pref.angleDeg"
+        static let displayDigits = "scalk.pref.displayDigits"
+        static let formatMode = "scalk.pref.formatMode"
+        static let hapticsEnabled = "scalk.pref.hapticsEnabled"
+        static let pinDynamicIsland = "scalk.pref.pinDynamicIsland"
+    }
+
+    @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored private var isBootstrapping = true
+
+    public var theme: ScalkThemeID {
+        didSet { persist(theme.rawValue, forKey: Keys.theme) }
+    }
+
+    public var outputAccent: OutputAccentID {
+        didSet { persist(outputAccent.rawValue, forKey: Keys.outputAccent) }
+    }
+
+    public var customOutputHex: String {
+        didSet { persist(customOutputHex, forKey: Keys.customOutputHex) }
+    }
+
+    public var fontChoice: ScalkFontChoice {
+        didSet { persist(fontChoice.storageValue, forKey: Keys.fontChoice) }
+    }
+
+    public var fontSize: Double {
+        didSet {
+            let clamped = min(max(fontSize, Self.minFontSize), Self.maxFontSize)
+            if clamped != fontSize {
+                fontSize = clamped
+            }
+            persist(clamped, forKey: Keys.fontSize)
+        }
+    }
+
+    public var exactMode: Bool {
+        didSet { persist(exactMode, forKey: Keys.exactMode) }
+    }
+
+    public var angleDeg: Bool {
+        didSet { persist(angleDeg, forKey: Keys.angleDeg) }
+    }
+
+    public var displayDigits: Int {
+        didSet {
+            let clamped = min(max(displayDigits, Self.minDisplayDigits), Self.maxDisplayDigits)
+            if clamped != displayDigits {
+                displayDigits = clamped
+            }
+            persist(clamped, forKey: Keys.displayDigits)
+        }
+    }
+
+    /// Display format mode matching `scalk_engine_configure`: `0 = Auto`, `1 = Fix`, `2 = Sci`, `3 = Eng`.
+    public var formatMode: Int {
+        didSet {
+            let clamped = min(max(formatMode, 0), 3)
+            if clamped != formatMode {
+                formatMode = clamped
+            }
+            persist(clamped, forKey: Keys.formatMode)
+        }
+    }
+
+    public var hapticsEnabled: Bool {
+        didSet { persist(hapticsEnabled, forKey: Keys.hapticsEnabled) }
+    }
+
+    public var pinDynamicIsland: Bool {
+        didSet { persist(pinDynamicIsland, forKey: Keys.pinDynamicIsland) }
+    }
+
+    /// Most recently persisted Widget & Dynamic Island state.
+    public private(set) var sharedState: AppGroupSharedState
+
+    public init(defaults: UserDefaults? = nil) {
+        let resolvedDefaults = defaults ?? UserDefaults(suiteName: Self.suiteName) ?? .standard
+        self.defaults = resolvedDefaults
+
+        if let rawTheme = resolvedDefaults.string(forKey: Keys.theme),
+           let parsed = ScalkThemeID(rawValue: rawTheme) {
+            self.theme = parsed
+        } else {
+            self.theme = .auto
+        }
+
+        if let rawAccent = resolvedDefaults.string(forKey: Keys.outputAccent),
+           let parsed = OutputAccentID(rawValue: rawAccent) {
+            self.outputAccent = parsed
+        } else {
+            self.outputAccent = .themeDefault
+        }
+
+        self.customOutputHex = resolvedDefaults.string(forKey: Keys.customOutputHex) ?? ""
+
+        if let rawFont = resolvedDefaults.string(forKey: Keys.fontChoice) {
+            self.fontChoice = ScalkFontChoice(storageValue: rawFont)
+        } else {
+            self.fontChoice = .intelOneMono
+        }
+
+        if resolvedDefaults.object(forKey: Keys.fontSize) != nil {
+            let stored = resolvedDefaults.double(forKey: Keys.fontSize)
+            self.fontSize = min(max(stored, Self.minFontSize), Self.maxFontSize)
+        } else {
+            self.fontSize = Self.defaultFontSize
+        }
+
+        if resolvedDefaults.object(forKey: Keys.exactMode) != nil {
+            self.exactMode = resolvedDefaults.bool(forKey: Keys.exactMode)
+        } else {
+            self.exactMode = true
+        }
+
+        if resolvedDefaults.object(forKey: Keys.angleDeg) != nil {
+            self.angleDeg = resolvedDefaults.bool(forKey: Keys.angleDeg)
+        } else {
+            self.angleDeg = false
+        }
+
+        if resolvedDefaults.object(forKey: Keys.displayDigits) != nil {
+            let stored = resolvedDefaults.integer(forKey: Keys.displayDigits)
+            self.displayDigits = min(max(stored, Self.minDisplayDigits), Self.maxDisplayDigits)
+        } else {
+            self.displayDigits = Self.defaultDisplayDigits
+        }
+
+        if resolvedDefaults.object(forKey: Keys.formatMode) != nil {
+            let stored = resolvedDefaults.integer(forKey: Keys.formatMode)
+            self.formatMode = min(max(stored, 0), 3)
+        } else {
+            self.formatMode = 0
+        }
+
+        if resolvedDefaults.object(forKey: Keys.hapticsEnabled) != nil {
+            self.hapticsEnabled = resolvedDefaults.bool(forKey: Keys.hapticsEnabled)
+        } else {
+            self.hapticsEnabled = true
+        }
+
+        if resolvedDefaults.object(forKey: Keys.pinDynamicIsland) != nil {
+            self.pinDynamicIsland = resolvedDefaults.bool(forKey: Keys.pinDynamicIsland)
+        } else {
+            self.pinDynamicIsland = false
+        }
+
+        self.sharedState = AppGroupSharedState.load(from: resolvedDefaults)
+        self.isBootstrapping = false
+    }
+
+    // MARK: Convenience Labels & Palette Resolution
+
+    public var exactModeLabel: String {
+        exactMode ? "Exact" : "Float"
+    }
+
+    public var angleModeLabel: String {
+        angleDeg ? "Deg" : "Rad"
+    }
+
+    public var formatModeLabel: String {
+        switch formatMode {
+        case 1: "Fix"
+        case 2: "Sci"
+        case 3: "Eng"
+        default: "Auto"
+        }
+    }
+
+    public var hasValidCustomOutputHex: Bool {
+        ScalkPalette.isValidHex(customOutputHex.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    public func resolvedPalette(
+        colorScheme: ColorScheme,
+        contrast: ColorSchemeContrast
+    ) -> ScalkPalette {
+        ScalkPalette.resolve(
+            theme: theme,
+            colorScheme: colorScheme,
+            contrast: contrast,
+            outputAccent: outputAccent,
+            customOutputHex: customOutputHex.isEmpty ? nil : customOutputHex
+        )
+    }
+
+    /// Select a built-in adaptive output accent preset and clear any custom hex override.
+    public func selectOutputAccent(_ accent: OutputAccentID) {
+        customOutputHex = ""
+        outputAccent = accent
+    }
+
+    /// Update and persist the shared App Group state for Widgets & Dynamic Island.
+    @discardableResult
+    public func updateSharedState(
+        expression: String,
+        answer: String,
+        secondaryPreview: String = "",
+        isError: Bool = false,
+        palette: ScalkPalette
+    ) -> AppGroupSharedState {
+        let next = AppGroupSharedState(
+            lastExpression: expression,
+            lastAnswer: answer,
+            secondaryPreview: secondaryPreview,
+            isError: isError,
+            exactMode: exactMode,
+            angleDeg: angleDeg,
+            themeBgHex: palette.bgCanvasHex,
+            themeSurfaceHex: palette.bgSurfaceHex,
+            themeFgHex: palette.fgPrimaryHex,
+            themeMutedHex: palette.fgMutedHex,
+            themeAccentHex: palette.accentHex,
+            outputHex: isError ? palette.errHex : palette.okHex,
+            isDark: palette.isDark,
+            updatedAt: Date()
+        )
+        sharedState = next
+        next.save(to: defaults)
+        return next
+    }
+
+    /// Refresh only theme & mode colors in the shared App Group snapshot while keeping the last calculation.
+    @discardableResult
+    public func syncSharedTheme(palette: ScalkPalette) -> AppGroupSharedState {
+        var next = sharedState
+        next.exactMode = exactMode
+        next.angleDeg = angleDeg
+        next.themeBgHex = palette.bgCanvasHex
+        next.themeSurfaceHex = palette.bgSurfaceHex
+        next.themeFgHex = palette.fgPrimaryHex
+        next.themeMutedHex = palette.fgMutedHex
+        next.themeAccentHex = palette.accentHex
+        next.outputHex = next.isError ? palette.errHex : palette.okHex
+        next.isDark = palette.isDark
+        next.updatedAt = Date()
+        sharedState = next
+        next.save(to: defaults)
+        return next
+    }
+
+    public func resetAppearanceToDefaults() {
+        theme = .auto
+        outputAccent = .themeDefault
+        customOutputHex = ""
+        fontChoice = .intelOneMono
+        fontSize = Self.defaultFontSize
+    }
+
+    public func resetAllToDefaults() {
+        resetAppearanceToDefaults()
+        exactMode = true
+        angleDeg = false
+        displayDigits = Self.defaultDisplayDigits
+        formatMode = 0
+        hapticsEnabled = true
+        pinDynamicIsland = false
+    }
+
+    private func persist(_ value: Any, forKey key: String) {
+        guard !isBootstrapping else { return }
+        defaults.set(value, forKey: key)
+    }
+}

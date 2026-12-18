@@ -1,0 +1,50 @@
+#![forbid(unsafe_code)]
+
+//! Compile-time NASA/JPL Power-of-10 upper bounds for all loops, stacks, and allocations.
+
+pub const MAX_INPUT_BYTES: usize = 262_144;
+pub const MAX_TOKENS: usize = 65_536;
+pub const MAX_AST_DEPTH: usize = 128;
+pub const MAX_COMMENT_DEPTH: usize = 32;
+pub const MAX_CALL_DEPTH: usize = 512;
+pub const MAX_EVAL_STEPS: usize = 500_000;
+pub const MAX_PRELUDE_STEPS: usize = 1_000_000;
+pub const MAX_LIST_LEN: usize = 16_384;
+pub const MAX_MATRIX_DIM: usize = 64;
+pub const MAX_POLY_DEG: usize = 32;
+pub const MAX_FFT_LEN: usize = 4_096;
+pub const MAX_QUAD_PANELS: usize = 512;
+pub const MAX_ODE_STEPS: usize = 4_096;
+pub const MAX_UNIT_TOKENS: usize = 64;
+pub const MAX_UNIT_DEPTH: usize = 8;
+pub const MAX_CHEM_DEPTH: usize = 8;
+pub const MAX_FORMULA_LEN: usize = 256;
+pub const MAX_MPZ_BITS: u32 = 131_072;
+pub const DEFAULT_MPFR_PREC: u32 = 256;
+pub const MIN_MPFR_PREC: u32 = 53;
+pub const MAX_MPFR_PREC: u32 = 4_096;
+pub const DEFAULT_DISPLAY_DIGITS: usize = 15;
+pub const MIN_DISPLAY_DIGITS: usize = 1;
+pub const MAX_DISPLAY_DIGITS: usize = 1_000;
+pub const MAX_HISTORY: usize = 256;
+pub const MAX_KILL_RING: usize = 16;
+pub const MAX_VISIBLE_GUTTER_LINES: usize = 512;
+pub const MAX_FACTOR_ITERS: usize = 200_000;
+pub const MAX_SIEVE_N: usize = 100_000;
+pub const MAX_PARTITIONS_N: usize = 1_000;
+pub const MAX_FACTORIAL_N: u32 = 20_000;
+pub const MAX_FIB_N: u32 = 150_000;
+pub const MAX_SPECIAL_ITERS: usize = 512;
+pub const MAX_NEWTON_ITERS: usize = 128;
+pub const MAX_BRENT_ITERS: usize = 256;
+pub const MAX_ABERTH_ITERS: usize = 256;
+pub const MAX_JACOBI_SWEEPS: usize = 100;
+pub const MAX_EXP_DIM: i8 = 63;
+pub const MIN_EXP_DIM: i8 = -64;
+pub const MAX_IMPORT_DEPTH: usize = 16;
+pub const MAX_JSON_DEPTH: usize = 64;
+pub const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_JSON_NODES: usize = 250_000;
+pub const MAX_JSON_EXACT_DEC_DP: usize = 64;
+pub const MAX_CSV_ROWS: usize = 65_536;
+pub const MAX_CSV_COLS: usize = 1_024;

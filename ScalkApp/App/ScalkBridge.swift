@@ -1,0 +1,449 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// 🄯 COPYLEFT 2027 william@theesfeld.net — scalk for iOS & iPadOS
+
+import Foundation
+import ScalkCore
+
+// MARK: - Evaluation & Catalog Models
+
+public struct ScalkEvalResult: Codable, Sendable, Hashable {
+    public let ok: Bool
+    public let primary: String
+    public let copyAscii: String
+    public let copyScalar: String
+    public let secondary: String?
+    public let tertiary: String?
+    public let secondaryIsExact: Bool
+    public let typeName: String
+    public let exact: Bool
+    public let error: String?
+    public let errorKind: String?
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case primary
+        case copyAscii = "copy_ascii"
+        case copyScalar = "copy_scalar"
+        case secondary
+        case tertiary
+        case secondaryIsExact = "secondary_is_exact"
+        case typeName = "type"
+        case exact
+        case error
+        case errorKind = "kind"
+    }
+
+    public init(
+        ok: Bool,
+        primary: String = "",
+        copyAscii: String = "",
+        copyScalar: String = "",
+        secondary: String? = nil,
+        tertiary: String? = nil,
+        secondaryIsExact: Bool = false,
+        typeName: String = "",
+        exact: Bool = false,
+        error: String? = nil,
+        errorKind: String? = nil
+    ) {
+        self.ok = ok
+        self.primary = primary
+        self.copyAscii = copyAscii
+        self.copyScalar = copyScalar
+        self.secondary = secondary
+        self.tertiary = tertiary
+        self.secondaryIsExact = secondaryIsExact
+        self.typeName = typeName
+        self.exact = exact
+        self.error = error
+        self.errorKind = errorKind
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        self.primary = try c.decodeIfPresent(String.self, forKey: .primary) ?? ""
+        self.copyAscii = try c.decodeIfPresent(String.self, forKey: .copyAscii) ?? ""
+        self.copyScalar = try c.decodeIfPresent(String.self, forKey: .copyScalar) ?? ""
+        self.secondary = try c.decodeIfPresent(String.self, forKey: .secondary)
+        self.tertiary = try c.decodeIfPresent(String.self, forKey: .tertiary)
+        self.secondaryIsExact = try c.decodeIfPresent(Bool.self, forKey: .secondaryIsExact) ?? false
+        self.typeName = try c.decodeIfPresent(String.self, forKey: .typeName) ?? ""
+        self.exact = try c.decodeIfPresent(Bool.self, forKey: .exact) ?? false
+        self.error = try c.decodeIfPresent(String.self, forKey: .error)
+        self.errorKind = try c.decodeIfPresent(String.self, forKey: .errorKind)
+    }
+
+    public static func failure(_ message: String, kind: String = "eval") -> ScalkEvalResult {
+        ScalkEvalResult(ok: false, error: message, errorKind: kind)
+    }
+}
+
+public struct ScalkBufferEntry: Codable, Sendable, Hashable {
+    public let line: Int
+    public let source: String
+    public let isComment: Bool
+    public let result: ScalkEvalResult?
+
+    enum CodingKeys: String, CodingKey {
+        case line
+        case source
+        case isComment = "is_comment"
+        case result
+    }
+
+    public init(line: Int, source: String, isComment: Bool, result: ScalkEvalResult?) {
+        self.line = line
+        self.source = source
+        self.isComment = isComment
+        self.result = result
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.line = try c.decodeIfPresent(Int.self, forKey: .line) ?? 0
+        self.source = try c.decodeIfPresent(String.self, forKey: .source) ?? ""
+        self.isComment = try c.decodeIfPresent(Bool.self, forKey: .isComment) ?? false
+        self.result = try c.decodeIfPresent(ScalkEvalResult.self, forKey: .result)
+    }
+}
+
+public struct ScalkBufferEvalResponse: Codable, Sendable, Hashable {
+    public let ok: Bool
+    public let entries: [ScalkBufferEntry]
+    public let ans: ScalkEvalResult?
+
+    public init(ok: Bool, entries: [ScalkBufferEntry], ans: ScalkEvalResult?) {
+        self.ok = ok
+        self.entries = entries
+        self.ans = ans
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        self.entries = try c.decodeIfPresent([ScalkBufferEntry].self, forKey: .entries) ?? []
+        self.ans = try c.decodeIfPresent(ScalkEvalResult.self, forKey: .ans)
+    }
+}
+
+public struct CatalogEntry: Identifiable, Codable, Sendable, Hashable {
+    public let id: String
+    public let name: String
+    public let signature: String
+    public let category: String
+    public let summary: String
+    public let snippet: String
+    public let symbol: String?
+    public let pretty: String?
+    public let dimension: String?
+    public let unit: String?
+    public let uncertainty: String?
+
+    public init(
+        id: String,
+        name: String,
+        signature: String,
+        category: String,
+        summary: String,
+        snippet: String,
+        symbol: String? = nil,
+        pretty: String? = nil,
+        dimension: String? = nil,
+        unit: String? = nil,
+        uncertainty: String? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.signature = signature
+        self.category = category
+        self.summary = summary
+        self.snippet = snippet
+        self.symbol = symbol
+        self.pretty = pretty
+        self.dimension = dimension
+        self.unit = unit
+        self.uncertainty = uncertainty
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedID = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
+        let decodedName = try c.decodeIfPresent(String.self, forKey: .name) ?? decodedID
+        self.id = decodedID.isEmpty ? decodedName : decodedID
+        self.name = decodedName
+        self.signature = try c.decodeIfPresent(String.self, forKey: .signature) ?? decodedName
+        self.category = try c.decodeIfPresent(String.self, forKey: .category) ?? "General"
+        self.summary = try c.decodeIfPresent(String.self, forKey: .summary) ?? ""
+        self.snippet = try c.decodeIfPresent(String.self, forKey: .snippet) ?? decodedID
+        self.symbol = try c.decodeIfPresent(String.self, forKey: .symbol)
+        self.pretty = try c.decodeIfPresent(String.self, forKey: .pretty)
+        self.dimension = try c.decodeIfPresent(String.self, forKey: .dimension)
+        self.unit = try c.decodeIfPresent(String.self, forKey: .unit)
+        self.uncertainty = try c.decodeIfPresent(String.self, forKey: .uncertainty)
+    }
+}
+
+public struct CatalogElement: Identifiable, Codable, Sendable, Hashable {
+    public var id: Int { number }
+    public let number: Int
+    public let symbol: String
+    public let name: String
+    public let mass: Double
+    public let category: String
+    public let group: Int?
+    public let period: Int?
+
+    public init(
+        number: Int,
+        symbol: String,
+        name: String,
+        mass: Double,
+        category: String,
+        group: Int? = nil,
+        period: Int? = nil
+    ) {
+        self.number = number
+        self.symbol = symbol
+        self.name = name
+        self.mass = mass
+        self.category = category
+        self.group = group
+        self.period = period
+    }
+}
+
+public struct ScalkCatalog: Codable, Sendable, Hashable {
+    public let units: [CatalogEntry]
+    public let functions: [CatalogEntry]
+    public let constants: [CatalogEntry]
+    public let elements: [CatalogElement]
+
+    public init(
+        units: [CatalogEntry],
+        functions: [CatalogEntry],
+        constants: [CatalogEntry],
+        elements: [CatalogElement]
+    ) {
+        self.units = units
+        self.functions = functions
+        self.constants = constants
+        self.elements = elements
+    }
+
+    public static let empty = ScalkCatalog(units: [], functions: [], constants: [], elements: [])
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.units = try c.decodeIfPresent([CatalogEntry].self, forKey: .units) ?? []
+        self.functions = try c.decodeIfPresent([CatalogEntry].self, forKey: .functions) ?? []
+        self.constants = try c.decodeIfPresent([CatalogEntry].self, forKey: .constants) ?? []
+        self.elements = try c.decodeIfPresent([CatalogElement].self, forKey: .elements) ?? []
+    }
+}
+
+public struct ScalkToggleCommentResult: Codable, Sendable, Hashable {
+    public let text: String
+    public let cursorByte: Int
+    public let commented: Bool
+    public let replaceStart: Int
+    public let replaceEnd: Int
+    public let replacement: String
+
+    enum CodingKeys: String, CodingKey {
+        case text
+        case cursorByte = "cursor_byte"
+        case commented
+        case replaceStart = "replace_start"
+        case replaceEnd = "replace_end"
+        case replacement
+    }
+
+    public init(
+        text: String,
+        cursorByte: Int,
+        commented: Bool,
+        replaceStart: Int,
+        replaceEnd: Int,
+        replacement: String
+    ) {
+        self.text = text
+        self.cursorByte = cursorByte
+        self.commented = commented
+        self.replaceStart = replaceStart
+        self.replaceEnd = replaceEnd
+        self.replacement = replacement
+    }
+}
+
+// MARK: - Thread-Safe Swift 6 Rust FFI Bridge
+
+/// Lock-protected, `Sendable` wrapper over the pure-Rust `scalk-core` C ABI (`ScalkCore.xcframework`).
+public final class ScalkBridge: @unchecked Sendable {
+    private let lock = NSLock()
+    private var engine: OpaquePointer?
+
+    public init() {
+        self.engine = scalk_engine_new()
+    }
+
+    deinit {
+        lock.lock()
+        let ptr = engine
+        engine = nil
+        lock.unlock()
+        if let ptr {
+            scalk_engine_free(ptr)
+        }
+    }
+
+    public func reset() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let engine else { return }
+        scalk_engine_reset(engine)
+    }
+
+    public func configure(
+        exactMode: Bool,
+        degMode: Bool,
+        displayDigits: Int,
+        formatMode: Int,
+        prettyUnits: Bool = true
+    ) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let engine else { return }
+        let digits = UInt32(max(1, min(displayDigits, 50)))
+        let fmt = UInt8(max(0, min(formatMode, 3)))
+        scalk_engine_configure(engine, exactMode, degMode, digits, fmt, prettyUnits)
+    }
+
+    public func eval(_ expr: String) -> ScalkEvalResult {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let engine else {
+            return .failure("Engine unavailable", kind: "eval")
+        }
+        guard let raw = expr.withCString({ scalk_eval_json(engine, $0) }) else {
+            return .failure("Null response from scalk core", kind: "eval")
+        }
+        let jsonString = Self.consumeCString(raw)
+        guard let data = jsonString.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode(ScalkEvalResult.self, from: data)
+        else {
+            return .failure("Malformed JSON response from scalk core", kind: "io")
+        }
+        return decoded
+    }
+
+    public func evalBuffer(_ buffer: String) -> ScalkBufferEvalResponse {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let engine else {
+            return ScalkBufferEvalResponse(ok: false, entries: [], ans: nil)
+        }
+        guard let raw = buffer.withCString({ scalk_eval_buffer_json(engine, $0) }) else {
+            return ScalkBufferEvalResponse(ok: false, entries: [], ans: nil)
+        }
+        let jsonString = Self.consumeCString(raw)
+        guard let data = jsonString.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode(ScalkBufferEvalResponse.self, from: data)
+        else {
+            return ScalkBufferEvalResponse(ok: false, entries: [], ans: nil)
+        }
+        return decoded
+    }
+
+    public func exportMarkdown(buffer: String, sourceName: String) -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let engine else { return "" }
+        let raw = buffer.withCString { cBuf in
+            sourceName.withCString { cName in
+                scalk_export_markdown(engine, cBuf, cName)
+            }
+        }
+        return Self.consumeOptionalCString(raw)
+    }
+
+    public func exportSessionJSON(buffer: String, sourceName: String) -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let engine else { return "{}" }
+        let raw = buffer.withCString { cBuf in
+            sourceName.withCString { cName in
+                scalk_export_session_json(engine, cBuf, cName)
+            }
+        }
+        return Self.consumeOptionalCString(raw)
+    }
+
+    public func exportCSV(buffer: String) -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let engine else { return "" }
+        let raw = buffer.withCString { scalk_export_csv(engine, $0) }
+        return Self.consumeOptionalCString(raw)
+    }
+
+    public func catalog() -> ScalkCatalog {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let engine, let raw = scalk_catalog_json(engine) else {
+            return .empty
+        }
+        let jsonString = Self.consumeCString(raw)
+        guard let data = jsonString.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode(ScalkCatalog.self, from: data)
+        else {
+            return .empty
+        }
+        return decoded
+    }
+
+    public static func toggleComment(
+        buffer: String,
+        selStart: Int,
+        selEnd: Int
+    ) -> ScalkToggleCommentResult {
+        let byteLen = buffer.utf8.count
+        let clampedStart = max(0, min(selStart, byteLen))
+        let clampedEnd = max(clampedStart, min(selEnd, byteLen))
+        guard let raw = buffer.withCString({ cBuf in
+            scalk_toggle_comment(cBuf, size_t(clampedStart), size_t(clampedEnd))
+        }) else {
+            return ScalkToggleCommentResult(
+                text: buffer,
+                cursorByte: clampedEnd,
+                commented: false,
+                replaceStart: clampedStart,
+                replaceEnd: clampedEnd,
+                replacement: ""
+            )
+        }
+        let jsonString = Self.consumeCString(raw)
+        if let data = jsonString.data(using: .utf8),
+           let decoded = try? JSONDecoder().decode(ScalkToggleCommentResult.self, from: data) {
+            return decoded
+        }
+        return ScalkToggleCommentResult(
+            text: jsonString,
+            cursorByte: clampedEnd,
+            commented: true,
+            replaceStart: clampedStart,
+            replaceEnd: clampedEnd,
+            replacement: jsonString
+        )
+    }
+
+    private static func consumeCString(_ ptr: UnsafeMutablePointer<CChar>) -> String {
+        defer { scalk_string_free(ptr) }
+        return String(cString: ptr)
+    }
+
+    private static func consumeOptionalCString(_ ptr: UnsafeMutablePointer<CChar>?) -> String {
+        guard let ptr else { return "" }
+        return consumeCString(ptr)
+    }
+}

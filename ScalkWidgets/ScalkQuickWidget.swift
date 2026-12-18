@@ -1,0 +1,223 @@
+import SwiftUI
+import WidgetKit
+
+struct ScalkQuickEntry: TimelineEntry, Sendable {
+    let date: Date
+    let snapshot: ScalkWidgetSnapshot
+}
+
+struct ScalkQuickProvider: TimelineProvider {
+    func placeholder(in context: Context) -> ScalkQuickEntry {
+        ScalkQuickEntry(date: Date(), snapshot: .placeholder)
+    }
+
+    func getSnapshot(in context: Context, completion: @escaping (ScalkQuickEntry) -> Void) {
+        let snapshot = context.isPreview ? .placeholder : ScalkWidgetSnapshot.loadFromAppGroup()
+        completion(ScalkQuickEntry(date: Date(), snapshot: snapshot))
+    }
+
+    func getTimeline(in context: Context, completion: @escaping (Timeline<ScalkQuickEntry>) -> Void) {
+        let snapshot = ScalkWidgetSnapshot.loadFromAppGroup()
+        let entry = ScalkQuickEntry(date: snapshot.updatedAt, snapshot: snapshot)
+        completion(Timeline(entries: [entry], policy: .atEnd))
+    }
+}
+
+struct ScalkQuickWidgetView: View {
+    @Environment(\.widgetFamily) private var family
+    let entry: ScalkQuickEntry
+
+    private var bgColor: Color {
+        Color.scalkHex(entry.snapshot.themeBgHex, fallback: Color(red: 0.086, green: 0.086, blue: 0.118))
+    }
+
+    private var fgColor: Color {
+        Color.scalkHex(entry.snapshot.themeFgHex, fallback: .primary)
+    }
+
+    private var accentColor: Color {
+        entry.snapshot.isError
+            ? Color.scalkHex("#F7768E", fallback: .red)
+            : Color.scalkHex(entry.snapshot.outputAccentHex, fallback: .green)
+    }
+
+    var body: some View {
+        Group {
+            switch family {
+            case .systemSmall:
+                smallView
+            case .systemMedium:
+                mediumView
+            case .accessoryRectangular:
+                accessoryRectangularView
+            case .accessoryCircular:
+                accessoryCircularView
+            default:
+                smallView
+            }
+        }
+        .widgetURL(ScalkAppConstants.openURL)
+    }
+
+    private var smallView: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 4) {
+                Text("λ")
+                    .font(.system(.subheadline, design: .monospaced).weight(.bold))
+                    .foregroundStyle(accentColor)
+                Text("scalk")
+                    .font(.system(.caption, design: .monospaced).weight(.semibold))
+                    .foregroundStyle(fgColor.opacity(0.8))
+                Spacer(minLength: 0)
+                Text(entry.snapshot.exactMode ? "EXACT" : "DEC")
+                    .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(fgColor.opacity(0.6))
+            }
+
+            Spacer(minLength: 2)
+
+            Text(entry.snapshot.expression)
+                .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(fgColor.opacity(0.75))
+                .lineLimit(2)
+
+            Text(entry.snapshot.primaryResult)
+                .font(.system(.title3, design: .monospaced).weight(.bold))
+                .foregroundStyle(accentColor)
+                .lineLimit(2)
+                .minimumScaleFactor(0.65)
+
+            if let secondary = entry.snapshot.secondaryPreview, !secondary.isEmpty {
+                Text(secondary)
+                    .font(.system(.caption2, design: .monospaced))
+                    .foregroundStyle(fgColor.opacity(0.65))
+                    .lineLimit(1)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .containerBackground(for: .widget) {
+            bgColor
+        }
+    }
+
+    private var mediumView: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Text("λ")
+                    .font(.system(.headline, design: .monospaced).weight(.bold))
+                    .foregroundStyle(accentColor)
+                Text("scalk")
+                    .font(.system(.subheadline, design: .monospaced).weight(.semibold))
+                    .foregroundStyle(fgColor)
+                Text("·")
+                    .foregroundStyle(fgColor.opacity(0.4))
+                Text(entry.snapshot.notebookName)
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(fgColor.opacity(0.65))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Text(entry.snapshot.exactMode ? "Exact" : "Decimal")
+                    .font(.system(.caption2, design: .monospaced).weight(.medium))
+                    .foregroundStyle(accentColor)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(accentColor.opacity(0.14), in: Capsule())
+            }
+
+            Spacer(minLength: 0)
+
+            Text(entry.snapshot.expression)
+                .font(.system(.callout, design: .monospaced))
+                .foregroundStyle(fgColor.opacity(0.85))
+                .lineLimit(1)
+
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text("; =>")
+                    .font(.system(.callout, design: .monospaced))
+                    .foregroundStyle(fgColor.opacity(0.45))
+                Text(entry.snapshot.primaryResult)
+                    .font(.system(.title2, design: .monospaced).weight(.bold))
+                    .foregroundStyle(accentColor)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.6)
+                Spacer(minLength: 0)
+            }
+
+            if let secondary = entry.snapshot.secondaryPreview, !secondary.isEmpty {
+                Text(secondary)
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(fgColor.opacity(0.68))
+                    .lineLimit(1)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .containerBackground(for: .widget) {
+            bgColor
+        }
+    }
+
+    private var accessoryRectangularView: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 4) {
+                Text("λ")
+                    .font(.system(.caption, design: .monospaced).weight(.bold))
+                Text(entry.snapshot.expression)
+                    .font(.system(.caption2, design: .monospaced))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(.secondary)
+
+            Text("=> \(entry.snapshot.primaryResult)")
+                .font(.system(.headline, design: .monospaced).weight(.bold))
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+
+            if let secondary = entry.snapshot.secondaryPreview, !secondary.isEmpty {
+                Text(secondary)
+                    .font(.system(.caption2, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .containerBackground(for: .widget) {
+            Color.clear
+        }
+    }
+
+    private var accessoryCircularView: some View {
+        ZStack {
+            AccessoryWidgetBackground()
+            VStack(spacing: 1) {
+                Text("λ")
+                    .font(.system(.headline, design: .monospaced).weight(.bold))
+                Text(entry.snapshot.primaryResult)
+                    .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.55)
+                    .padding(.horizontal, 4)
+            }
+        }
+        .containerBackground(for: .widget) {
+            Color.clear
+        }
+    }
+}
+
+struct ScalkQuickWidget: Widget {
+    let kind: String = ScalkAppConstants.widgetKindQuick
+
+    var body: some WidgetConfiguration {
+        StaticConfiguration(kind: kind, provider: ScalkQuickProvider()) { entry in
+            ScalkQuickWidgetView(entry: entry)
+        }
+        .configurationDisplayName("scalk Scratchpad")
+        .description("See your latest exact expression and result and jump straight into scalk.")
+        .supportedFamilies([
+            .systemSmall,
+            .systemMedium,
+            .accessoryRectangular,
+            .accessoryCircular
+        ])
+    }
+}

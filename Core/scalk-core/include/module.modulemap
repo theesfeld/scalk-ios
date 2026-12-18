@@ -1,0 +1,4 @@
+module ScalkCore {
+    header "scalk_core.h"
+    export *
+}

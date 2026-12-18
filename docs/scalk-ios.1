@@ -1,0 +1,57 @@
+.TH SCALK-IOS 1 "2026-12-18" "scalk-ios 1.0.0" "User Commands"
+.SH NAME
+scalk-ios \- iOS 26 and iPadOS 26 prefix Lisp math and engineering calculator
+.SH SYNOPSIS
+.B make
+[\fBbuild\fR|\fBtest\fR|\fBlint\fR|\fBxcframework\fR|\fBtest-sim\fR]
+.SH DESCRIPTION
+.B scalk-ios
+is a universal iOS 26 and iPadOS 26 Liquid Glass prefix calculator and scratchpad
+combining a pure-Rust arbitrary-precision core (\fBScalkCore.xcframework\fR) with
+a Swift 6.0 SwiftUI application, WidgetKit Home and Lock Screen widgets,
+Control Center ControlWidget quick-launch, and ActivityKit Dynamic Island Live Activities.
+.SH OPTIONS
+.TP
+.B make lint
+Run \fBcargo clippy --all-targets -- -D warnings\fR on \fBCore/scalk-core\fR.
+.TP
+.B make test
+Execute the deterministic offline Rust core and C ABI test suite.
+.TP
+.B make xcframework
+Build \fBCore/ScalkCore.xcframework\fR for \fBaarch64-apple-ios\fR and
+\fBaarch64-apple-ios-sim\fR on macOS.
+.TP
+.B make test-sim
+Generate \fBscalk.xcodeproj\fR via XcodeGen and run \fBScalkTests\fR on an iOS 26 Simulator.
+.SH ENVIRONMENT
+.TP
+.B PREFIX
+Installation prefix for the host C static library, header, and documentation (default \fI~/.local\fR).
+.TP
+.B DESTDIR
+Staging root for Linux/macOS package managers.
+.SH FILES
+.TP
+.I Core/scalk-core/include/scalk_core.h
+C ABI header bridging Rust \fBscalk-core\fR to Swift 6.
+.TP
+.I docs/IOS_SETUP_GUIDE.md
+App Store Connect, GitHub secrets, and TestFlight release instructions.
+.SH EXIT STATUS
+.TP
+.B 0
+Build, lint, or test target succeeded.
+.TP
+.B 1
+Compiler, linter, or test verification failed.
+.SH EXAMPLES
+.PP
+Verify the Rust math core locally on Linux or macOS:
+.RS
+.nf
+make lint && make test && make man-lint
+.fi
+.RE
+.PP
+Notice: Copyleft 2027 william@theesfeld.net (GNU GPLv3-or-later).

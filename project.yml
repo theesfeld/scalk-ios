@@ -1,0 +1,114 @@
+name: scalk
+options:
+  bundleIdPrefix: com.theesfeld
+  deploymentTarget:
+    iOS: "26.0"
+  xcodeVersion: "26.0"
+  createIntermediateGroups: true
+  generateEmptyDirectories: false
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    IPHONEOS_DEPLOYMENT_TARGET: "26.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+    CODE_SIGN_STYLE: Automatic
+    DEVELOPMENT_TEAM: ""
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+    GENERATE_INFOPLIST_FILE: NO
+    DEAD_CODE_STRIPPING: YES
+
+targets:
+  ScalkApp:
+    type: application
+    platform: iOS
+    deploymentTarget: "26.0"
+    sources:
+      - path: ScalkApp
+        excludes:
+          - Info.plist
+          - "*.entitlements"
+      - path: ScalkWidgets/ScalkIntents.swift
+      - path: Resources/Fonts
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.theesfeld.scalk
+        PRODUCT_NAME: scalk
+        PRODUCT_MODULE_NAME: ScalkApp
+        INFOPLIST_FILE: ScalkApp/Info.plist
+        CODE_SIGN_ENTITLEMENTS: ScalkApp/Scalk.entitlements
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        SUPPORTS_LIVE_ACTIVITIES: YES
+        SWIFT_EMIT_LOC_STRINGS: YES
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-ObjC"
+    dependencies:
+      - framework: Core/ScalkCore.xcframework
+        embed: false
+      - target: ScalkWidgets
+        embed: true
+        codeSign: true
+      - sdk: ActivityKit.framework
+      - sdk: WidgetKit.framework
+      - sdk: AppIntents.framework
+
+  ScalkWidgets:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "26.0"
+    sources:
+      - path: ScalkWidgets
+        excludes:
+          - Info.plist
+          - "*.entitlements"
+      - path: ScalkApp/App/ScalkSharedTypes.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.theesfeld.scalk.widgets
+        PRODUCT_NAME: ScalkWidgets
+        INFOPLIST_FILE: ScalkWidgets/Info.plist
+        CODE_SIGN_ENTITLEMENTS: ScalkWidgets/ScalkWidgets.entitlements
+        SKIP_INSTALL: YES
+        APPLICATION_EXTENSION_API_ONLY: YES
+    dependencies:
+      - sdk: WidgetKit.framework
+      - sdk: SwiftUI.framework
+      - sdk: ActivityKit.framework
+      - sdk: AppIntents.framework
+
+  ScalkTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "26.0"
+    sources:
+      - path: ScalkTests
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.theesfeld.scalk.tests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/scalk.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/scalk"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+    dependencies:
+      - target: ScalkApp
+
+schemes:
+  ScalkApp:
+    build:
+      targets:
+        ScalkApp: all
+        ScalkWidgets: all
+        ScalkTests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - ScalkTests
+    archive:
+      config: Release

@@ -1,0 +1,1292 @@
+#![forbid(unsafe_code)]
+
+//! Iterative S-expression parser with bare-line prefix (`* 5 6`), PEMDAS algebraic
+//! infix (`(2 + 3) * 4`, `2 + 3 * 4`), and headless Emacs structural buffer helpers.
+
+use crate::engine::lexer::{TokKind, Token, tokenize};
+use crate::engine::limits::MAX_AST_DEPTH;
+use crate::engine::span::{Diagnostic, EvalResult, Span};
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExprKind {
+    Bool(bool),
+    Num(String),
+    Str(String),
+    Sym(String),
+    List(Vec<Expr>),
+    DottedList(Vec<Expr>, Box<Expr>),
+    EvalVec(Vec<Expr>),
+    LitVec(Vec<Expr>),
+    Quote(Box<Expr>),
+    Quasiquote(Box<Expr>),
+    Unquote(Box<Expr>),
+    UnquoteSplice(Box<Expr>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Expr {
+    pub kind: ExprKind,
+    pub span: Span,
+}
+
+impl Expr {
+    pub const fn new(kind: ExprKind, span: Span) -> Self {
+        Self { kind, span }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ContainerKind {
+    Paren,
+    Bracket,
+    LitVec,
+    MathCall { name: String, name_span: Span },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrefixWrap {
+    Quote,
+    Quasiquote,
+    Unquote,
+    UnquoteSplice,
+}
+
+struct OpenContainer {
+    kind: ContainerKind,
+    open_span: Span,
+    items: Vec<Expr>,
+    arg_groups: Vec<Vec<Expr>>,
+    dot_pos: Option<usize>,
+    pending_prefixes: Vec<(PrefixWrap, Span)>,
+}
+
+/// Parse all top-level forms in `src` iteratively (zero recursion).
+/// Supports:
+/// - Classic Lisp S-expressions: `(* 5 6)`, `(defun f (x) (* x x))`
+/// - Bare one-off prefix lines: `* 5 6` -> `(* 5 6)`, `conv 100 fpm m/s`
+/// - PEMDAS algebraic expressions: `2 + 3 * 4`, `(2 + 3) * 4`, `2*x + 1`, `x^2`
+/// - Equation functions & calls: `f(x) = x^2 + 2*x + 1`, `hyp(a, b) = sqrt(a^2 + b^2)`, `f(5)`, `x = 10`
+pub fn parse_program(src: &str) -> EvalResult<Vec<Expr>> {
+    let tokens = tokenize(src, false)?;
+    let raw_forms = parse_tokens_raw(&tokens, true)?;
+    Ok(group_top_level_lines(&raw_forms))
+}
+
+/// Parse strictly as Lisp S-expressions without bare-line implicit wrapping (used for built-in prelude).
+pub fn parse_strict_lisp(src: &str) -> EvalResult<Vec<Expr>> {
+    let tokens = tokenize(src, false)?;
+    parse_tokens_raw(&tokens, false)
+}
+
+fn is_math_call_ident(name: &str) -> bool {
+    let Some(first) = name.chars().next() else {
+        return false;
+    };
+    (first.is_alphabetic() || first == '_') && !name.starts_with("phys:")
+}
+
+fn parse_tokens_raw(tokens: &[Token], allow_math_syntax: bool) -> EvalResult<Vec<Expr>> {
+    let mut stack: Vec<OpenContainer> = Vec::new();
+    let mut top: Vec<Expr> = Vec::new();
+    let mut pending_prefixes: Vec<(PrefixWrap, Span)> = Vec::new();
+
+    for tok in tokens {
+        match &tok.kind {
+            TokKind::LParen | TokKind::LBracket | TokKind::VecStart => {
+                if stack.len() >= MAX_AST_DEPTH {
+                    return Err(Diagnostic::depth_limit(tok.span, MAX_AST_DEPTH));
+                }
+                // Detect adjacent math call syntax `f(x)` / `hyp(a, b)` (zero whitespace before `(`)
+                let math_call_head = if allow_math_syntax
+                    && tok.kind == TokKind::LParen
+                    && pending_prefixes.is_empty()
+                {
+                    let target_items = stack.last_mut().map_or(&mut top, |f| &mut f.items);
+                    let is_adj = target_items.last().is_some_and(|prev| {
+                        prev.span.end() == tok.span.off
+                            && matches!(&prev.kind, ExprKind::Sym(s) if is_math_call_ident(s))
+                    });
+                    if is_adj {
+                        let prev = target_items.pop().unwrap();
+                        if let ExprKind::Sym(name) = prev.kind {
+                            Some((name, prev.span))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                let (kind, open_span) = if let Some((name, name_span)) = math_call_head {
+                    (ContainerKind::MathCall { name, name_span }, name_span)
+                } else {
+                    let k = match tok.kind {
+                        TokKind::LParen => ContainerKind::Paren,
+                        TokKind::LBracket => ContainerKind::Bracket,
+                        _ => ContainerKind::LitVec,
+                    };
+                    (k, tok.span)
+                };
+                let saved = std::mem::take(&mut pending_prefixes);
+                stack.push(OpenContainer {
+                    kind,
+                    open_span,
+                    items: Vec::new(),
+                    arg_groups: Vec::new(),
+                    dot_pos: None,
+                    pending_prefixes: saved,
+                });
+            }
+            TokKind::RParen | TokKind::RBracket => {
+                if !pending_prefixes.is_empty() {
+                    let (_, sp) = pending_prefixes[0];
+                    return Err(Diagnostic::syntax(sp, "Dangling quote/unquote before closing delimiter"));
+                }
+                let Some(frame) = stack.pop() else {
+                    let ch = if tok.kind == TokKind::RParen { ')' } else { ']' };
+                    return Err(Diagnostic::syntax(
+                        tok.span,
+                        format!("Unexpected closing '{ch}' with no matching opener"),
+                    ));
+                };
+                let expected_rparen = matches!(
+                    frame.kind,
+                    ContainerKind::Paren | ContainerKind::LitVec | ContainerKind::MathCall { .. }
+                );
+                let got_rparen = tok.kind == TokKind::RParen;
+                if expected_rparen != got_rparen {
+                    let open_ch = match frame.kind {
+                        ContainerKind::Paren | ContainerKind::MathCall { .. } => "(",
+                        ContainerKind::Bracket => "[",
+                        ContainerKind::LitVec => "#(",
+                    };
+                    let close_ch = if got_rparen { ")" } else { "]" };
+                    return Err(Diagnostic::syntax(
+                        tok.span,
+                        format!(
+                            "Mismatched delimiter: opened with '{open_ch}' at line {}, col {} but closed with '{close_ch}'",
+                            frame.open_span.line, frame.open_span.col
+                        ),
+                    )
+                    .with_secondary(frame.open_span));
+                }
+                let full_span = Span::new(
+                    frame.open_span.off,
+                    tok.span.end().saturating_sub(frame.open_span.off),
+                    frame.open_span.line,
+                    frame.open_span.col,
+                );
+                let mut expr = build_container_expr(
+                    frame.kind,
+                    frame.items,
+                    frame.arg_groups,
+                    frame.dot_pos,
+                    full_span,
+                    allow_math_syntax,
+                )?;
+                expr = apply_prefixes(expr, frame.pending_prefixes);
+                push_expr(&mut stack, &mut top, expr)?;
+            }
+            TokKind::Dot => {
+                if !pending_prefixes.is_empty() {
+                    return Err(Diagnostic::syntax(tok.span, "Unexpected '.' after quote/unquote"));
+                }
+                let Some(frame) = stack.last_mut() else {
+                    return Err(Diagnostic::syntax(tok.span, "Unexpected '.' outside a list"));
+                };
+                if frame.kind != ContainerKind::Paren || frame.items.is_empty() || frame.dot_pos.is_some() {
+                    return Err(Diagnostic::syntax(tok.span, "Misplaced '.' in dotted pair"));
+                }
+                frame.dot_pos = Some(frame.items.len());
+            }
+            TokKind::Quote => pending_prefixes.push((PrefixWrap::Quote, tok.span)),
+            TokKind::Quasiquote => pending_prefixes.push((PrefixWrap::Quasiquote, tok.span)),
+            TokKind::Unquote => {
+                // Inside math call `f(a, b)`, `,` separates arguments instead of Lisp unquote!
+                if let Some(frame) = stack.last_mut()
+                    && matches!(frame.kind, ContainerKind::MathCall { .. })
+                    && pending_prefixes.is_empty()
+                {
+                    let grp = std::mem::take(&mut frame.items);
+                    frame.arg_groups.push(grp);
+                } else {
+                    pending_prefixes.push((PrefixWrap::Unquote, tok.span));
+                }
+            }
+            TokKind::UnquoteSplice => pending_prefixes.push((PrefixWrap::UnquoteSplice, tok.span)),
+            TokKind::Bool(b) => {
+                let expr = apply_prefixes(Expr::new(ExprKind::Bool(*b), tok.span), std::mem::take(&mut pending_prefixes));
+                push_expr(&mut stack, &mut top, expr)?;
+            }
+            TokKind::Num(s) => {
+                let expr = apply_prefixes(Expr::new(ExprKind::Num(s.clone()), tok.span), std::mem::take(&mut pending_prefixes));
+                push_expr(&mut stack, &mut top, expr)?;
+            }
+            TokKind::Str(s) => {
+                let expr = apply_prefixes(Expr::new(ExprKind::Str(s.clone()), tok.span), std::mem::take(&mut pending_prefixes));
+                push_expr(&mut stack, &mut top, expr)?;
+            }
+            TokKind::Sym(s) => {
+                let expr = apply_prefixes(Expr::new(ExprKind::Sym(s.clone()), tok.span), std::mem::take(&mut pending_prefixes));
+                push_expr(&mut stack, &mut top, expr)?;
+            }
+            TokKind::Comment | TokKind::CommentHeading | TokKind::ResultComment | TokKind::ErrorComment => {}
+        }
+    }
+
+    if let Some(unclosed) = stack.pop() {
+        let open_ch = match unclosed.kind {
+            ContainerKind::Paren | ContainerKind::MathCall { .. } => "(",
+            ContainerKind::Bracket => "[",
+            ContainerKind::LitVec => "#(",
+        };
+        return Err(Diagnostic::syntax(
+            unclosed.open_span,
+            format!(
+                "Unclosed '{open_ch}' opened at line {}, col {}",
+                unclosed.open_span.line, unclosed.open_span.col
+            ),
+        ));
+    }
+    if let Some((_, sp)) = pending_prefixes.first() {
+        return Err(Diagnostic::syntax(*sp, "Dangling quote/unquote at end of input"));
+    }
+
+    Ok(top)
+}
+
+fn push_expr(stack: &mut [OpenContainer], top: &mut Vec<Expr>, expr: Expr) -> EvalResult<()> {
+    if let Some(frame) = stack.last_mut() {
+        if let Some(dot_idx) = frame.dot_pos
+            && frame.items.len() > dot_idx
+        {
+            return Err(Diagnostic::syntax(
+                expr.span,
+                "Expected exactly one expression after '.' in dotted pair",
+            ));
+        }
+        frame.items.push(expr);
+    } else {
+        top.push(expr);
+    }
+    Ok(())
+}
+
+fn apply_prefixes(mut expr: Expr, mut prefixes: Vec<(PrefixWrap, Span)>) -> Expr {
+    while let Some((wrap, pspan)) = prefixes.pop() {
+        let span = Span::new(
+            pspan.off,
+            expr.span.end().saturating_sub(pspan.off),
+            pspan.line,
+            pspan.col,
+        );
+        let kind = match wrap {
+            PrefixWrap::Quote => ExprKind::Quote(Box::new(expr)),
+            PrefixWrap::Quasiquote => ExprKind::Quasiquote(Box::new(expr)),
+            PrefixWrap::Unquote => ExprKind::Unquote(Box::new(expr)),
+            PrefixWrap::UnquoteSplice => ExprKind::UnquoteSplice(Box::new(expr)),
+        };
+        expr = Expr::new(kind, span);
+    }
+    expr
+}
+
+fn build_container_expr(
+    kind: ContainerKind,
+    mut items: Vec<Expr>,
+    mut arg_groups: Vec<Vec<Expr>>,
+    dot_pos: Option<usize>,
+    span: Span,
+    allow_math_syntax: bool,
+) -> EvalResult<Expr> {
+    match kind {
+        ContainerKind::Bracket => Ok(Expr::new(ExprKind::EvalVec(items), span)),
+        ContainerKind::LitVec => Ok(Expr::new(ExprKind::LitVec(items), span)),
+        ContainerKind::MathCall { name, name_span } => {
+            let mut call = Vec::new();
+            call.push(Expr::new(ExprKind::Sym(name), name_span));
+            if arg_groups.is_empty() {
+                // No commas: `f()`, `f(5)`, `f(x + 1)`, `f(x^2 + 1)`, or space-separated `hyp(a b)`
+                if !items.is_empty() {
+                    let expanded = expand_compact_math_slice(&items);
+                    if is_algebraic_infix(&expanded)
+                        && let Some(converted) = shunting_yard_infix(&expanded, span)
+                    {
+                        call.push(converted);
+                    } else {
+                        call.extend(expanded);
+                    }
+                }
+            } else {
+                // Comma-separated arguments: `hyp(3, 4)`, `integrate(f, 0, 1)`, `f(x + 1, y * 2)`
+                arg_groups.push(items);
+                for grp in arg_groups {
+                    if grp.is_empty() {
+                        continue;
+                    }
+                    let g_span = Span::new(
+                        grp[0].span.off,
+                        grp[grp.len() - 1].span.end().saturating_sub(grp[0].span.off),
+                        grp[0].span.line,
+                        grp[0].span.col,
+                    );
+                    call.push(finalize_math_expr_slice(&grp, g_span));
+                }
+            }
+            Ok(Expr::new(ExprKind::List(call), span))
+        }
+        ContainerKind::Paren => {
+            if let Some(dot_idx) = dot_pos {
+                if items.len() != dot_idx + 1 {
+                    return Err(Diagnostic::syntax(span, "Expected one tail expression after '.'"));
+                }
+                let tail = items.pop().unwrap();
+                return Ok(Expr::new(ExprKind::DottedList(items, Box::new(tail)), span));
+            }
+            // Check for algebraic PEMDAS grouping inside parens: `(2 + 3)`, `(x^2 + 1)`, `(pi/2)`
+            if allow_math_syntax && !starts_with_unit_or_lisp_form(&items) {
+                let expanded = expand_compact_math_slice(&items);
+                if is_algebraic_infix(&expanded)
+                    && let Some(converted) = shunting_yard_infix(&expanded, span)
+                {
+                    return Ok(converted);
+                }
+            }
+            // Unwrap single-number math grouping `(5)` -> `5`
+            if items.len() == 1 && matches!(items[0].kind, ExprKind::Num(_)) {
+                return Ok(items.pop().unwrap());
+            }
+            Ok(Expr::new(ExprKind::List(items), span))
+        }
+    }
+}
+
+fn starts_with_unit_or_lisp_form(items: &[Expr]) -> bool {
+    let Some(Expr { kind: ExprKind::Sym(s), .. }) = items.first() else {
+        return false;
+    };
+    matches!(
+        s.as_str(),
+        "u" | "qty" | "to" | "convert" | "conv" | "cv" | "mag" | "quote" | "defun" | "define"
+        | "lambda" | "fn" | "λ" | "let" | "let*" | "setq" | "set!" | "cond" | "if" | "doc"
+        | "apropos" | "const-info" | "element"
+    )
+}
+
+/// Group bare top-level forms on the same line:
+/// - `f(x) = x^2 + 2*x + 1` -> `(defun f (x) (+ (+ (expt x 2) (* 2 x)) 1))`
+/// - `x = 5 + 3` -> `(define x (+ 5 3))`
+/// - `* 5 6` -> `(* 5 6)` (operator first, no outer parens needed!)
+/// - `conv 100 fpm m/s` -> `(conv 100 fpm m/s)`
+/// - `2 + 3 * 4` -> `(+ 2 (* 3 4))` (PEMDAS!)
+/// - `(2 + 3) * 4` -> `(* (+ 2 3) 4)` (PEMDAS!)
+/// - `(* 5 6)` stays `(* 5 6)` untouched.
+fn group_top_level_lines(forms: &[Expr]) -> Vec<Expr> {
+    let mut out = Vec::with_capacity(forms.len());
+    let mut idx = 0;
+
+    while idx < forms.len() {
+        let start_line = forms[idx].span.line;
+        // Collect contiguous top-level forms that start on the same line
+        let mut end = idx + 1;
+        while end < forms.len() && forms[end].span.line == start_line {
+            end += 1;
+        }
+        let slice = &forms[idx..end];
+        let count = slice.len();
+        let first = &slice[0];
+        let last = &slice[count - 1];
+        let line_span = Span::new(
+            first.span.off,
+            last.span.end().saturating_sub(first.span.off),
+            first.span.line,
+            first.span.col,
+        );
+
+        if count == 1 {
+            // Also support compact single-token algebraic lines like `2^10`, `2*3+4`, `pi/2`
+            let expanded = expand_compact_math_slice(slice);
+            if expanded.len() >= 3
+                && is_algebraic_infix(&expanded)
+                && let Some(expr) = shunting_yard_infix(&expanded, line_span)
+            {
+                out.push(expr);
+            } else {
+                out.push(first.clone());
+            }
+        } else if let Some(def_expr) = try_parse_equation_def(slice, line_span) {
+            out.push(def_expr);
+        } else if starts_with_unit_or_lisp_form(slice) {
+            out.push(Expr::new(ExprKind::List(slice.to_vec()), line_span));
+        } else {
+            let expanded = expand_compact_math_slice(slice);
+            if is_algebraic_infix(&expanded) {
+                if let Some(expr) = shunting_yard_infix(&expanded, line_span) {
+                    out.push(expr);
+                } else {
+                    out.extend_from_slice(slice);
+                }
+            } else if should_wrap_bare_prefix(slice) {
+                out.push(Expr::new(ExprKind::List(slice.to_vec()), line_span));
+            } else {
+                // Multiple independent parenthesized forms on one line: `(* 2 3) (+ 4 5)`
+                out.extend_from_slice(slice);
+            }
+        }
+        idx = end;
+    }
+    out
+}
+
+/// Detect algebraic equation definitions on a top-level line:
+/// - `f(x) = x^2 + 2*x + 1` -> `(defun f (x) (+ (+ (expt x 2) (* 2 x)) 1))`
+/// - `hyp(a, b) = sqrt(a^2 + b^2)` -> `(defun hyp (a b) (sqrt (+ (expt a 2) (expt b 2))))`
+/// - `r = 5` -> `(define r 5)`
+fn try_parse_equation_def(slice: &[Expr], line_span: Span) -> Option<Expr> {
+    if slice.len() < 3 {
+        return None;
+    }
+    let ExprKind::Sym(eq_sym) = &slice[1].kind else {
+        return None;
+    };
+    if eq_sym != "=" && eq_sym != ":=" {
+        return None;
+    }
+    let rhs = &slice[2..];
+    let rhs_span = Span::new(
+        rhs[0].span.off,
+        rhs[rhs.len() - 1].span.end().saturating_sub(rhs[0].span.off),
+        rhs[0].span.line,
+        rhs[0].span.col,
+    );
+    let body = finalize_math_expr_slice(rhs, rhs_span);
+
+    // Case 1: Function equation `f(x, y) = rhs`
+    if let ExprKind::List(lhs_items) = &slice[0].kind
+        && !lhs_items.is_empty()
+        && let ExprKind::Sym(fname) = &lhs_items[0].kind
+        && is_math_call_ident(fname)
+        && lhs_items[1..].iter().all(|p| matches!(&p.kind, ExprKind::Sym(ps) if is_math_call_ident(ps)))
+    {
+        let params_list = Expr::new(ExprKind::List(lhs_items[1..].to_vec()), slice[0].span);
+        return Some(Expr::new(
+            ExprKind::List(vec![
+                Expr::new(ExprKind::Sym("defun".to_string()), slice[0].span),
+                lhs_items[0].clone(),
+                params_list,
+                body,
+            ]),
+            line_span,
+        ));
+    }
+
+    // Case 2: Variable equation `r = 5` / `v = 2 * pi * r`
+    if let ExprKind::Sym(vname) = &slice[0].kind
+        && is_math_call_ident(vname)
+    {
+        return Some(Expr::new(
+            ExprKind::List(vec![
+                Expr::new(ExprKind::Sym("define".to_string()), slice[0].span),
+                slice[0].clone(),
+                body,
+            ]),
+            line_span,
+        ));
+    }
+
+    None
+}
+
+/// Convert an expression slice (from an equation RHS or a `f(arg1, arg2)` argument) into a single `Expr`,
+/// supporting compact PEMDAS (`x^2 + 2*x + 1`), spaced PEMDAS (`2 + 3 * 4`), and bare prefix (`* x x`).
+fn finalize_math_expr_slice(items: &[Expr], span: Span) -> Expr {
+    if items.is_empty() {
+        return Expr::new(ExprKind::List(Vec::new()), span);
+    }
+    if starts_with_unit_or_lisp_form(items) {
+        return if items.len() == 1 {
+            items[0].clone()
+        } else {
+            Expr::new(ExprKind::List(items.to_vec()), span)
+        };
+    }
+    let expanded = expand_compact_math_slice(items);
+    if expanded.len() == 1 {
+        return expanded[0].clone();
+    }
+    if is_algebraic_infix(&expanded)
+        && let Some(expr) = shunting_yard_infix(&expanded, span)
+    {
+        return expr;
+    }
+    Expr::new(ExprKind::List(items.to_vec()), span)
+}
+
+/// Split compact algebraic tokens (`x^2`, `2*x`, `2*x+1`, `pi/2`, `^2`) into separate `Expr` items
+/// while preserving exact rationals (`1/2`, `-3/4`), complex literals (`3+4i`), scientific notation (`1e-5`),
+/// `phys:` constants, and Lisp kebab-case identifiers (`sym-deriv`, `molar-mass`).
+fn expand_compact_math_slice(items: &[Expr]) -> Vec<Expr> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        match &item.kind {
+            ExprKind::Sym(s) | ExprKind::Num(s) if should_split_compact_math(s) => {
+                split_compact_math_atom(s, item.span, &mut out);
+            }
+            _ => out.push(item.clone()),
+        }
+    }
+    out
+}
+
+fn should_split_compact_math(s: &str) -> bool {
+    if s.len() < 2 || s.starts_with("phys:") || s.starts_with('#') {
+        return false;
+    }
+    let bytes = s.as_bytes();
+    if !bytes.iter().any(u8::is_ascii_alphanumeric) {
+        return false;
+    }
+    // Preserve exact rational literals like `1/2`, `-3/4`
+    if is_exact_rational_literal(s) {
+        return false;
+    }
+    // Preserve rectangular complex literals like `3+4i`, `1-2i`, `3.5+4.2i`
+    if s.ends_with('i') && !s.contains('*') && !s.contains('^') && !s.contains('/') {
+        let body = &s[..s.len() - 1];
+        if body.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'+' | b'-' | b'e' | b'E')) {
+            return false;
+        }
+    }
+    // Check if there is a real binary math operator (`^`, `*`, `/`, or non-exponent `+`)
+    for (idx, &b) in bytes.iter().enumerate() {
+        if matches!(b, b'^' | b'*' | b'/') {
+            return true;
+        }
+        if b == b'+' && idx > 0 {
+            let prev = bytes[idx - 1];
+            let is_sci_exp = matches!(prev, b'e' | b'E')
+                && idx >= 2
+                && (bytes[idx - 2].is_ascii_digit() || bytes[idx - 2] == b'.');
+            if !is_sci_exp {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_exact_rational_literal(s: &str) -> bool {
+    let Some((num, den)) = s.split_once('/') else {
+        return false;
+    };
+    let num_body = num.strip_prefix('-').or_else(|| num.strip_prefix('+')).unwrap_or(num);
+    !num_body.is_empty()
+        && !den.is_empty()
+        && num_body.bytes().all(|b| b.is_ascii_digit())
+        && den.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn split_compact_math_atom(s: &str, base_span: Span, out: &mut Vec<Expr>) {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    let mut seg_start = 0;
+
+    let push_seg = |slice: &str, off_delta: usize, out: &mut Vec<Expr>| {
+        if slice.is_empty() {
+            return;
+        }
+        let sp = Span::new(
+            base_span.off + off_delta,
+            slice.len(),
+            base_span.line,
+            base_span.col + off_delta as u32,
+        );
+        let kind = if crate::engine::lexer::looks_like_number(slice) {
+            ExprKind::Num(slice.to_string())
+        } else {
+            ExprKind::Sym(slice.to_string())
+        };
+        out.push(Expr::new(kind, sp));
+    };
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        let is_op = match b {
+            b'^' | b'*' | b'/' => true,
+            b'+' if i > seg_start => {
+                let prev = bytes[i - 1];
+                !(matches!(prev, b'e' | b'E')
+                    && i >= seg_start + 2
+                    && (bytes[i - 2].is_ascii_digit() || bytes[i - 2] == b'.'))
+            }
+            _ => false,
+        };
+        if is_op {
+            push_seg(&s[seg_start..i], seg_start, out);
+            // Handle `**` as single exponent operator
+            let op_len = if b == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'*' { 2 } else { 1 };
+            let op_sp = Span::new(
+                base_span.off + i,
+                op_len,
+                base_span.line,
+                base_span.col + i as u32,
+            );
+            out.push(Expr::new(ExprKind::Sym(s[i..i + op_len].to_string()), op_sp));
+            i += op_len;
+            seg_start = i;
+        } else {
+            i += 1;
+        }
+    }
+    push_seg(&s[seg_start..], seg_start, out);
+}
+
+/// True when a bare line starts with a symbol/operator followed by arguments (not starting with `(`):
+/// e.g. `* 5 6`, `+ 1 2 (* 3 4)`, `sin 30`, `convert 100 km/h m/s`, `define x 10`.
+fn should_wrap_bare_prefix(items: &[Expr]) -> bool {
+    if items.len() < 2 {
+        return false;
+    }
+    matches!(items[0].kind, ExprKind::Sym(_))
+}
+
+const fn infix_prec(sym: &str) -> Option<(u8, bool)> {
+    // Returns (precedence, right_associative)
+    match sym.as_bytes() {
+        b"+" | b"-" => Some((1, false)),
+        b"*" | b"/" | b"%" => Some((2, false)),
+        b"^" | b"**" => Some((3, true)),
+        _ => None,
+    }
+}
+
+fn is_hof_symbol(sym: &str) -> bool {
+    matches!(
+        sym,
+        "map" | "filter" | "fold" | "foldl" | "reduce" | "apply" | "zip" | "sort" | "doc" | "apropos" | "u" | "qty" | "to" | "convert" | "conv" | "cv" | "mag"
+    )
+}
+
+/// Detects strict alternating algebraic infix sequences like:
+/// `2 + 3 * 4`, `(2 + 3) * 4`, `x ^ 2 + 1`, `10 / 2 - 3`.
+/// Never triggers on prefix calls (`* 5 6`, `+ 1 2`, `map + [1 2] [3 4]`).
+fn is_algebraic_infix(items: &[Expr]) -> bool {
+    if items.len() < 3 || items.len().is_multiple_of(2) {
+        return false;
+    }
+    // Never treat prefix operator calls (`+ 1 2`) or HOFs (`map + xs ys`) as infix
+    if let ExprKind::Sym(s) = &items[0].kind
+        && (infix_prec(s).is_some() || is_hof_symbol(s))
+    {
+        return false;
+    }
+    // Odd indices must ALL be binary infix operators, even indices must NOT be bare infix ops
+    for (idx, item) in items.iter().enumerate() {
+        if idx % 2 == 1 {
+            match &item.kind {
+                ExprKind::Sym(s) if infix_prec(s).is_some() => {}
+                _ => return false,
+            }
+        } else if let ExprKind::Sym(s) = &item.kind
+            && infix_prec(s).is_some()
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Iterative shunting-yard converter for PEMDAS infix slices into standard Lisp AST nodes.
+fn shunting_yard_infix(items: &[Expr], full_span: Span) -> Option<Expr> {
+    let mut vals: Vec<Expr> = Vec::with_capacity(items.len() / 2 + 1);
+    let mut ops: Vec<(String, Span, u8, bool)> = Vec::new();
+
+    for (idx, item) in items.iter().enumerate() {
+        if idx % 2 == 0 {
+            vals.push(item.clone());
+        } else if let ExprKind::Sym(op) = &item.kind {
+            let (prec, right_assoc) = infix_prec(op)?;
+            while let Some((_, _, top_prec, _)) = ops.last() {
+                let pop = if right_assoc { *top_prec > prec } else { *top_prec >= prec };
+                if !pop {
+                    break;
+                }
+                let (pop_op, pop_span, _, _) = ops.pop()?;
+                apply_infix_op(&mut vals, pop_op, pop_span)?;
+            }
+            ops.push((op.clone(), item.span, prec, right_assoc));
+        } else {
+            return None;
+        }
+    }
+
+    while let Some((pop_op, pop_span, _, _)) = ops.pop() {
+        apply_infix_op(&mut vals, pop_op, pop_span)?;
+    }
+
+    if vals.len() == 1 {
+        let mut res = vals.pop()?;
+        res.span = full_span;
+        Some(res)
+    } else {
+        None
+    }
+}
+
+fn apply_infix_op(vals: &mut Vec<Expr>, op: String, op_span: Span) -> Option<()> {
+    let rhs = vals.pop()?;
+    let lhs = vals.pop()?;
+    let span = Span::new(
+        lhs.span.off,
+        rhs.span.end().saturating_sub(lhs.span.off),
+        lhs.span.line,
+        lhs.span.col,
+    );
+    let fn_sym = match op.as_str() {
+        "^" | "**" => "expt".to_string(),
+        "%" => "mod".to_string(),
+        _ => op,
+    };
+    vals.push(Expr::new(
+        ExprKind::List(vec![Expr::new(ExprKind::Sym(fn_sym), op_span), lhs, rhs]),
+        span,
+    ));
+    Some(())
+}
+
+// ---------------------------------------------------------------------------
+// Headless Emacs Structural Editor Helpers (100% unit-testable without GTK!)
+// ---------------------------------------------------------------------------
+
+/// Byte range `[start, end)` inside the buffer text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ByteRange {
+    pub start: usize,
+    pub end: usize,
+}
+
+/// Returns true if `line` (trimmed of leading spaces) is a managed result/error comment line.
+pub fn is_managed_result_header(line: &str) -> bool {
+    let t = line.trim_start();
+    t.starts_with("; =>") || t.starts_with("; !!")
+}
+
+pub fn is_managed_continuation(line: &str) -> bool {
+    line.trim_start().starts_with(";    ")
+}
+
+/// Find an immediately following managed result block (`; => ` / `; !! ` + contiguous `;    ` lines)
+/// starting on the line right after `after_off`.
+pub fn find_managed_result_block(src: &str, after_off: usize) -> Option<ByteRange> {
+    let bytes = src.as_bytes();
+    let mut pos = after_off.min(bytes.len());
+    // Move to end of current line
+    while pos < bytes.len() && bytes[pos] != b'\n' {
+        pos += 1;
+    }
+    if pos >= bytes.len() {
+        return None;
+    }
+    let block_start = pos + 1;
+    let mut line_end = block_start;
+    while line_end < bytes.len() && bytes[line_end] != b'\n' {
+        line_end += 1;
+    }
+    if !is_managed_result_header(&src[block_start..line_end]) {
+        return None;
+    }
+    let mut block_end = line_end;
+    loop {
+        if block_end >= bytes.len() {
+            break;
+        }
+        let next_start = block_end + 1;
+        if next_start >= bytes.len() {
+            break;
+        }
+        let mut next_end = next_start;
+        while next_end < bytes.len() && bytes[next_end] != b'\n' {
+            next_end += 1;
+        }
+        if is_managed_continuation(&src[next_start..next_end]) {
+            block_end = next_end;
+        } else {
+            break;
+        }
+    }
+    Some(ByteRange { start: block_start, end: block_end })
+}
+
+/// Find the expression to evaluate before byte offset `cursor_off` (`C-j` / `C-x C-e`).
+/// Skips backward over managed `; => ` / `; !! ` blocks so pressing `C-j` twice re-evaluates.
+/// Supports BOTH parenthesized forms `(* 5 6)` AND bare-line prefix/infix `* 5 6` / `2 + 3 * 4`!
+pub fn find_sexp_before_off(src: &str, cursor_off: usize) -> Option<ByteRange> {
+    let clamped = cursor_off.min(src.len());
+    // Step 1: if cursor is on or right after a managed result block, step back to the line above it.
+    let effective_off = skip_back_over_managed_block(src, clamped);
+    let prefix = &src[..effective_off];
+    if prefix.trim().is_empty() {
+        return None;
+    }
+
+    // Check current line slice up to `effective_off`
+    let line_start = prefix.rfind('\n').map_or(0, |p| p + 1);
+    let line_prefix = &src[line_start..effective_off];
+    let trimmed_line = strip_inline_comment(line_prefix).trim();
+
+    // If current line before cursor is blank, check if we only skipped whitespace on a blank line
+    if trimmed_line.is_empty() {
+        return None;
+    }
+
+    // Try parsing top-level forms in `prefix` to find the exact last top-level form ending <= effective_off!
+    if let Ok(forms) = parse_program(prefix)
+        && let Some(last) = forms.last()
+    {
+        // Only match if the last top-level form ends on the current line (or we skipped a managed block)
+        let last_end = last.span.end();
+        if last_end >= line_start {
+            return Some(ByteRange { start: last.span.off, end: last_end });
+        }
+    }
+
+    // Fallback: cursor might be INSIDE an enclosing parenthesized form (e.g. `(+ (* 2 3)| 4)`).
+    // Scan tokens in `prefix` to find the complete sub-expression right before cursor!
+    let tokens = tokenize(prefix, false).ok()?;
+    let last_tok = tokens.last()?;
+    if last_tok.span.off < line_start {
+        return None;
+    }
+    match last_tok.kind {
+        TokKind::RParen | TokKind::RBracket => {
+            let mut depth: i32 = 0;
+            for tok in tokens.iter().rev() {
+                match tok.kind {
+                    TokKind::RParen | TokKind::RBracket => depth += 1,
+                    TokKind::LParen | TokKind::LBracket | TokKind::VecStart => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some(ByteRange {
+                                start: tok.span.off,
+                                end: last_tok.span.end(),
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+        TokKind::Num(_) | TokKind::Sym(_) | TokKind::Str(_) | TokKind::Bool(_) => {
+            Some(ByteRange {
+                start: last_tok.span.off,
+                end: last_tok.span.end(),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn skip_back_over_managed_block(src: &str, cursor_off: usize) -> usize {
+    let mut off = cursor_off.min(src.len());
+    // If point rests on a blank trailing line right after a managed result block
+    // (where C-j leaves point after inserting `\n; => ...\n`), step onto that result line.
+    if off > 0 && src.as_bytes()[off - 1] == b'\n' {
+        let line_end = src[off..].find('\n').map_or(src.len(), |p| off + p);
+        if src[off..line_end].trim().is_empty() {
+            let prev_end = off - 1;
+            let prev_start = src[..prev_end].rfind('\n').map_or(0, |p| p + 1);
+            let prev_line = &src[prev_start..prev_end];
+            if is_managed_result_header(prev_line) || is_managed_continuation(prev_line) {
+                off = prev_end;
+            }
+        }
+    }
+    for _ in 0..64 {
+        let line_start = src[..off].rfind('\n').map_or(0, |p| p + 1);
+        let line_end = src[line_start..].find('\n').map_or(src.len(), |p| line_start + p);
+        let line = &src[line_start..line_end];
+        if is_managed_result_header(line) || is_managed_continuation(line) {
+            if line_start == 0 {
+                return 0;
+            }
+            off = line_start - 1;
+        } else {
+            break;
+        }
+    }
+    off
+}
+
+fn strip_inline_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_str = false;
+    let mut esc = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+        } else if b == b'"' {
+            in_str = true;
+            i += 1;
+        } else if b == b';' || (b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/') {
+            return &line[..i];
+        } else if b == b'#' {
+            let at_word_start = i == 0 || matches!(bytes[i - 1], b' ' | b'\t' | b'(' | b'[');
+            let is_hash_comment = i + 1 >= bytes.len()
+                || matches!(bytes[i + 1], b' ' | b'\t' | b'\r' | b'\n' | b'#');
+            if at_word_start && is_hash_comment {
+                return &line[..i];
+            }
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    line
+}
+
+/// If `trimmed` begins with a user comment leader (`;`, `#` comment, or `//`) — strictly excluding
+/// managed `; => ` / `; !! ` / `;    ` lines and Lisp `#t`/`#f`/`#x`/`#(`/etc. dispatch —
+/// returns the byte length of the leader plus optional single trailing space.
+pub fn user_comment_leader_len(trimmed: &str) -> Option<usize> {
+    if is_managed_result_header(trimmed) || is_managed_continuation(trimmed) {
+        return None;
+    }
+    let b = trimmed.as_bytes();
+    if b.is_empty() {
+        return None;
+    }
+    if b[0] == b';' {
+        let mut n = 1;
+        while n < b.len() && b[n] == b';' {
+            n += 1;
+        }
+        if n < b.len() && b[n] == b' ' {
+            n += 1;
+        }
+        return Some(n);
+    }
+    if b[0] == b'/' && b.len() >= 2 && b[1] == b'/' {
+        let mut n = 2;
+        while n < b.len() && b[n] == b'/' {
+            n += 1;
+        }
+        if n < b.len() && b[n] == b' ' {
+            n += 1;
+        }
+        return Some(n);
+    }
+    if b[0] == b'#' && (b.len() == 1 || matches!(b[1], b' ' | b'\t' | b'#')) {
+        let mut n = 1;
+        while n < b.len() && b[n] == b'#' {
+            n += 1;
+        }
+        if n < b.len() && b[n] == b' ' {
+            n += 1;
+        }
+        return Some(n);
+    }
+    None
+}
+
+/// Result of toggling line/region comments (`M-;` / `C-c ;`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommentToggleEdit {
+    pub replace_start: usize,
+    pub replace_end: usize,
+    pub replacement: String,
+    pub cursor_byte: usize,
+    pub commented: bool,
+    pub only_managed: bool,
+}
+
+/// Authentic Emacs `M-;` (`comment-dwim`) toggle for a cursor position or selection `[sel_start, sel_end)`.
+/// Never modifies managed `; => ` / `; !! ` / `;    ` result blocks; handles `;`, `#`, and `//` cleanly.
+pub fn toggle_comment_lines(src: &str, sel_start: usize, sel_end: usize) -> CommentToggleEdit {
+    let s = sel_start.min(sel_end).min(src.len());
+    let mut e = sel_start.max(sel_end).min(src.len());
+    let has_sel = s < e;
+    // Exclude trailing line if selection ends cleanly at column 0 of the next line
+    if has_sel && e > s && src.as_bytes()[e - 1] == b'\n' {
+        e -= 1;
+    }
+
+    let block_start = src[..s].rfind('\n').map_or(0, |p| p + 1);
+    let block_end = src[e..].find('\n').map_or(src.len(), |p| e + p);
+    let slice = &src[block_start..block_end];
+    let lines: Vec<&str> = slice.split('\n').collect();
+
+    // Blank single line without selection -> indent and insert `; ` ready for note typing
+    if !has_sel && lines.len() == 1 && lines[0].trim().is_empty() {
+        let indent = lisp_indent_col(src, block_start);
+        let repl = format!("{}; ", " ".repeat(indent));
+        let cursor_byte = block_start + repl.len();
+        return CommentToggleEdit {
+            replace_start: block_start,
+            replace_end: block_end,
+            replacement: repl,
+            cursor_byte,
+            commented: true,
+            only_managed: false,
+        };
+    }
+
+    // Inspect target non-blank, non-managed lines to decide comment vs uncomment
+    let mut target_count = 0usize;
+    let mut all_commented = true;
+    let mut min_indent = usize::MAX;
+
+    for &line in &lines {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || is_managed_result_header(line) || is_managed_continuation(line) {
+            continue;
+        }
+        target_count += 1;
+        let indent = line.len() - trimmed.len();
+        min_indent = min_indent.min(indent);
+        if user_comment_leader_len(trimmed).is_none() {
+            all_commented = false;
+        }
+    }
+
+    if target_count == 0 {
+        return CommentToggleEdit {
+            replace_start: block_start,
+            replace_end: block_end,
+            replacement: slice.to_string(),
+            cursor_byte: e,
+            commented: false,
+            only_managed: true,
+        };
+    }
+
+    let mut out_lines = Vec::with_capacity(lines.len());
+    let common_indent = if min_indent == usize::MAX { 0 } else { min_indent };
+
+    for &line in &lines {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || is_managed_result_header(line) || is_managed_continuation(line) {
+            out_lines.push(line.to_string());
+        } else if all_commented {
+            let lead = line.len() - trimmed.len();
+            let strip_n = user_comment_leader_len(trimmed).unwrap_or(0);
+            out_lines.push(format!("{}{}", &line[..lead], &trimmed[strip_n..]));
+        } else {
+            let split_at = common_indent.min(line.len());
+            out_lines.push(format!("{}; {}", &line[..split_at], &line[split_at..]));
+        }
+    }
+
+    let replacement = out_lines.join("\n");
+    let cursor_byte = block_start + replacement.len();
+    CommentToggleEdit {
+        replace_start: block_start,
+        replace_end: block_end,
+        replacement,
+        cursor_byte,
+        commented: !all_commented,
+        only_managed: false,
+    }
+}
+
+/// Find the enclosing top-level form around `cursor_off` (`C-M-x` `eval-defun`).
+pub fn find_enclosing_top_form(src: &str, cursor_off: usize) -> Option<ByteRange> {
+    let eff = skip_back_over_managed_block(src, cursor_off);
+    let forms = parse_program(src).ok()?;
+    let mut best: Option<ByteRange> = None;
+    for form in &forms {
+        let r = ByteRange { start: form.span.off, end: form.span.end() };
+        if eff >= r.start && eff <= r.end {
+            return Some(r);
+        }
+        if r.end <= eff {
+            best = Some(r);
+        }
+    }
+    best
+}
+
+/// Find the blank-line-delimited block enclosing `cursor_off` (used by `C-c C-r` when no selection).
+pub fn find_paragraph_block(src: &str, cursor_off: usize) -> Option<ByteRange> {
+    if src.trim().is_empty() {
+        return None;
+    }
+    let off = cursor_off.min(src.len());
+    let mut start = src[..off].rfind('\n').map_or(0, |p| p + 1);
+    while start > 0 {
+        let prev_end = start - 1;
+        let prev_start = src[..prev_end].rfind('\n').map_or(0, |p| p + 1);
+        if src[prev_start..prev_end].trim().is_empty() {
+            break;
+        }
+        start = prev_start;
+    }
+    let mut end = src[off..].find('\n').map_or(src.len(), |p| off + p);
+    while end < src.len() {
+        let next_start = end + 1;
+        let next_end = src[next_start..].find('\n').map_or(src.len(), |p| next_start + p);
+        if src[next_start..next_end].trim().is_empty() {
+            break;
+        }
+        end = next_end;
+    }
+    if src[start..end].trim().is_empty() {
+        None
+    } else {
+        Some(ByteRange { start, end })
+    }
+}
+
+/// Find the matching `()` or `[]` delimiter for `show-paren-mode`.
+/// Returns `(open_off, close_off)` if cursor is on or immediately after a delimiter.
+pub fn find_matching_paren(src: &str, cursor_off: usize) -> Option<(usize, usize)> {
+    let tokens = tokenize(src, false).ok()?;
+    let mut target_idx: Option<usize> = None;
+    for (idx, tok) in tokens.iter().enumerate() {
+        let is_delim = matches!(
+            tok.kind,
+            TokKind::LParen | TokKind::RParen | TokKind::LBracket | TokKind::RBracket | TokKind::VecStart
+        );
+        if !is_delim {
+            continue;
+        }
+        if tok.span.off == cursor_off || tok.span.end() == cursor_off {
+            target_idx = Some(idx);
+            // Prefer closing delimiter immediately before cursor (authentic Emacs `show-paren-mode`)
+            if tok.span.end() == cursor_off && matches!(tok.kind, TokKind::RParen | TokKind::RBracket) {
+                break;
+            }
+        }
+    }
+    let idx = target_idx?;
+    match tokens[idx].kind {
+        TokKind::LParen | TokKind::LBracket | TokKind::VecStart => {
+            let mut depth = 0i32;
+            for tok in &tokens[idx..] {
+                match tok.kind {
+                    TokKind::LParen | TokKind::LBracket | TokKind::VecStart => depth += 1,
+                    TokKind::RParen | TokKind::RBracket => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some((tokens[idx].span.off, tok.span.off));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+        TokKind::RParen | TokKind::RBracket => {
+            let mut depth = 0i32;
+            for tok in tokens[..=idx].iter().rev() {
+                match tok.kind {
+                    TokKind::RParen | TokKind::RBracket => depth += 1,
+                    TokKind::LParen | TokKind::LBracket | TokKind::VecStart => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some((tok.span.off, tokens[idx].span.off));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Compute authentic Lisp indentation column for the line starting at `line_start`.
+pub fn lisp_indent_col(src: &str, line_start: usize) -> usize {
+    let prefix = &src[..line_start.min(src.len())];
+    let Ok(tokens) = tokenize(prefix, false) else {
+        return 0;
+    };
+    let mut opens: Vec<(usize, usize, Option<&str>, Option<usize>)> = Vec::new();
+    for (idx, tok) in tokens.iter().enumerate() {
+        match &tok.kind {
+            TokKind::LParen | TokKind::LBracket | TokKind::VecStart => {
+                let open_col = tok.span.col.saturating_sub(1) as usize;
+                let head = tokens.get(idx + 1).and_then(|t| match &t.kind {
+                    TokKind::Sym(s) if t.span.line == tok.span.line => Some(s.as_str()),
+                    _ => None,
+                });
+                let first_arg_col = tokens.get(idx + 2).and_then(|t| {
+                    if t.span.line == tok.span.line {
+                        Some(t.span.col.saturating_sub(1) as usize)
+                    } else {
+                        None
+                    }
+                });
+                opens.push((open_col, idx, head, first_arg_col));
+            }
+            TokKind::RParen | TokKind::RBracket => {
+                opens.pop();
+            }
+            _ => {}
+        }
+    }
+    let Some((open_col, _, head, first_arg_col)) = opens.last().copied() else {
+        return 0;
+    };
+    let body_form = head.is_some_and(|h| {
+        matches!(
+            h,
+            "defun" | "define" | "lambda" | "fn" | "λ" | "let" | "let*" | "if" | "cond" | "when" | "unless" | "begin" | "progn"
+        )
+    });
+    if body_form {
+        open_col + 2
+    } else if let Some(arg_col) = first_arg_col {
+        arg_col
+    } else {
+        open_col + 2
+    }
+}
+
+/// Find the enclosing function/special-form name around `cursor_off` for live Eldoc in Echo Bar.
+pub fn find_enclosing_call_head(src: &str, cursor_off: usize) -> Option<String> {
+    let prefix = &src[..cursor_off.min(src.len())];
+    let tokens = tokenize(prefix, false).ok()?;
+    let mut opens: Vec<Option<String>> = Vec::new();
+    for (idx, tok) in tokens.iter().enumerate() {
+        match &tok.kind {
+            TokKind::LParen => {
+                let head = tokens.get(idx + 1).and_then(|t| match &t.kind {
+                    TokKind::Sym(s) => Some(s.clone()),
+                    _ => None,
+                });
+                opens.push(head);
+            }
+            TokKind::LBracket | TokKind::VecStart => opens.push(None),
+            TokKind::RParen | TokKind::RBracket => {
+                opens.pop();
+            }
+            _ => {}
+        }
+    }
+    if let Some(Some(head)) = opens.last() {
+        return Some(head.clone());
+    }
+    // Also support bare-line prefix Eldoc: `convert 100|` -> "convert"
+    let line_start = prefix.rfind('\n').map_or(0, |p| p + 1);
+    let line_tokens = tokenize(&prefix[line_start..], false).ok()?;
+    if !line_tokens.is_empty()
+        && let TokKind::Sym(s) = &line_tokens[0].kind
+    {
+        return Some(s.clone());
+    }
+    None
+}
