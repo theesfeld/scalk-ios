@@ -213,9 +213,9 @@ jobs:
                   echo "TEAM_ID_IN_API_KEY_TEAMS=no (APPLE_TEAM_ID does NOT match the Team ID(s) owned by this App Store Connect API key!)" >&2
                 fi
                 echo "=== Exact Apple auth / provisioning error context ===" >&2
-                grep -n -C 3 -iE "Authentication failed|statusCode|resultCode|resultString|userString|UnderlyingErrors|DVTPortal|DVTAppStoreConnect|401|403|CloudManaged|DistributionCertificate|forbidden|unauthorized|not authorized|missing" "$VLOG" \
-                  | grep -ivE "Authorization:|Bearer |BEGIN PRIVATE KEY|x-apple-gs-token|IDEDistributionContext:" \
-                  | head -n 120 >&2 || true
+                grep -n -C 4 -iE "Authentication failed|HTTP status|statusCode|errors =|NSError|Error Domain=" "$VLOG" \
+                  | sed -E 's/eyJ[A-Za-z0-9._-]+/[REDACTED_JWT]/g; s/Bearer [^"[:space:]]+/Bearer [REDACTED]/g' \
+                  | tail -n 120 >&2 || true
               fi
             fi
             exit "$EXPORT_RC"
