@@ -139,6 +139,7 @@ public final class AppPreferences {
         static let formatMode = "scalk.pref.formatMode"
         static let hapticsEnabled = "scalk.pref.hapticsEnabled"
         static let pinDynamicIsland = "scalk.pref.pinDynamicIsland"
+        static let showBaseConversions = "scalk.pref.showBaseConversions"
     }
 
     @ObservationIgnored private let defaults: UserDefaults
@@ -205,6 +206,10 @@ public final class AppPreferences {
 
     public var pinDynamicIsland: Bool {
         didSet { persist(pinDynamicIsland, forKey: Keys.pinDynamicIsland) }
+    }
+
+    public var showBaseConversions: Bool {
+        didSet { persist(showBaseConversions, forKey: Keys.showBaseConversions) }
     }
 
     /// Most recently persisted Widget & Dynamic Island state.
@@ -279,6 +284,12 @@ public final class AppPreferences {
             self.pinDynamicIsland = resolvedDefaults.bool(forKey: Keys.pinDynamicIsland)
         } else {
             self.pinDynamicIsland = false
+        }
+
+        if resolvedDefaults.object(forKey: Keys.showBaseConversions) != nil {
+            self.showBaseConversions = resolvedDefaults.bool(forKey: Keys.showBaseConversions)
+        } else {
+            self.showBaseConversions = false
         }
 
         self.sharedState = AppGroupSharedState.load(from: resolvedDefaults)

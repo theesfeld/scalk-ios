@@ -148,6 +148,10 @@ fn hybrid_prefix_pemdas_equations_and_lisp() {
     assert_eq!(eng.eval_ok_primary("r * 2"), "10");
     // Lisp-1 S-expressions, closures, let/let*, TCO
     assert_eq!(eng.eval_ok_primary("(* 5 6)"), "30");
+    assert_eq!(eng.eval_ok_primary("^ 2 10"), "1024");
+    assert_eq!(eng.eval_ok_primary("(^ 3 4)"), "81");
+    eng.eval_ok_primary("(defun area (r) (* pi (^ r 2)))");
+    assert!(eng.eval_ok_primary("(area 3)").starts_with("28.2743"));
     assert_eq!(eng.eval_ok_primary("(let* ((a 3) (b (+ a 4))) (* a b))"), "21");
     eng.eval_ok_primary("(defun sum-to (n acc) (if (= n 0) acc (sum-to (- n 1) (+ acc n))))");
     assert_eq!(eng.eval_ok_primary("(sum-to 500 0)"), "125250");

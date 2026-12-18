@@ -9,9 +9,7 @@ import UniformTypeIdentifiers
 /// - iPhone Landscape: Side-by-side Scratchpad Tape + Scientific/Main Prefix Keypad
 /// - iPadOS Regular Width (Full Screen / Stage Manager / 2/3 Split View): Collapsible Notebook
 ///   Sidebar + Scratchpad Tape + Tactile Prefix Keypad with Scientific Prefix Column
-/// - iPadOS 1/3 Split View & Slide Over: Automatically collapses cleanly to Compact portrait layout
-/// - Full Hardware Keyboard Emacs Parity (`Ctrl+J`, `Cmd+Return`, `Cmd+Shift+Return`, `Cmd+,`,
-///   `Cmd+/`, `Option+;`, `Cmd+O`, `Cmd+S`, `Cmd+K`, `Cmd+?`).
+/// - iPadOS 1/3 Split View & Slide Over: Automatically collapses cleanly to Compact portrait layout.
 public struct ScalkRootView: View {
     @Bindable var store: ScalkSessionStore
     @Bindable var preferences: AppPreferences
@@ -70,9 +68,6 @@ public struct ScalkRootView: View {
                 } else {
                     iPhonePortraitLayout(size: geo.size)
                 }
-
-                // Hardware Keyboard Emacs Parity shortcuts (invisible zero-layout command layer)
-                hardwareKeyboardShortcuts
 
                 if let toast = exportToast {
                     VStack {
@@ -363,98 +358,6 @@ public struct ScalkRootView: View {
             onImportFile: { showFileImporter = true },
             onExportFormat: triggerExport(format:)
         )
-    }
-
-    // MARK: - Hardware Keyboard Emacs Parity
-
-    private var hardwareKeyboardShortcuts: some View {
-        ZStack {
-            // Ctrl+J: Emacs eval-print-last-sexp
-            Button("Eval (Ctrl+J)") {
-                runPrimaryEval()
-            }
-            .keyboardShortcut("j", modifiers: [.control])
-
-            // Cmd+Return: Eval current line
-            Button("Eval (Cmd+Return)") {
-                runPrimaryEval()
-            }
-            .keyboardShortcut(.return, modifiers: [.command])
-
-            // Cmd+Shift+Return: Eval All
-            Button("Eval All") {
-                haptics.equalsTap()
-                store.evaluateBuffer()
-            }
-            .keyboardShortcut(.return, modifiers: [.command, .shift])
-
-            // Cmd+,: Appearance & Settings
-            Button("Appearance") {
-                haptics.utilityTap()
-                showAppearanceSheet = true
-            }
-            .keyboardShortcut(",", modifiers: [.command])
-
-            // Cmd+/: Toggle Comment
-            Button("Toggle Comment") {
-                haptics.utilityTap()
-                store.toggleCommentInBuffer()
-            }
-            .keyboardShortcut("/", modifiers: [.command])
-
-            // Option+;: Emacs comment-dwim
-            Button("Toggle Comment (Emacs)") {
-                haptics.utilityTap()
-                store.toggleCommentInBuffer()
-            }
-            .keyboardShortcut(";", modifiers: [.option])
-
-            // Cmd+O: Import
-            Button("Import") {
-                haptics.utilityTap()
-                showFileImporter = true
-            }
-            .keyboardShortcut("o", modifiers: [.command])
-
-            // Cmd+S: Export (.scalk)
-            Button("Export") {
-                haptics.utilityTap()
-                triggerExport(format: .scalk)
-            }
-            .keyboardShortcut("s", modifiers: [.command])
-
-            // Cmd+K: Clear Tape
-            Button("Clear") {
-                haptics.destructiveTap()
-                store.clearTape()
-            }
-            .keyboardShortcut("k", modifiers: [.command])
-
-            // Cmd+?: Help Reference
-            Button("Help") {
-                haptics.utilityTap()
-                showHelpSheet = true
-            }
-            .keyboardShortcut("?", modifiers: [.command])
-        }
-        .frame(width: 0, height: 0)
-        .opacity(0.001)
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
-    }
-
-    private func runPrimaryEval() {
-        haptics.equalsTap()
-        if store.isScratchpadMode {
-            store.evaluateBuffer()
-        } else {
-            store.evaluateCurrentInput()
-        }
-        if store.lastError != nil {
-            haptics.evalError()
-        } else {
-            haptics.evalSuccess()
-        }
     }
 
     private func triggerExport(format: ScalkExportFormat) {

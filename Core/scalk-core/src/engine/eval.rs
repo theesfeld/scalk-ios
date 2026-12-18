@@ -253,7 +253,7 @@ const GK15_WG: [f64; 7] = [
 const ALL_BUILTIN_NAMES: &[&str] = &[
     "+", "-", "*", "/", "quot", "rem", "mod", "abs", "sign", "min", "max", "clamp",
     "=", "<", "<=", ">", ">=", "!=", "/=", "equal?", "eq?", "not",
-    "expt", "pow", "sqrt", "cbrt", "nth-root", "exp", "exp2", "exp10", "expm1",
+    "expt", "pow", "^", "sqrt", "cbrt", "nth-root", "exp", "exp2", "exp10", "expm1",
     "ln", "log", "log10", "log2", "log1p", "hypot",
     "sin", "cos", "tan", "sind", "cosd", "tand", "csc", "sec", "cot",
     "asin", "acos", "atan", "atan2", "asind", "acosd", "atand", "atan2d",

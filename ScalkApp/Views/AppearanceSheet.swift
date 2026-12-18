@@ -351,6 +351,19 @@ public struct AppearanceSheet: View {
 
                 Divider().overlay(palette.borderSubtle)
 
+                Toggle(isOn: $preferences.showBaseConversions) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Hex / Octal / Binary Previews")
+                        Text("Show 0x, 0o, and 0b chips under integer results")
+                            .font(.caption2)
+                            .foregroundStyle(palette.fgMuted)
+                    }
+                }
+                .tint(palette.accent)
+                .padding(.vertical, 10)
+
+                Divider().overlay(palette.borderSubtle)
+
                 Toggle("Tactile Key Haptics", isOn: $preferences.hapticsEnabled)
                     .tint(palette.accent)
                     .padding(.vertical, 10)

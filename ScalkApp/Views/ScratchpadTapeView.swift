@@ -436,24 +436,22 @@ public struct ScratchpadTapeView: View {
                     }
                 }
 
-                // Interactive Liquid Glass secondary/tertiary preview chips ([≈ 1.5708], [= 0.508 m/s], [0x36])
-                if let res = entry.result, res.ok, (res.secondary != nil || res.tertiary != nil) {
-                    HStack(spacing: 6) {
-                        Spacer(minLength: 0)
-                        if let secondary = res.secondary, !secondary.isEmpty {
-                            let chipLabel = formatSecondaryChip(secondary, isExact: res.secondaryIsExact)
-                            previewChip(
-                                text: chipLabel,
-                                tint: res.secondaryIsExact ? palette.tokUnit : palette.accent,
-                                copyValue: stripChipPrefix(secondary)
-                            )
-                        }
-                        if let tertiary = res.tertiary, !tertiary.isEmpty {
-                            previewChip(
-                                text: tertiary,
-                                tint: palette.fgMuted,
-                                copyValue: stripChipPrefix(tertiary)
-                            )
+                // Interactive Liquid Glass secondary/tertiary preview chips
+                // (decimal approximations, unit conversions, polar form; plus optional hex/oct/bin when enabled in Settings)
+                if let res = entry.result, res.ok {
+                    let chips = visiblePreviewChips(for: res)
+                    if !chips.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(chips) { chip in
+                                    previewChip(
+                                        text: chip.label,
+                                        tint: chip.tint,
+                                        copyValue: chip.copyValue
+                                    )
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .trailing)
                         }
                     }
                 }
@@ -465,6 +463,88 @@ public struct ScratchpadTapeView: View {
                     .fill(palette.bgActiveLine.opacity(0.28))
             )
         }
+    }
+
+    private struct PreviewChipItem: Identifiable {
+        let id: String
+        let label: String
+        let copyValue: String
+        let tint: Color
+    }
+
+    private func visiblePreviewChips(for res: ScalkEvalResult) -> [PreviewChipItem] {
+        var items: [PreviewChipItem] = []
+
+        if let secondary = res.secondary, !secondary.isEmpty {
+            let cleaned = stripChipPrefix(secondary)
+            if isRadixLiteral(cleaned) {
+                if preferences.showBaseConversions {
+                    items.append(
+                        PreviewChipItem(
+                            id: "hex-\(cleaned)",
+                            label: cleaned,
+                            copyValue: cleaned,
+                            tint: palette.tokUnit
+                        )
+                    )
+                    if let oct = octalString(fromHexLiteral: cleaned) {
+                        items.append(
+                            PreviewChipItem(
+                                id: "oct-\(oct)",
+                                label: oct,
+                                copyValue: oct,
+                                tint: palette.accent
+                            )
+                        )
+                    }
+                }
+            } else {
+                items.append(
+                    PreviewChipItem(
+                        id: "sec-\(cleaned)",
+                        label: formatSecondaryChip(secondary, isExact: res.secondaryIsExact),
+                        copyValue: cleaned,
+                        tint: res.secondaryIsExact ? palette.tokUnit : palette.accent
+                    )
+                )
+            }
+        }
+
+        if let tertiary = res.tertiary, !tertiary.isEmpty {
+            let cleaned = stripChipPrefix(tertiary)
+            if !isRadixLiteral(cleaned) || preferences.showBaseConversions {
+                items.append(
+                    PreviewChipItem(
+                        id: "ter-\(cleaned)",
+                        label: cleaned,
+                        copyValue: cleaned,
+                        tint: palette.fgMuted
+                    )
+                )
+            }
+        }
+
+        return items
+    }
+
+    private func isRadixLiteral(_ value: String) -> Bool {
+        let lower = value.lowercased()
+        let unsigned = lower.hasPrefix("-") || lower.hasPrefix("+")
+            ? String(lower.dropFirst())
+            : lower
+        return unsigned.hasPrefix("0x") || unsigned.hasPrefix("0b") || unsigned.hasPrefix("0o")
+    }
+
+    private func octalString(fromHexLiteral raw: String) -> String? {
+        let lower = raw.lowercased()
+        let isNegative = lower.hasPrefix("-")
+        let body = isNegative ? String(lower.dropFirst()) : lower
+        guard body.hasPrefix("0x"),
+              let mag = UInt64(body.dropFirst(2), radix: 16)
+        else {
+            return nil
+        }
+        return (isNegative ? "-0o" : "0o") + String(mag, radix: 8)
     }
 
     private func previewChip(text: String, tint: Color, copyValue: String) -> some View {

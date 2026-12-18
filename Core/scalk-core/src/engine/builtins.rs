@@ -106,7 +106,7 @@ pub const BUILTIN_DOCS: &[BuiltinDoc] = &[
     BuiltinDoc { name: "eq?", sig: "(eq? a b)", summary: "Identity equality for symbols, bools, nil", cat: DocCat::Math },
     BuiltinDoc { name: "not", sig: "(not x)", summary: "Logical negation (#f and '() are falsy)", cat: DocCat::Math },
     // Powers, Roots, Logs, Trig, Hyperbolic, Rounding
-    BuiltinDoc { name: "expt", sig: "(expt base exp)", summary: "Exponentiation (alias: pow; exact on perfect powers)", cat: DocCat::Math },
+    BuiltinDoc { name: "expt", sig: "(expt base exp) | (^ base exp)", summary: "Exponentiation (aliases: pow, ^; exact on perfect powers)", cat: DocCat::Math },
     BuiltinDoc { name: "sqrt", sig: "(sqrt x)", summary: "Square root (exact on squares, complex on negatives)", cat: DocCat::Math },
     BuiltinDoc { name: "cbrt", sig: "(cbrt x)", summary: "Real cube root", cat: DocCat::Math },
     BuiltinDoc { name: "nth-root", sig: "(nth-root x n)", summary: "Principal n-th root", cat: DocCat::Math },
@@ -323,7 +323,7 @@ pub const BUILTIN_DOCS: &[BuiltinDoc] = &[
 
 pub fn lookup_builtin_doc(name: &str) -> Option<&'static BuiltinDoc> {
     let canonical = match name {
-        "pow" => "expt",
+        "pow" | "^" => "expt",
         "!" => "factorial",
         "ncr" => "binomial",
         "float" => "inexact",
@@ -429,7 +429,7 @@ pub fn call_builtin(
         "eq?" => { check_arity(name, args, 2, span)?; Ok(Val::Bool(eval_eq_identity(&args[0], &args[1]))) }
         "not" => { check_arity(name, args, 1, span)?; Ok(Val::Bool(!args[0].is_truthy())) }
         // Powers, Roots, Exponentials, Logs
-        "expt" | "pow" => { check_arity(name, args, 2, span)?; pow_vals(&args[0], &args[1], ctx, span) }
+        "expt" | "pow" | "^" => { check_arity(name, args, 2, span)?; pow_vals(&args[0], &args[1], ctx, span) }
         "sqrt" => { check_arity(name, args, 1, span)?; sqrt_val(&args[0], ctx, span) }
         "cbrt" => { check_arity(name, args, 1, span)?; cbrt_val(&args[0], ctx, span) }
         "nth-root" => {

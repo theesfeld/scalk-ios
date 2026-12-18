@@ -252,5 +252,9 @@ struct ScalkBridgeTests {
         #expect(prefs.displayDigits == AppPreferences.maxDisplayDigits)
         prefs.formatMode = 9
         #expect(prefs.formatMode == 3)
+        #expect(prefs.showBaseConversions == false)
+        prefs.showBaseConversions = true
+        let reloaded = AppPreferences(defaults: defaults)
+        #expect(reloaded.showBaseConversions == true)
     }
 }
