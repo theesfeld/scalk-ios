@@ -272,7 +272,6 @@ public final class ScalkSessionStore {
                 prettyUnits: true
             )
             self.lastAppliedEngineConfig = cfg
-            _ = applyCachedFXRates(preferences: preferences)
         }
 
         let loaded = documentIO.loadNotebooks()
@@ -285,6 +284,10 @@ public final class ScalkSessionStore {
         } else {
             self.notebooks = loaded
             self.activeNotebookID = loaded[0].id
+        }
+
+        if let preferences {
+            _ = self.applyCachedFXRates(preferences: preferences)
         }
 
         self.isSyncingBuffer = true
