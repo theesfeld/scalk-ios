@@ -143,6 +143,21 @@ targets:
     dependencies:
       - target: ScalkApp
 
+  ScalkScreenshotUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    deploymentTarget: "26.0"
+    sources:
+      - path: ScalkScreenshotUITests
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.theesfeld.scalk.screenshots
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_TARGET_NAME: ScalkApp
+        CODE_SIGN_STYLE: Automatic
+    dependencies:
+      - target: ScalkApp
+
 schemes:
   ScalkApp:
     build:
@@ -159,3 +174,13 @@ schemes:
         - ScalkTests
     archive:
       config: Release
+
+  ScalkScreenshots:
+    build:
+      targets:
+        ScalkApp: all
+        ScalkScreenshotUITests: [test]
+    test:
+      config: Debug
+      targets:
+        - ScalkScreenshotUITests
