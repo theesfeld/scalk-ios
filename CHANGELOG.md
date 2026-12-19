@@ -3,6 +3,15 @@
 All notable changes to `scalk-ios` are documented here.
 Format: [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/) · [SemVer 2.0.0](https://semver.org/).
 
+## [1.2.1] - 2026-12-19
+
+### Fixed
+- **iPadOS 26 & iPhone Landscape Layout Hang**: Eliminated the `@State keypadGridWidth` `.onGeometryChange` layout feedback loop in `PrefixKeypadView` when the scientific prefix column is active (`showScientificColumn == true`), replacing it with a deterministic single-pass `GeometryReader`.
+- **iOS 26 Liquid Glass HIG Compliance**: Removed nested `.scalkGlassSurface` around `PrefixKeypadView` on iPadOS and iPhone Landscape floating decks so inner `GlassEffectContainer` keys refract cleanly without nested glass overdraw.
+
+### Added
+- Automated `ScalkScreenshotUITests` + `screenshots.yml` GitHub Actions workflow capturing verified flat-RGB App Store screenshots on real iOS 26 iPhone 6.9" and iPad 13" Simulators.
+
 ## [1.2.0] - 2026-12-18
 
 ### Added
