@@ -6,28 +6,27 @@ import XCTest
 /// Drives the real compiled `ScalkApp` target through six representative scenes using
 /// public `scalk://` deep links and real accessibility-labelled controls, saving raw
 /// simulator-resolution PNG captures to `SCALK_SCREENSHOT_DIR` (and XCTest attachments).
-@MainActor
 final class ScalkScreenshotUITests: XCTestCase {
-    private var app: XCUIApplication!
-    private var outputDir: URL?
-
-    override func setUpWithError() throws {
+    @MainActor
+    func testCaptureAppStoreScreenshots() throws {
         continueAfterFailure = false
-        app = XCUIApplication()
+
+        var outputDir: URL?
         if let dirPath = ProcessInfo.processInfo.environment["SCALK_SCREENSHOT_DIR"],
            !dirPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let url = URL(fileURLWithPath: dirPath, isDirectory: true)
             try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
             outputDir = url
         }
+
+        let app = XCUIApplication()
         app.launch()
         _ = app.wait(for: .runningForeground, timeout: 15)
         pause(1.2)
-    }
 
-    func testCaptureAppStoreScreenshots() throws {
         // 1. Prefix & Exact Rational Tape + Clean Keypad (with live ghost preview)
         try openNotebook(
+            app: app,
             title: "Quick Math",
             body: """
             * 5 6
@@ -37,26 +36,27 @@ final class ScalkScreenshotUITests: XCTestCase {
             (10kOhm || 4.7kOhm)
             """
         )
-        tapIfExists("Add, hold for block subtotal")
-        tapIfExists("Spacebar separator, hold and slide to move cursor")
-        tapIfExists("1")
-        tapIfExists("2")
-        tapIfExists("Spacebar separator, hold and slide to move cursor")
-        tapIfExists("1")
-        tapIfExists("8")
+        tapIfExists(app: app, label: "Add, hold for block subtotal")
+        tapIfExists(app: app, label: "Spacebar separator, hold and slide to move cursor")
+        tapIfExists(app: app, label: "1")
+        tapIfExists(app: app, label: "2")
+        tapIfExists(app: app, label: "Spacebar separator, hold and slide to move cursor")
+        tapIfExists(app: app, label: "1")
+        tapIfExists(app: app, label: "8")
         pause(0.8)
-        capture(named: "01-prefix-tape")
-        tapIfExists("Clear input, hold to clear tape")
+        capture(named: "01-prefix-tape", outputDir: outputDir)
+        tapIfExists(app: app, label: "Clear input, hold to clear tape")
         pause(0.4)
 
         // 2. Unit Converter (`cv`) Sheet
-        tapIfExists("Unit Converter, hold for recent unit conversions")
+        tapIfExists(app: app, label: "Unit Converter, hold for recent unit conversions")
         pause(1.2)
-        capture(named: "02-unit-converter")
-        dismissSheet()
+        capture(named: "02-unit-converter", outputDir: outputDir)
+        dismissSheet(app: app)
 
         // 3. Symbolic CAS + Live Interactive Function Plot
         try openNotebook(
+            app: app,
             title: "Calculus",
             body: """
             diff(x^3 - 4*x, x)
@@ -69,10 +69,11 @@ final class ScalkScreenshotUITests: XCTestCase {
             plotButton.tap()
             pause(1.4)
         }
-        capture(named: "03-calculus-plot")
+        capture(named: "03-calculus-plot", outputDir: outputDir)
 
         // 4. Loan Amortization Schedule & Interactive Table Card
         try openNotebook(
+            app: app,
             title: "Mortgage",
             body: """
             ; 30-Year Fixed Mortgage + $250/mo Extra
@@ -80,10 +81,11 @@ final class ScalkScreenshotUITests: XCTestCase {
             """
         )
         pause(1.0)
-        capture(named: "04-amortization-table")
+        capture(named: "04-amortization-table", outputDir: outputDir)
 
         // 5. Syntax-Highlighted Scratchpad Editor + Live `; =>` Gutter
         try openNotebook(
+            app: app,
             title: "Engineering",
             body: """
             ; HVAC Psychrometrics
@@ -99,24 +101,25 @@ final class ScalkScreenshotUITests: XCTestCase {
             popcnt(0xDEADBEEF)
             """
         )
-        tapIfExists("Collapse Keypad to Scratchpad Editor")
+        tapIfExists(app: app, label: "Collapse Keypad to Scratchpad Editor")
         pause(1.0)
-        dismissKeyboardIfPresent()
+        dismissKeyboardIfPresent(app: app)
         pause(0.8)
-        capture(named: "05-scratchpad-editor")
-        tapIfExists("Return to Calculator Keypad")
+        capture(named: "05-scratchpad-editor", outputDir: outputDir)
+        tapIfExists(app: app, label: "Return to Calculator Keypad")
         pause(0.8)
 
         // 6. Grouped Functions & Templates (`fx`) Drawer
-        tapIfExists("Functions & Templates, hold for quick templates")
+        tapIfExists(app: app, label: "Functions & Templates, hold for quick templates")
         pause(1.2)
-        capture(named: "06-functions-drawer")
-        dismissSheet()
+        capture(named: "06-functions-drawer", outputDir: outputDir)
+        dismissSheet(app: app)
     }
 
     // MARK: - Helpers
 
-    private func openNotebook(title: String, body: String) throws {
+    @MainActor
+    private func openNotebook(app: XCUIApplication, title: String, body: String) throws {
         let encodedCode = base64URLEncode(body)
         var components = URLComponents()
         components.scheme = "scalk"
@@ -134,7 +137,8 @@ final class ScalkScreenshotUITests: XCTestCase {
         pause(2.5)
     }
 
-    private func tapIfExists(_ label: String, timeout: TimeInterval = 4) {
+    @MainActor
+    private func tapIfExists(app: XCUIApplication, label: String, timeout: TimeInterval = 4) {
         let button = app.buttons[label].firstMatch
         if button.waitForExistence(timeout: timeout) {
             button.tap()
@@ -142,7 +146,8 @@ final class ScalkScreenshotUITests: XCTestCase {
         }
     }
 
-    private func dismissSheet() {
+    @MainActor
+    private func dismissSheet(app: XCUIApplication) {
         let closeButton = app.buttons["Close"].firstMatch
         if closeButton.waitForExistence(timeout: 3) {
             closeButton.tap()
@@ -156,7 +161,8 @@ final class ScalkScreenshotUITests: XCTestCase {
         }
     }
 
-    private func dismissKeyboardIfPresent() {
+    @MainActor
+    private func dismissKeyboardIfPresent(app: XCUIApplication) {
         if app.keyboards.count > 0 {
             let hideKey = app.keyboards.buttons["Hide keyboard"].firstMatch
             if hideKey.exists {
@@ -170,7 +176,8 @@ final class ScalkScreenshotUITests: XCTestCase {
         }
     }
 
-    private func capture(named name: String) {
+    @MainActor
+    private func capture(named name: String, outputDir: URL?) {
         let shot = XCUIScreen.main.screenshot()
         let attachment = XCTAttachment(screenshot: shot)
         attachment.name = name
