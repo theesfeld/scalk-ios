@@ -2,6 +2,16 @@ name: App Store Screenshots
 
 on:
   workflow_dispatch:
+    inputs:
+      device:
+        description: "Device set to capture (all, iphone, ipad)"
+        required: false
+        type: choice
+        default: all
+        options:
+          - all
+          - iphone
+          - ipad
 
 permissions:
   contents: read
@@ -9,6 +19,7 @@ permissions:
 jobs:
   capture-iphone:
     name: Capture 6.9" iPhone Screenshots
+    if: ${{ (inputs.device || 'all') == 'all' || inputs.device == 'iphone' }}
     runs-on: macos-26
     timeout-minutes: 30
 
@@ -137,6 +148,7 @@ jobs:
 
   capture-ipad:
     name: Capture 13" iPad Screenshots
+    if: ${{ (inputs.device || 'all') == 'all' || inputs.device == 'ipad' }}
     runs-on: macos-26
     timeout-minutes: 30
 
@@ -245,6 +257,8 @@ jobs:
             -derivedDataPath build/DerivedDataIPad \
             CODE_SIGNING_ALLOWED=NO
 
+          echo "=== Recent scalk simulator logs ==="
+          xcrun simctl spawn "$UDID" log show --last 3m --style compact --predicate 'process == "scalk" OR eventMessage CONTAINS "com.theesfeld.scalk"' | tail -n 60 || true
           xcrun simctl shutdown "$UDID" || true
           ls -la "$OUT_DIR"
           for f in "$OUT_DIR"/*.png; do

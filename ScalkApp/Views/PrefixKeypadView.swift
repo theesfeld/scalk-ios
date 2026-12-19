@@ -22,7 +22,6 @@ public struct PrefixKeypadView: View {
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var dragOffset: CGFloat = 0
-    @State private var keypadGridWidth: CGFloat = 0
 
     private var isCompactVertical: Bool {
         verticalSizeClass == .compact
@@ -170,24 +169,26 @@ public struct PrefixKeypadView: View {
                 }
             }
 
-            ScalkGlassContainer(spacing: gridSpacing, palette: palette) {
-                HStack(spacing: gridSpacing) {
-                    if showScientificColumn {
-                        let sciWidth = scientificPadWidth(for: keypadGridWidth)
-                        scientificPrefixPad
-                            .frame(width: sciWidth)
-                            .frame(maxWidth: sciWidth == nil ? .infinity : nil)
-                    }
+            GeometryReader { geo in
+                let totalWidth = geo.size.width
+                let sciWidth: CGFloat = showScientificColumn
+                    ? floor(scientificPadWidth(for: totalWidth) ?? 0)
+                    : 0
+                let mainWidth: CGFloat = showScientificColumn
+                    ? max(0, totalWidth - sciWidth - gridSpacing)
+                    : totalWidth
 
-                    mainPrefixGrid
-                        .frame(maxWidth: .infinity)
-                        .layoutPriority(1.6)
+                ScalkGlassContainer(spacing: gridSpacing, palette: palette) {
+                    HStack(spacing: gridSpacing) {
+                        if showScientificColumn, sciWidth > 0 {
+                            scientificPrefixPad
+                                .frame(width: sciWidth, height: geo.size.height)
+                        }
+
+                        mainPrefixGrid
+                            .frame(width: mainWidth, height: geo.size.height)
+                    }
                 }
-            }
-            .onGeometryChange(for: CGFloat.self) { proxy in
-                proxy.size.width
-            } action: { newWidth in
-                keypadGridWidth = newWidth
             }
             .simultaneousGesture(
                 DragGesture(minimumDistance: 28)
