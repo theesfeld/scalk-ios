@@ -56,6 +56,13 @@ public struct ScalkRootView: View {
     }
 
     public var body: some View {
+        withModalPresentations(
+            withLifecycleObservers(rootCanvas)
+        )
+        .environment(\.scalkGlassFinish, preferences.glassFinish)
+    }
+
+    private var rootCanvas: some View {
         GeometryReader { geo in
             let isLandscape = geo.size.width > geo.size.height
             let isRegularWidth = horizontalSizeClass == .regular && geo.size.width >= 680
@@ -84,194 +91,193 @@ public struct ScalkRootView: View {
         }
         .preferredColorScheme(preferences.theme.preferredColorScheme)
         .tint(palette.accent)
-        .onAppear {
-            haptics.prepare()
-            store.applyPreferences(preferences)
-            store.applyCachedFXRates(preferences: preferences)
-            store.applyPersonalLibrary(preferences.personalLibraryText, preferences: preferences)
-            AppIconManager.syncIfNeeded(theme: preferences.theme, matchIconToTheme: preferences.matchIconToTheme)
-            store.syncWidgetAndLiveActivity(preferences: preferences, palette: palette)
-            Task {
-                await CurrencyFXService.refreshIfStale(preferences: preferences, store: store)
+    }
+
+    private var widgetSyncSignature: String {
+        [
+            preferences.theme.rawValue,
+            preferences.pureBlackOLED ? "1" : "0",
+            preferences.thousandsSeparator.rawValue,
+            preferences.outputAccent.rawValue,
+            preferences.customOutputHex,
+            preferences.exactMode ? "1" : "0",
+            preferences.angleDeg ? "1" : "0",
+            preferences.showDecimalPreview ? "1" : "0",
+            preferences.showHexPreview ? "1" : "0",
+            preferences.showOctalPreview ? "1" : "0",
+            preferences.showBinaryPreview ? "1" : "0",
+        ].joined(separator: "|")
+    }
+
+    private func withLifecycleObservers<Content: View>(_ content: Content) -> some View {
+        content
+            .onAppear {
+                haptics.prepare()
+                store.applyPreferences(preferences)
+                store.applyCachedFXRates(preferences: preferences)
+                store.applyPersonalLibrary(preferences.personalLibraryText, preferences: preferences)
+                AppIconManager.syncIfNeeded(theme: preferences.theme, matchIconToTheme: preferences.matchIconToTheme)
+                store.syncWidgetAndLiveActivity(preferences: preferences, palette: palette)
+                Task {
+                    await CurrencyFXService.refreshIfStale(preferences: preferences, store: store)
+                }
             }
-        }
-        .onChange(of: preferences.theme) { _, newTheme in
-            if preferences.matchIconToTheme {
-                preferences.appIcon = ScalkAppIconID.matching(theme: newTheme)
+            .onChange(of: preferences.theme) { _, newTheme in
+                if preferences.matchIconToTheme {
+                    preferences.appIcon = ScalkAppIconID.matching(theme: newTheme)
+                }
+                AppIconManager.syncIfNeeded(theme: newTheme, matchIconToTheme: preferences.matchIconToTheme)
             }
-            AppIconManager.syncIfNeeded(theme: newTheme, matchIconToTheme: preferences.matchIconToTheme)
-            store.syncWidgetAndLiveActivity(preferences: preferences, palette: palette)
-        }
-        .onChange(of: preferences.matchIconToTheme) { _, enabled in
-            if enabled {
-                preferences.appIcon = ScalkAppIconID.matching(theme: preferences.theme)
-                AppIconManager.syncIfNeeded(theme: preferences.theme, matchIconToTheme: true)
+            .onChange(of: preferences.matchIconToTheme) { _, enabled in
+                if enabled {
+                    preferences.appIcon = ScalkAppIconID.matching(theme: preferences.theme)
+                    AppIconManager.syncIfNeeded(theme: preferences.theme, matchIconToTheme: true)
+                }
             }
-        }
-        .onChange(of: preferences.pureBlackOLED) { _, _ in
-            store.syncWidgetAndLiveActivity(preferences: preferences, palette: palette)
-        }
-        .onChange(of: preferences.thousandsSeparator) { _, _ in
-            store.syncWidgetAndLiveActivity(preferences: preferences, palette: palette)
-        }
-        .onChange(of: preferences.outputAccent) { _, _ in
-            store.syncWidgetAndLiveActivity(preferences: preferences, palette: palette)
-        }
-        .onChange(of: preferences.customOutputHex) { _, _ in
-            store.syncWidgetAndLiveActivity(preferences: preferences, palette: palette)
-        }
-        .onChange(of: store.lastResult) { _, _ in
-            store.syncWidgetAndLiveActivity(preferences: preferences, palette: palette)
-        }
-        .onChange(of: preferences.exactMode) { _, _ in
-            store.syncWidgetAndLiveActivity(preferences: preferences, palette: palette)
-        }
-        .onChange(of: preferences.angleDeg) { _, _ in
-            store.syncWidgetAndLiveActivity(preferences: preferences, palette: palette)
-        }
-        .onChange(of: preferences.showDecimalPreview) { _, _ in
-            store.syncWidgetAndLiveActivity(preferences: preferences, palette: palette)
-        }
-        .onChange(of: preferences.showHexPreview) { _, _ in
-            store.syncWidgetAndLiveActivity(preferences: preferences, palette: palette)
-        }
-        .onChange(of: preferences.showOctalPreview) { _, _ in
-            store.syncWidgetAndLiveActivity(preferences: preferences, palette: palette)
-        }
-        .onChange(of: preferences.showBinaryPreview) { _, _ in
-            store.syncWidgetAndLiveActivity(preferences: preferences, palette: palette)
-        }
-        // MARK: Sheets
-        .sheet(isPresented: $showConverterSheet, onDismiss: {
-            converterPrefillValue = nil
-            converterPrefillUnit = nil
-        }) {
-            UnitConverterSheet(
-                store: store,
-                preferences: preferences,
-                haptics: haptics,
-                palette: palette,
-                initialValue: converterPrefillValue,
-                initialUnit: converterPrefillUnit
-            )
-            .presentationDetents([.large])
-            .presentationDragIndicator(.visible)
-            .presentationCornerRadius(28)
-            .presentationBackground(palette.bgCanvas)
-        }
-        .sheet(isPresented: $showFunctionsSheet) {
-            FunctionDrawerSheet(
-                store: store,
-                preferences: preferences,
-                haptics: haptics,
-                palette: palette
-            )
-            .presentationDetents([.medium, .large])
-            .presentationDragIndicator(.visible)
-            .presentationCornerRadius(28)
-            .presentationBackground(palette.bgCanvas)
-        }
-        .sheet(isPresented: $showAppearanceSheet) {
-            AppearanceSheet(
-                store: store,
-                preferences: preferences,
-                haptics: haptics,
-                palette: palette,
-                onImportFile: { triggerImportSafely() },
-                onExportFormat: { format in triggerExportSafely(format: format) }
-            )
-            .presentationDetents([.large])
-            .presentationDragIndicator(.visible)
-            .presentationCornerRadius(28)
-            .presentationBackground(palette.bgCanvas)
-        }
-        .sheet(isPresented: $showNotebooksSheet) {
-            NotebookSidebarView(
-                store: store,
-                preferences: preferences,
-                haptics: haptics,
-                palette: palette,
-                isSheetPresentation: true,
-                onImportFile: { showFileImporter = true },
-                onExportFormat: triggerExport(format:)
-            )
-            .presentationDetents([.medium, .large])
-            .presentationDragIndicator(.visible)
-            .presentationCornerRadius(28)
-            .presentationBackground(palette.bgCanvas)
-        }
-        .sheet(isPresented: $showHelpSheet) {
-            HelpReferenceSheet(
-                store: store,
-                preferences: preferences,
-                haptics: haptics,
-                palette: palette
-            )
-            .presentationDetents([.large])
-            .presentationDragIndicator(.visible)
-            .presentationCornerRadius(28)
-            .presentationBackground(palette.bgCanvas)
-        }
-        .sheet(isPresented: $showAboutSheet) {
-            AboutSheet(
-                preferences: preferences,
-                haptics: haptics,
-                palette: palette
-            )
-            .presentationDetents([.large])
-            .presentationDragIndicator(.visible)
-            .presentationCornerRadius(28)
-            .presentationBackground(palette.bgCanvas)
-        }
-        // MARK: File Import & Export (.scalk, .md, .json, .csv)
-        .fileImporter(
-            isPresented: $showFileImporter,
-            allowedContentTypes: [.scalkNotebook, .scalkMarkdown, .plainText, .utf8PlainText, .text],
-            allowsMultipleSelection: false
-        ) { result in
-            switch result {
-            case .success(let urls):
-                guard let url = urls.first else { return }
-                do {
-                    try store.importNotebook(from: url)
-                    haptics.evalSuccess()
-                } catch {
+            .onChange(of: widgetSyncSignature) { _, _ in
+                store.syncWidgetAndLiveActivity(preferences: preferences, palette: palette)
+            }
+            .onChange(of: store.lastResult) { _, _ in
+                store.syncWidgetAndLiveActivity(preferences: preferences, palette: palette)
+            }
+    }
+
+    private func withModalPresentations<Content: View>(_ content: Content) -> some View {
+        withFileOperations(
+            content
+                .sheet(isPresented: $showConverterSheet, onDismiss: {
+                    converterPrefillValue = nil
+                    converterPrefillUnit = nil
+                }) {
+                    UnitConverterSheet(
+                        store: store,
+                        preferences: preferences,
+                        haptics: haptics,
+                        palette: palette,
+                        initialValue: converterPrefillValue,
+                        initialUnit: converterPrefillUnit
+                    )
+                    .presentationDetents([.large])
+                    .presentationDragIndicator(.visible)
+                    .presentationCornerRadius(28)
+                    .presentationBackground(palette.bgCanvas)
+                }
+                .sheet(isPresented: $showFunctionsSheet) {
+                    FunctionDrawerSheet(
+                        store: store,
+                        preferences: preferences,
+                        haptics: haptics,
+                        palette: palette
+                    )
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+                    .presentationCornerRadius(28)
+                    .presentationBackground(palette.bgCanvas)
+                }
+                .sheet(isPresented: $showAppearanceSheet) {
+                    AppearanceSheet(
+                        store: store,
+                        preferences: preferences,
+                        haptics: haptics,
+                        palette: palette,
+                        onImportFile: { triggerImportSafely() },
+                        onExportFormat: { format in triggerExportSafely(format: format) }
+                    )
+                    .presentationDetents([.large])
+                    .presentationDragIndicator(.visible)
+                    .presentationCornerRadius(28)
+                    .presentationBackground(palette.bgCanvas)
+                }
+                .sheet(isPresented: $showNotebooksSheet) {
+                    NotebookSidebarView(
+                        store: store,
+                        preferences: preferences,
+                        haptics: haptics,
+                        palette: palette,
+                        isSheetPresentation: true,
+                        onImportFile: { showFileImporter = true },
+                        onExportFormat: triggerExport(format:)
+                    )
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+                    .presentationCornerRadius(28)
+                    .presentationBackground(palette.bgCanvas)
+                }
+                .sheet(isPresented: $showHelpSheet) {
+                    HelpReferenceSheet(
+                        store: store,
+                        preferences: preferences,
+                        haptics: haptics,
+                        palette: palette
+                    )
+                    .presentationDetents([.large])
+                    .presentationDragIndicator(.visible)
+                    .presentationCornerRadius(28)
+                    .presentationBackground(palette.bgCanvas)
+                }
+                .sheet(isPresented: $showAboutSheet) {
+                    AboutSheet(
+                        preferences: preferences,
+                        haptics: haptics,
+                        palette: palette
+                    )
+                    .presentationDetents([.large])
+                    .presentationDragIndicator(.visible)
+                    .presentationCornerRadius(28)
+                    .presentationBackground(palette.bgCanvas)
+                }
+        )
+    }
+
+    private func withFileOperations<Content: View>(_ content: Content) -> some View {
+        content
+            .fileImporter(
+                isPresented: $showFileImporter,
+                allowedContentTypes: [.scalkNotebook, .scalkMarkdown, .plainText, .utf8PlainText, .text],
+                allowsMultipleSelection: false
+            ) { result in
+                switch result {
+                case .success(let urls):
+                    guard let url = urls.first else { return }
+                    do {
+                        try store.importNotebook(from: url)
+                        haptics.evalSuccess()
+                    } catch {
+                        haptics.evalError()
+                        ioErrorMessage = error.localizedDescription
+                    }
+                case .failure(let error):
                     haptics.evalError()
                     ioErrorMessage = error.localizedDescription
                 }
-            case .failure(let error):
-                haptics.evalError()
-                ioErrorMessage = error.localizedDescription
             }
-        }
-        .fileExporter(
-            isPresented: $showFileExporter,
-            document: exportDocument,
-            contentType: exportFormat.contentType,
-            defaultFilename: exportFilename
-        ) { result in
-            switch result {
-            case .success:
-                haptics.evalSuccess()
-                let name = exportFilename
-                store.showStatus("Exported \(name)")
-            case .failure(let error):
-                haptics.evalError()
-                ioErrorMessage = error.localizedDescription
+            .fileExporter(
+                isPresented: $showFileExporter,
+                document: exportDocument,
+                contentType: exportFormat.contentType,
+                defaultFilename: exportFilename
+            ) { result in
+                switch result {
+                case .success:
+                    haptics.evalSuccess()
+                    let name = exportFilename
+                    store.showStatus("Exported \(name)")
+                case .failure(let error):
+                    haptics.evalError()
+                    ioErrorMessage = error.localizedDescription
+                }
             }
-        }
-        .alert(
-            "File Operation Error",
-            isPresented: Binding(
-                get: { ioErrorMessage != nil },
-                set: { if !$0 { ioErrorMessage = nil } }
-            )
-        ) {
-            Button("OK", role: .cancel) { ioErrorMessage = nil }
-        } message: {
-            Text(ioErrorMessage ?? "")
-        }
-        .environment(\.scalkGlassFinish, preferences.glassFinish)
+            .alert(
+                "File Operation Error",
+                isPresented: Binding(
+                    get: { ioErrorMessage != nil },
+                    set: { if !$0 { ioErrorMessage = nil } }
+                )
+            ) {
+                Button("OK", role: .cancel) { ioErrorMessage = nil }
+            } message: {
+                Text(ioErrorMessage ?? "")
+            }
     }
 
     // MARK: - iPhone Portrait (Top 42% Scratchpad Tape + Bottom 58% Liquid Glass Keypad)
