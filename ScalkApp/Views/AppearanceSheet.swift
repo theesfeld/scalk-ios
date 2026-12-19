@@ -1408,9 +1408,14 @@ public struct AppearanceSheet: View {
                 Text("\(ScalkBranding.glyph) \(ScalkBranding.appName) for iOS & iPadOS")
                     .scalkMonoFont(preferences.fontChoice, size: 12, weight: .semibold, relativeTo: .caption)
                     .foregroundStyle(palette.fgMuted)
-                Text(ScalkBranding.copyleftNotice)
-                    .font(.caption2)
-                    .foregroundStyle(palette.fgMuted)
+                HStack(spacing: 4) {
+                    ScalkCopyleftSymbol()
+                    Text(ScalkBranding.copyleftNoticeText)
+                }
+                .font(.caption2)
+                .foregroundStyle(palette.fgMuted)
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel("Copyleft 2027 william@theesfeld.net")
                 Text(ScalkBranding.licenseName)
                     .font(.caption2)
                     .foregroundStyle(palette.fgMuted.opacity(0.8))

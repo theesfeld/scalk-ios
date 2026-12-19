@@ -13,7 +13,24 @@ public enum ScalkBranding: Sendable {
     public static let appName = "scalk"
     public static let glyph = "λ"
     public static let copyleftNotice = "🄯 COPYLEFT 2027 william@theesfeld.net"
+    public static let copyleftNoticeText = "COPYLEFT 2027 william@theesfeld.net"
     public static let licenseName = "GNU GPLv3 or later"
+}
+
+/// Vector Copyleft symbol (horizontally mirrored `c.circle` SF Symbol).
+///
+/// Apple's San Francisco and Intel One Mono fonts do not ship Unicode `U+1F12F` (`🄯`),
+/// which otherwise renders as a missing-glyph tofu box (`□`) on iOS. Rendering a
+/// mirrored SF Symbol guarantees crisp vector weight matching at every Dynamic Type scale.
+public struct ScalkCopyleftSymbol: View {
+    public init() {}
+
+    public var body: some View {
+        Image(systemName: "c.circle")
+            .scaleEffect(x: -1, y: 1)
+            .flipsForRightToLeftLayoutDirection(false)
+            .accessibilityHidden(true)
+    }
 }
 
 // MARK: - Theme Identifiers (10 WCAG 2.1 AA/AAA Themes matching desktop scalk)

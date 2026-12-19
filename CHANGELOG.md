@@ -3,6 +3,11 @@
 All notable changes to `scalk-ios` are documented here.
 Format: [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/) · [SemVer 2.0.0](https://semver.org/).
 
+## [1.2.2] - 2026-12-19
+
+### Fixed
+- **Vector Copyleft Symbol Rendering**: Replaced raw Unicode `U+1F12F` (`🄯`, unsupported in iOS system fonts and rendering as a tofu square `□`) across `AboutSheet`, `AppearanceSheet`, and `HelpReferenceSheet` with a crisp native vector `ScalkCopyleftSymbol` (horizontally mirrored `c.circle` SF Symbol).
+
 ## [1.2.1] - 2026-12-19
 
 ### Fixed

@@ -178,9 +178,14 @@ public struct AboutSheet: View {
 
             VStack(alignment: .leading, spacing: 12) {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(ScalkBranding.copyleftNotice)
-                        .scalkMonoFont(preferences.fontChoice, size: 14, weight: .bold, relativeTo: .subheadline)
-                        .foregroundStyle(palette.fgPrimary)
+                    HStack(spacing: 5) {
+                        ScalkCopyleftSymbol()
+                        Text(ScalkBranding.copyleftNoticeText)
+                    }
+                    .scalkMonoFont(preferences.fontChoice, size: 14, weight: .bold, relativeTo: .subheadline)
+                    .foregroundStyle(palette.fgPrimary)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel("Copyleft 2027 william@theesfeld.net")
 
                     HStack(spacing: 6) {
                         Image(systemName: "checkmark.seal.fill")

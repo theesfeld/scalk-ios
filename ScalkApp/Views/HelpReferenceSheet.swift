@@ -382,9 +382,15 @@ public struct HelpReferenceSheet: View {
 
     private var copyleftFooter: some View {
         VStack(spacing: 3) {
-            Text("\(ScalkBranding.glyph) \(ScalkBranding.appName) · \(ScalkBranding.copyleftNotice)")
-                .font(.caption2)
-                .foregroundStyle(palette.fgMuted)
+            HStack(spacing: 4) {
+                Text("\(ScalkBranding.glyph) \(ScalkBranding.appName) ·")
+                ScalkCopyleftSymbol()
+                Text(ScalkBranding.copyleftNoticeText)
+            }
+            .font(.caption2)
+            .foregroundStyle(palette.fgMuted)
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("scalk Copyleft 2027 william@theesfeld.net")
             Text(ScalkBranding.licenseName)
                 .font(.caption2)
                 .foregroundStyle(palette.fgMuted.opacity(0.75))
