@@ -1,9 +1,9 @@
 import Foundation
 import XCTest
 
-/// Deterministic App Store screenshot capture suite for `scalk` (iPhone 6.9" & iPad 13").
+/// Deterministic App Store screenshot capture suite for `scalk` (iPhone 6.9").
 ///
-/// Drives the real compiled `ScalkApp` target through six representative scenes using
+/// Drives the real compiled `ScalkApp` target through six curated scenes using
 /// public `scalk://` deep links and real accessibility-labelled controls, saving raw
 /// simulator-resolution PNG captures to `SCALK_SCREENSHOT_DIR` (and XCTest attachments).
 final class ScalkScreenshotUITests: XCTestCase {
@@ -24,7 +24,7 @@ final class ScalkScreenshotUITests: XCTestCase {
         _ = app.wait(for: .runningForeground, timeout: 20)
         pause(2.0)
 
-        // 1. Prefix & Exact Rational Tape + Clean Keypad
+        // 1. Prefix & Exact Rational Tape + Clean Keypad (all 4 hero lines visible simultaneously)
         try openNotebook(
             app: app,
             title: "Quick Math",
@@ -33,8 +33,6 @@ final class ScalkScreenshotUITests: XCTestCase {
             / 355 113
             200 + 15%
             3' 7 3/8" + 1' 11 1/2"
-            (10kOhm || 4.7kOhm)
-            + 12 18 45
             """
         )
         capture(named: "01-prefix-tape", outputDir: outputDir)
@@ -51,7 +49,7 @@ final class ScalkScreenshotUITests: XCTestCase {
             app: app,
             title: "Calculus",
             body: """
-            diff(x^3 - 4*x, x)
+            (sym-deriv '(+ (- (expt x 3) (* 3 x)) 2) 'x)
             solve([x + y = 10, 2*x - y = 5], [x, y])
             f(x) = sin(x) * exp(-0.12 * x)
             """
@@ -61,7 +59,7 @@ final class ScalkScreenshotUITests: XCTestCase {
         }
         capture(named: "03-calculus-plot", outputDir: outputDir)
 
-        // 4. Loan Amortization Schedule & Interactive Table Card
+        // 4. Loan Amortization Schedule & Interactive Table Card (scroll up to frame headline pills + chart)
         try openNotebook(
             app: app,
             title: "Mortgage",
@@ -71,9 +69,15 @@ final class ScalkScreenshotUITests: XCTestCase {
             """
         )
         pause(0.8)
+        let topPoint = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.18))
+        let midPoint = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.52))
+        topPoint.press(forDuration: 0.05, thenDragTo: midPoint)
+        pause(0.5)
+        topPoint.press(forDuration: 0.05, thenDragTo: midPoint)
+        pause(0.6)
         capture(named: "04-amortization-table", outputDir: outputDir)
 
-        // 5. Syntax-Highlighted Scratchpad Editor + Live `; =>` Gutter
+        // 5. Syntax-Highlighted Scratchpad Editor + Live `; =>` Gutter (crisp non-wrapping lines)
         try openNotebook(
             app: app,
             title: "Engineering",
@@ -82,9 +86,9 @@ final class ScalkScreenshotUITests: XCTestCase {
             dew-point(75 degF, 55)
             wet-bulb(75 degF, 55)
 
-            ; Beam Deflection Helper
-            deflect(w, L, E, I) = (5 * w * L^4) / (384 * E * I)
-            deflect(120, 240, 29000000, 145)
+            ; Custom Function
+            area(r) = pi * r^2
+            area(6)
 
             ; Programmer Bitwise
             (0xDEAD << 16) | 0xBEEF
