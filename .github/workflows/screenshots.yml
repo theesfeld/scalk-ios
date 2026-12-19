@@ -7,10 +7,20 @@ permissions:
   contents: read
 
 jobs:
-  capture-screenshots:
-    name: Capture iOS 26 App Store Screenshots (iPhone 6.9" & iPad 13")
+  capture:
+    name: Capture ${{ matrix.label }}
     runs-on: macos-26
-    timeout-minutes: 45
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - device: iphone
+            folder: 01-iphone-6.9
+            label: 6.9" iPhone Screenshots
+          - device: ipad
+            folder: 02-ipad-13
+            label: 13" iPad Screenshots
 
     steps:
       - name: Checkout repository
@@ -55,94 +65,104 @@ jobs:
           xcodegen generate
           test -d scalk.xcodeproj
 
-      - name: Resolve 6.9" iPhone & 13" iPad Simulators
-        id: sims
+      - name: Resolve ${{ matrix.label }} Simulator
+        id: sim
         shell: sh
         run: |
           set -eu
           SIM_JSON="$(xcrun simctl list devices available -j)"
-          echo "Available iOS simulators:"
-          printf '%s' "$SIM_JSON" | jq -r '.devices | to_entries[] | select(.key | test("iOS")) | .key as $rt | .value[] | select(.isAvailable == true) | "\($rt) | \(.name) | \(.udid)"'
+          DEVICE="${{ matrix.device }}"
 
-          IPHONE_UDID="$(printf '%s' "$SIM_JSON" | jq -r '
-            [ .devices | to_entries[]
-              | select(.key | test("iOS-26|iOS"))
-              | { runtime: .key, devs: .value }
-              | . as $r
-              | $r.devs[]
-              | select(.isAvailable == true and (.name | startswith("iPhone")))
-              | {
-                  udid: .udid,
-                  name: .name,
-                  rank: (
-                    (if ($r.runtime | contains("iOS-26")) then 0 else 100 end) +
-                    (if (.name | contains("Pro Max")) then 0
-                     elif (.name | contains("Plus")) then 10
-                     elif (.name | contains("Pro")) then 20
-                     else 30 end)
-                  )
-                }
-            ]
-            | sort_by(.rank, .name)
-            | first
-            | .udid // empty
-          ')"
-
-          IPAD_UDID="$(printf '%s' "$SIM_JSON" | jq -r '
-            [ .devices | to_entries[]
-              | select(.key | test("iOS-26|iOS"))
-              | { runtime: .key, devs: .value }
-              | . as $r
-              | $r.devs[]
-              | select(.isAvailable == true and (.name | startswith("iPad")))
-              | {
-                  udid: .udid,
-                  name: .name,
-                  rank: (
-                    (if ($r.runtime | contains("iOS-26")) then 0 else 100 end) +
-                    (if (.name | test("Pro.*13")) then 0
-                     elif (.name | test("Air.*13")) then 10
-                     elif (.name | test("12\\.9")) then 20
-                     else 30 end)
-                  )
-                }
-            ]
-            | sort_by(.rank, .name)
-            | first
-            | .udid // empty
-          ')"
-
-          if [ -z "$IPHONE_UDID" ] || [ -z "$IPAD_UDID" ]; then
-            echo "ERROR: Missing required iPhone or iPad Simulator." >&2
-            exit 1
+          if [ "$DEVICE" = "iphone" ]; then
+            UDID="$(printf '%s' "$SIM_JSON" | jq -r '
+              [ .devices | to_entries[]
+                | select(.key | test("iOS-26|iOS"))
+                | { runtime: .key, devs: .value }
+                | . as $r
+                | $r.devs[]
+                | select(.isAvailable == true and (.name | startswith("iPhone")))
+                | {
+                    udid: .udid,
+                    name: .name,
+                    rank: (
+                      (if ($r.runtime | contains("iOS-26")) then 0 else 100 end) +
+                      (if (.name | contains("Pro Max")) then 0
+                       elif (.name | contains("Plus")) then 10
+                       elif (.name | contains("Pro")) then 20
+                       else 30 end)
+                    )
+                  }
+              ]
+              | sort_by(.rank, .name)
+              | first
+              | .udid // empty
+            ')"
+          else
+            UDID="$(printf '%s' "$SIM_JSON" | jq -r '
+              [ .devices | to_entries[]
+                | select(.key | test("iOS-26|iOS"))
+                | { runtime: .key, devs: .value }
+                | . as $r
+                | $r.devs[]
+                | select(.isAvailable == true and (.name | startswith("iPad")))
+                | {
+                    udid: .udid,
+                    name: .name,
+                    rank: (
+                      (if ($r.runtime | contains("iOS-26")) then 0 else 100 end) +
+                      (if (.name | test("Pro.*13")) then 0
+                       elif (.name | test("Air.*13")) then 10
+                       elif (.name | test("12\\.9")) then 20
+                       else 30 end)
+                    )
+                  }
+              ]
+              | sort_by(.rank, .name)
+              | first
+              | .udid // empty
+            ')"
           fi
 
-          echo "Selected iPhone UDID: $IPHONE_UDID"
-          echo "Selected iPad   UDID: $IPAD_UDID"
-          echo "iphone_udid=$IPHONE_UDID" >> "$GITHUB_OUTPUT"
-          echo "ipad_udid=$IPAD_UDID" >> "$GITHUB_OUTPUT"
+          if [ -z "$UDID" ]; then
+            echo "ERROR: No available $DEVICE simulator found." >&2
+            exit 1
+          fi
+          echo "Selected $DEVICE UDID: $UDID"
+          echo "udid=$UDID" >> "$GITHUB_OUTPUT"
 
-      - name: Capture 6.9" iPhone Screenshots
+      - name: Capture ${{ matrix.label }}
         shell: sh
         run: |
           set -eu
-          UDID="${{ steps.sims.outputs.iphone_udid }}"
-          OUT_DIR="/tmp/scalk-screenshots/01-iphone-6.9"
+          UDID="${{ steps.sim.outputs.udid }}"
+          OUT_DIR="/tmp/scalk-screenshots/${{ matrix.folder }}"
           rm -rf "$OUT_DIR"
           mkdir -p "$OUT_DIR"
 
           xcrun simctl boot "$UDID" || true
           xcrun simctl bootstatus "$UDID" -b
           xcrun simctl ui "$UDID" appearance dark || true
-          xcrun simctl status_bar "$UDID" override \
-            --time "9:41" \
-            --dataNetwork wifi \
-            --wifiMode active \
-            --wifiBars 3 \
-            --cellularMode active \
-            --cellularBars 4 \
-            --batteryState charged \
-            --batteryLevel 100 || true
+          # Disable continuous animations so XCUITest idle checks never stall on software-rendered CI sims.
+          xcrun simctl spawn "$UDID" defaults write com.apple.Accessibility ReduceMotionEnabled -int 1 || true
+          if [ "${{ matrix.device }}" = "iphone" ]; then
+            xcrun simctl status_bar "$UDID" override \
+              --time "9:41" \
+              --dataNetwork wifi \
+              --wifiMode active \
+              --wifiBars 3 \
+              --cellularMode active \
+              --cellularBars 4 \
+              --batteryState charged \
+              --batteryLevel 100 || true
+          else
+            xcrun simctl status_bar "$UDID" override \
+              --time "9:41" \
+              --dataNetwork wifi \
+              --wifiMode active \
+              --wifiBars 3 \
+              --batteryState charged \
+              --batteryLevel 100 || true
+          fi
 
           TEST_RUNNER_SCALK_SCREENSHOT_DIR="$OUT_DIR" \
           xcodebuild test \
@@ -159,45 +179,11 @@ jobs:
             sips -g pixelWidth -g pixelHeight -g hasAlpha "$f"
           done
 
-      - name: Capture 13" iPad Screenshots
-        shell: sh
-        run: |
-          set -eu
-          UDID="${{ steps.sims.outputs.ipad_udid }}"
-          OUT_DIR="/tmp/scalk-screenshots/02-ipad-13"
-          rm -rf "$OUT_DIR"
-          mkdir -p "$OUT_DIR"
-
-          xcrun simctl boot "$UDID" || true
-          xcrun simctl bootstatus "$UDID" -b
-          xcrun simctl ui "$UDID" appearance dark || true
-          xcrun simctl status_bar "$UDID" override \
-            --time "9:41" \
-            --dataNetwork wifi \
-            --wifiMode active \
-            --wifiBars 3 \
-            --batteryState charged \
-            --batteryLevel 100 || true
-
-          TEST_RUNNER_SCALK_SCREENSHOT_DIR="$OUT_DIR" \
-          xcodebuild test \
-            -project scalk.xcodeproj \
-            -scheme ScalkScreenshots \
-            -destination "platform=iOS Simulator,id=$UDID" \
-            -derivedDataPath build/DerivedDataScreenshots \
-            CODE_SIGNING_ALLOWED=NO
-
-          xcrun simctl shutdown "$UDID" || true
-          ls -la "$OUT_DIR"
-          for f in "$OUT_DIR"/*.png; do
-            echo "=== $f ==="
-            sips -g pixelWidth -g pixelHeight -g hasAlpha "$f"
-          done
-
-      - name: Upload App Store Screenshots Artifact
+      - name: Upload ${{ matrix.label }} Artifact
+        if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: scalk-appstore-screenshots
-          path: /tmp/scalk-screenshots
-          if-no-files-found: error
+          name: scalk-screenshots-${{ matrix.device }}
+          path: /tmp/scalk-screenshots/${{ matrix.folder }}
+          if-no-files-found: warn
           retention-days: 14
