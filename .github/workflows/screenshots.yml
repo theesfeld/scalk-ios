@@ -114,6 +114,7 @@ jobs:
           xcodebuild test \
             -project scalk.xcodeproj \
             -scheme ScalkScreenshots \
+            -only-testing:ScalkScreenshotUITests/ScalkScreenshotUITests/testCaptureAppStoreScreenshots \
             -destination "platform=iOS Simulator,id=$UDID" \
             -derivedDataPath build/DerivedDataScreenshots \
             CODE_SIGNING_ALLOWED=NO
@@ -215,7 +216,7 @@ jobs:
           echo "Selected iPad UDID: $UDID"
           echo "udid=$UDID" >> "$GITHUB_OUTPUT"
 
-      - name: Build & Capture 13" iPad Screenshots via simctl
+      - name: Capture 13" iPad Screenshots
         shell: sh
         run: |
           set -eu
@@ -223,17 +224,6 @@ jobs:
           OUT_DIR="/tmp/scalk-screenshots/02-ipad-13"
           rm -rf "$OUT_DIR"
           mkdir -p "$OUT_DIR"
-
-          xcodebuild build \
-            -project scalk.xcodeproj \
-            -scheme ScalkApp \
-            -configuration Debug \
-            -destination "platform=iOS Simulator,id=$UDID" \
-            -derivedDataPath build/DerivedDataIPad \
-            CODE_SIGNING_ALLOWED=NO
-
-          APP_PATH="build/DerivedDataIPad/Build/Products/Debug-iphonesimulator/scalk.app"
-          test -d "$APP_PATH"
 
           xcrun simctl boot "$UDID" || true
           xcrun simctl bootstatus "$UDID" -b
@@ -246,28 +236,14 @@ jobs:
             --batteryState charged \
             --batteryLevel 100 || true
 
-          xcrun simctl install "$UDID" "$APP_PATH"
-          xcrun simctl launch "$UDID" com.theesfeld.scalk
-          sleep 4
-
-          b64url() {
-            printf '%s' "$1" | openssl base64 -A | tr '+/' '-_' | tr -d '='
-          }
-
-          snap() {
-            name="$1"
-            title="$2"
-            body="$3"
-            code="$(b64url "$body")"
-            xcrun simctl openurl "$UDID" "scalk://import?title=${title}&code=${code}"
-            sleep 3.5
-            xcrun simctl io "$UDID" screenshot --type=png "$OUT_DIR/${name}.png"
-          }
-
-          snap "01-prefix-tape" "Quick%20Math" "$(printf '* 5 6\n/ 355 113\n200 + 15%%\n3'\'' 7 3/8" + 1'\'' 11 1/2"\n(10kOhm || 4.7kOhm)')"
-          snap "02-symbolic-cas" "Calculus" "$(printf '(sym-deriv '\''(+ (- (expt x 3) (* 3 x)) 2) '\''x)\nsolve([x + y = 10, 2*x - y = 5], [x, y])\nf(x) = sin(x) * exp(-0.12 * x)')"
-          snap "03-amortization-table" "Mortgage" "$(printf '; 30-Year Fixed Mortgage + $250/mo Extra\namort(350000, 6.5%%, 360, 250)')"
-          snap "04-engineering-bitwise" "Engineering" "$(printf '; HVAC Psychrometrics\ndew-point(75 degF, 55)\nwet-bulb(75 degF, 55)\n; Custom Function\narea(r) = pi * r^2\narea(6)\n; Programmer Bitwise\n(0xDEAD << 16) | 0xBEEF\npopcnt(0xDEADBEEF)')"
+          TEST_RUNNER_SCALK_SCREENSHOT_DIR="$OUT_DIR" \
+          xcodebuild test \
+            -project scalk.xcodeproj \
+            -scheme ScalkScreenshots \
+            -only-testing:ScalkScreenshotUITests/ScalkScreenshotUITests/testCaptureIPadScreenshots \
+            -destination "platform=iOS Simulator,id=$UDID" \
+            -derivedDataPath build/DerivedDataIPad \
+            CODE_SIGNING_ALLOWED=NO
 
           xcrun simctl shutdown "$UDID" || true
           ls -la "$OUT_DIR"

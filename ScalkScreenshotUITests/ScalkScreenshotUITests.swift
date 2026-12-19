@@ -1,23 +1,16 @@
 import Foundation
 import XCTest
 
-/// Deterministic App Store screenshot capture suite for `scalk` (iPhone 6.9").
+/// Deterministic App Store screenshot capture suite for `scalk` (iPhone 6.9" & iPad 13").
 ///
-/// Drives the real compiled `ScalkApp` target through six curated scenes using
-/// public `scalk://` deep links and real accessibility-labelled controls, saving raw
-/// simulator-resolution PNG captures to `SCALK_SCREENSHOT_DIR` (and XCTest attachments).
+/// Drives the real compiled `ScalkApp` target through curated scenes using public `scalk://`
+/// deep links and real accessibility-labelled controls, saving raw simulator-resolution PNG
+/// captures to `SCALK_SCREENSHOT_DIR` (and XCTest attachments).
 final class ScalkScreenshotUITests: XCTestCase {
     @MainActor
     func testCaptureAppStoreScreenshots() throws {
         continueAfterFailure = true
-
-        var outputDir: URL?
-        if let dirPath = ProcessInfo.processInfo.environment["SCALK_SCREENSHOT_DIR"],
-           !dirPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let url = URL(fileURLWithPath: dirPath, isDirectory: true)
-            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-            outputDir = url
-        }
+        let outputDir = try resolvedOutputDirectory()
 
         let app = XCUIApplication()
         app.launch()
@@ -44,18 +37,21 @@ final class ScalkScreenshotUITests: XCTestCase {
             dismissSheet(app: app)
         }
 
-        // 3. Symbolic CAS + Live Interactive Function Plot
+        // 3. Symbolic CAS + Live Interactive Function Plot (scroll down to frame the live plot card)
         try openNotebook(
             app: app,
             title: "Calculus",
             body: """
             (sym-deriv '(+ (- (expt x 3) (* 3 x)) 2) 'x)
-            solve([x + y = 10, 2*x - y = 5], [x, y])
             f(x) = sin(x) * exp(-0.12 * x)
             """
         )
         if tapIfExists(app: app, label: "Plot Function", timeout: 6) {
             pause(1.5)
+            let lowerTape = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.42))
+            let upperTape = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.14))
+            lowerTape.press(forDuration: 0.05, thenDragTo: upperTape)
+            pause(0.8)
         }
         capture(named: "03-calculus-plot", outputDir: outputDir)
 
@@ -77,21 +73,24 @@ final class ScalkScreenshotUITests: XCTestCase {
         pause(0.6)
         capture(named: "04-amortization-table", outputDir: outputDir)
 
-        // 5. Syntax-Highlighted Scratchpad Editor + Live `; =>` Gutter (crisp non-wrapping lines)
+        // 5. Syntax-Highlighted Scratchpad Editor + Live `; =>` Gutter (spaced cleanly with zero overlap)
         try openNotebook(
             app: app,
             title: "Engineering",
             body: """
             ; HVAC Psychrometrics
             dew-point(75 degF, 55)
+
             wet-bulb(75 degF, 55)
 
             ; Custom Function
             area(r) = pi * r^2
+
             area(6)
 
             ; Programmer Bitwise
             (0xDEAD << 16) | 0xBEEF
+
             popcnt(0xDEADBEEF)
             """
         )
@@ -114,7 +113,85 @@ final class ScalkScreenshotUITests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testCaptureIPadScreenshots() throws {
+        continueAfterFailure = true
+        let outputDir = try resolvedOutputDirectory()
+
+        let app = XCUIApplication()
+        app.launch()
+        _ = app.wait(for: .runningForeground, timeout: 25)
+        pause(2.5)
+
+        // 1. iPad Adaptive Split Layout — Prefix & Exact Rational Tape + Floating Scientific Deck
+        try openNotebook(
+            app: app,
+            title: "Quick Math",
+            body: """
+            * 5 6
+            / 355 113
+            200 + 15%
+            3' 7 3/8" + 1' 11 1/2"
+            (10kOhm || 4.7kOhm)
+            """
+        )
+        capture(named: "01-prefix-tape", outputDir: outputDir)
+
+        // 2. iPad Symbolic CAS + Simultaneous Systems + Plottable Function
+        try openNotebook(
+            app: app,
+            title: "Calculus",
+            body: """
+            (sym-deriv '(+ (- (expt x 3) (* 3 x)) 2) 'x)
+            solve([x + y = 10, 2*x - y = 5], [x, y])
+            f(x) = sin(x) * exp(-0.12 * x)
+            """
+        )
+        capture(named: "02-symbolic-cas", outputDir: outputDir)
+
+        // 3. iPad Loan Amortization Schedule (full headline pills + payoff schedule)
+        try openNotebook(
+            app: app,
+            title: "Mortgage",
+            body: """
+            ; 30-Year Fixed Mortgage + $250/mo Extra
+            amort(350000, 6.5%, 360, 250)
+            """
+        )
+        pause(0.8)
+        capture(named: "03-amortization-table", outputDir: outputDir)
+
+        // 4. iPad Engineering, HVAC Psychrometrics & Bitwise
+        try openNotebook(
+            app: app,
+            title: "Engineering",
+            body: """
+            ; HVAC Psychrometrics
+            dew-point(75 degF, 55)
+            wet-bulb(75 degF, 55)
+            ; Custom Function
+            area(r) = pi * r^2
+            area(6)
+            ; Programmer Bitwise
+            (0xDEAD << 16) | 0xBEEF
+            popcnt(0xDEADBEEF)
+            """
+        )
+        capture(named: "04-engineering-bitwise", outputDir: outputDir)
+    }
+
     // MARK: - Helpers
+
+    @MainActor
+    private func resolvedOutputDirectory() throws -> URL? {
+        guard let dirPath = ProcessInfo.processInfo.environment["SCALK_SCREENSHOT_DIR"],
+              !dirPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+        let url = URL(fileURLWithPath: dirPath, isDirectory: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
 
     @MainActor
     private func openNotebook(app: XCUIApplication, title: String, body: String) throws {
@@ -132,7 +209,7 @@ final class ScalkScreenshotUITests: XCTestCase {
         }
         app.open(url)
         // Wait for the 1.6s "Imported ..." status banner to auto-dismiss cleanly.
-        pause(2.5)
+        pause(2.6)
     }
 
     @MainActor

@@ -340,16 +340,18 @@ public struct ScalkRootView: View {
                 .padding(.top, 6)
                 .padding(.bottom, 4)
                 .background {
-                    keypadAmbientBackdrop
-                        .clipShape(deckShape)
+                    deckShape
+                        .fill(palette.bgSurface.opacity(palette.isDark ? 0.68 : 0.84))
+                        .overlay { keypadAmbientBackdrop.clipShape(deckShape) }
                 }
-                .scalkGlassSurface(
-                    palette: palette,
-                    in: deckShape,
-                    tint: palette.isDark
-                        ? palette.bgSurface.opacity(0.28)
-                        : palette.bgSurface.opacity(0.42)
-                )
+                .overlay {
+                    deckShape
+                        .strokeBorder(
+                            palette.isHighContrast ? palette.borderStrong : palette.borderSubtle,
+                            lineWidth: palette.isHighContrast ? 1.25 : 0.75
+                        )
+                        .allowsHitTesting(false)
+                }
                 .shadow(
                     color: palette.isHighContrast ? Color.clear : Color.black.opacity(palette.isDark ? 0.26 : 0.08),
                     radius: 18,
@@ -415,16 +417,18 @@ public struct ScalkRootView: View {
                     .padding(.top, 8)
                     .padding(.bottom, 6)
                     .background {
-                        keypadAmbientBackdrop
-                            .clipShape(deckShape)
+                        deckShape
+                            .fill(palette.bgSurface.opacity(palette.isDark ? 0.68 : 0.84))
+                            .overlay { keypadAmbientBackdrop.clipShape(deckShape) }
                     }
-                    .scalkGlassSurface(
-                        palette: palette,
-                        in: deckShape,
-                        tint: palette.isDark
-                            ? palette.bgSurface.opacity(0.28)
-                            : palette.bgSurface.opacity(0.42)
-                    )
+                    .overlay {
+                        deckShape
+                            .strokeBorder(
+                                palette.isHighContrast ? palette.borderStrong : palette.borderSubtle,
+                                lineWidth: palette.isHighContrast ? 1.25 : 0.75
+                            )
+                            .allowsHitTesting(false)
+                    }
                     .shadow(
                         color: palette.isHighContrast ? Color.clear : Color.black.opacity(palette.isDark ? 0.28 : 0.08),
                         radius: 22,
