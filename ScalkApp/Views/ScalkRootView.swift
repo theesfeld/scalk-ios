@@ -347,7 +347,7 @@ public struct ScalkRootView: View {
                 .overlay {
                     deckShape
                         .strokeBorder(
-                            palette.isHighContrast ? palette.borderStrong : palette.borderSubtle,
+                            palette.isHighContrast ? palette.borderControl : palette.borderSubtle,
                             lineWidth: palette.isHighContrast ? 1.25 : 0.75
                         )
                         .allowsHitTesting(false)
@@ -424,7 +424,7 @@ public struct ScalkRootView: View {
                     .overlay {
                         deckShape
                             .strokeBorder(
-                                palette.isHighContrast ? palette.borderStrong : palette.borderSubtle,
+                                palette.isHighContrast ? palette.borderControl : palette.borderSubtle,
                                 lineWidth: palette.isHighContrast ? 1.25 : 0.75
                             )
                             .allowsHitTesting(false)
