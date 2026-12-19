@@ -11,11 +11,29 @@ public struct ScalkAppShortcuts: AppShortcutsProvider {
             intent: OpenScalkIntent(),
             phrases: [
                 "Open \(.applicationName)",
-                "Calculate with \(.applicationName)",
                 "Launch \(.applicationName) scratchpad"
             ],
             shortTitle: "Open scalk",
             systemImageName: "function"
+        )
+        AppShortcut(
+            intent: EvaluateScalkIntent(),
+            phrases: [
+                "Calculate with \(.applicationName)",
+                "Evaluate in \(.applicationName)",
+                "Compute with \(.applicationName)"
+            ],
+            shortTitle: "Calculate",
+            systemImageName: "equal.circle"
+        )
+        AppShortcut(
+            intent: ConvertUnitsIntent(),
+            phrases: [
+                "Convert units with \(.applicationName)",
+                "Unit conversion in \(.applicationName)"
+            ],
+            shortTitle: "Convert Units",
+            systemImageName: "arrow.left.arrow.right"
         )
     }
 }
@@ -27,6 +45,42 @@ private struct ScalkHandoffSnapshot: Equatable, Sendable {
     let inputText: String
 }
 
+/// Isolated zero-layout observer that watches `store.inputText` and `store.bufferText` on behalf of
+/// `ScalkSceneView` and debounces `@SceneStorage` + Handoff snapshots (450ms) so per-keystroke typing
+/// never invalidates the root scene body or cascades re-renders across the tape and keypad.
+private struct SceneInputPersistenceObserver: View {
+    let store: ScalkSessionStore
+    let onDebouncedFlush: @MainActor () -> Void
+
+    @State private var debounceTask: Task<Void, Never>?
+
+    var body: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .onChange(of: store.inputText) { _, _ in
+                scheduleDebouncedFlush()
+            }
+            .onChange(of: store.bufferText) { _, _ in
+                scheduleDebouncedFlush()
+            }
+            .onDisappear {
+                debounceTask?.cancel()
+                debounceTask = nil
+            }
+    }
+
+    private func scheduleDebouncedFlush() {
+        debounceTask?.cancel()
+        debounceTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(450))
+            guard !Task.isCancelled else { return }
+            onDebouncedFlush()
+        }
+    }
+}
+
 /// Per-scene container providing true iPadOS multi-window isolation, `@SceneStorage` restoration,
 /// lifecycle persistence flushing, Handoff (`NSUserActivity`), and `scalk://` + `file://` URL handling.
 private struct ScalkSceneView: View {
@@ -34,6 +88,7 @@ private struct ScalkSceneView: View {
     let haptics: HapticsEngine
 
     @State private var store: ScalkSessionStore
+    @State private var debouncedHandoffSnapshot: ScalkHandoffSnapshot
     @State private var didRestoreSceneState = false
 
     @Environment(\.scenePhase) private var scenePhase
@@ -45,15 +100,15 @@ private struct ScalkSceneView: View {
     init(preferences: AppPreferences, haptics: HapticsEngine) {
         self._preferences = Bindable(wrappedValue: preferences)
         self.haptics = haptics
-        self._store = State(initialValue: ScalkSessionStore(preferences: preferences))
-    }
-
-    private var handoffSnapshot: ScalkHandoffSnapshot {
-        ScalkHandoffSnapshot(
-            notebookID: store.activeNotebookID,
-            title: store.activeNotebook.title,
-            bufferText: store.bufferText,
-            inputText: store.inputText
+        let sessionStore = ScalkSessionStore(preferences: preferences)
+        self._store = State(initialValue: sessionStore)
+        self._debouncedHandoffSnapshot = State(
+            initialValue: ScalkHandoffSnapshot(
+                notebookID: sessionStore.activeNotebookID,
+                title: sessionStore.activeNotebook.title,
+                bufferText: sessionStore.bufferText,
+                inputText: sessionStore.inputText
+            )
         )
     }
 
@@ -63,14 +118,17 @@ private struct ScalkSceneView: View {
             preferences: preferences,
             haptics: haptics
         )
+        .background {
+            SceneInputPersistenceObserver(store: store) {
+                flushSceneStorageAndHandoff()
+            }
+        }
         .onAppear {
             restoreSceneStateIfNeeded()
         }
         .onChange(of: store.activeNotebookID) { _, newValue in
             storedNotebookID = newValue.uuidString
-        }
-        .onChange(of: store.inputText) { _, newValue in
-            storedInputText = newValue
+            refreshHandoffSnapshot()
         }
         .onChange(of: store.isScratchpadMode) { _, newValue in
             storedIsScratchpadMode = newValue
@@ -80,9 +138,11 @@ private struct ScalkSceneView: View {
             case .active:
                 store.handleSceneBecameActive(preferences: preferences)
             case .inactive:
+                flushSceneStorageAndHandoff()
                 store.flushPersistence()
                 store.flushLiveActivityIfActive()
             case .background:
+                flushSceneStorageAndHandoff()
                 store.flushPersistence()
                 store.handleSceneDidEnterBackground(preferences: preferences)
             @unknown default:
@@ -91,19 +151,40 @@ private struct ScalkSceneView: View {
         }
         .userActivity(
             ScalkAppConstants.handoffActivityType,
-            element: handoffSnapshot
+            element: debouncedHandoffSnapshot
         ) { _, activity in
             store.populateUserActivity(activity)
         }
         .onContinueUserActivity(ScalkAppConstants.handoffActivityType) { activity in
             store.restoreFromUserActivity(activity)
-            storedNotebookID = store.activeNotebookID.uuidString
-            storedInputText = store.inputText
+            flushSceneStorageAndHandoff()
         }
         .onOpenURL { url in
             store.handleDeepLink(url)
-            storedNotebookID = store.activeNotebookID.uuidString
+            flushSceneStorageAndHandoff()
+        }
+    }
+
+    private func flushSceneStorageAndHandoff() {
+        let nextNotebookID = store.activeNotebookID.uuidString
+        if storedNotebookID != nextNotebookID {
+            storedNotebookID = nextNotebookID
+        }
+        if storedInputText != store.inputText {
             storedInputText = store.inputText
+        }
+        refreshHandoffSnapshot()
+    }
+
+    private func refreshHandoffSnapshot() {
+        let next = ScalkHandoffSnapshot(
+            notebookID: store.activeNotebookID,
+            title: store.activeNotebook.title,
+            bufferText: store.bufferText,
+            inputText: store.inputText
+        )
+        if debouncedHandoffSnapshot != next {
+            debouncedHandoffSnapshot = next
         }
     }
 
@@ -121,7 +202,7 @@ private struct ScalkSceneView: View {
             store.inputText = storedInputText
         }
         store.isScratchpadMode = storedIsScratchpadMode
-        storedNotebookID = store.activeNotebookID.uuidString
+        flushSceneStorageAndHandoff()
     }
 }
 

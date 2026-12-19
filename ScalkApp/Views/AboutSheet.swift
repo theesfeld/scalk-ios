@@ -29,25 +29,19 @@ public struct AboutSheet: View {
         let author: String
     }
 
-    private static let fontCredits: [FontCredit] = [
+    private static let bundledFontCredits: [FontCredit] = [
         FontCredit(
             id: "intel-one-mono",
             name: "Intel One Mono",
             license: "SIL OFL 1.1",
             author: "Intel Corporation & Frere-Jones Type"
         ),
-        FontCredit(
-            id: "ibm-plex-mono",
-            name: "IBM Plex Mono",
-            license: "SIL OFL 1.1",
-            author: "IBM Corp."
-        ),
-        FontCredit(
-            id: "jetbrains-mono",
-            name: "JetBrains Mono",
-            license: "SIL OFL 1.1",
-            author: "JetBrains s.r.o."
-        ),
+    ]
+
+    private static let systemFontNames: [String] = [
+        "SF Mono",
+        "Menlo",
+        "Courier New",
     ]
 
     public init(
@@ -274,12 +268,12 @@ public struct AboutSheet: View {
                         .padding(.top, 1)
 
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("Zero tracking · Zero analytics · Zero accounts · 100% offline math engine")
+                        Text("Zero tracking · Zero analytics · Zero accounts · Offline-first math engine")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(palette.fgPrimary)
                             .fixedSize(horizontal: false, vertical: true)
 
-                        Text("All arithmetic, symbolic CAS, unit conversions, and notebooks stay strictly on your device unless you explicitly link an iCloud Drive folder or export a file.")
+                        Text("All arithmetic, symbolic CAS, unit conversions, and notebooks stay strictly on your device unless you explicitly link an iCloud Drive folder, export/share a file, or opt into anonymous, cookie-less live ECB currency FX rates (off by default, fetched from api.frankfurter.app with zero identifiers).")
                             .font(.caption2)
                             .foregroundStyle(palette.fgMuted)
                             .fixedSize(horizontal: false, vertical: true)
@@ -289,11 +283,11 @@ public struct AboutSheet: View {
                 Divider().overlay(palette.borderSubtle.opacity(0.75))
 
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Bundled Open-Source Monospace Fonts")
+                    Text("Bundled Open-Source Font")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(palette.fgPrimary)
 
-                    ForEach(Self.fontCredits) { font in
+                    ForEach(Self.bundledFontCredits) { font in
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(font.name)
@@ -315,6 +309,12 @@ public struct AboutSheet: View {
                                 )
                         }
                     }
+
+                    Text("Apple System Fonts: \(Self.systemFontNames.joined(separator: " · "))")
+                        .font(.caption2)
+                        .foregroundStyle(palette.fgMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.top, 2)
                 }
             }
             .padding(14)

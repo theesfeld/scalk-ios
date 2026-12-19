@@ -2,10 +2,11 @@ use std::ffi::{CStr, CString};
 
 use scalk_core::engine::eval::Engine;
 use scalk_core::ffi::{
-    scalk_analyze_fn_json, scalk_catalog_json, scalk_engine_configure, scalk_engine_free,
-    scalk_engine_new, scalk_engine_reset, scalk_eval_buffer_json, scalk_eval_json,
-    scalk_eval_preview_json, scalk_export_csv, scalk_export_markdown, scalk_export_session_json,
-    scalk_list_user_bindings_json, scalk_sample_fn_f64, scalk_string_free, scalk_toggle_comment,
+    scalk_analyze_fn_json, scalk_analyze_fn_opts_json, scalk_catalog_json, scalk_engine_configure,
+    scalk_engine_free, scalk_engine_new, scalk_engine_reset, scalk_eval_buffer_json,
+    scalk_eval_json, scalk_eval_preview_json, scalk_export_csv, scalk_export_markdown,
+    scalk_export_session_json, scalk_list_user_bindings_json, scalk_reset_fx_rates,
+    scalk_sample_fn_f64, scalk_set_fx_rates_json, scalk_string_free, scalk_toggle_comment,
 };
 use serde_json::Value;
 
@@ -135,6 +136,54 @@ impl TestEngine {
         unsafe { scalk_string_free(raw) };
         serde_json::from_str(&s)
             .unwrap_or_else(|e| panic!("invalid JSON from analyze_fn({expr}): {e}: {s}"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn analyze_fn_opts(
+        &self,
+        expr: &str,
+        var_name: &str,
+        x_min: f64,
+        x_max: f64,
+        sample_count: usize,
+        include_integral: bool,
+        include_deriv: bool,
+    ) -> Value {
+        let c_expr = CString::new(expr).unwrap();
+        let c_var = CString::new(var_name).unwrap();
+        // SAFETY: `self.0`, `c_expr`, and `c_var` are valid for this call; returned string freed below.
+        let raw = unsafe {
+            scalk_analyze_fn_opts_json(
+                self.0,
+                c_expr.as_ptr(),
+                c_var.as_ptr(),
+                x_min,
+                x_max,
+                sample_count,
+                include_integral,
+                include_deriv,
+            )
+        };
+        assert!(!raw.is_null());
+        // SAFETY: `raw` is a valid NUL-terminated UTF-8 string returned by `scalk_analyze_fn_opts_json`.
+        let s = unsafe { CStr::from_ptr(raw) }.to_str().unwrap().to_string();
+        // SAFETY: freed once.
+        unsafe { scalk_string_free(raw) };
+        serde_json::from_str(&s)
+            .unwrap_or_else(|e| panic!("invalid JSON from analyze_fn_opts({expr}): {e}: {s}"))
+    }
+
+    fn set_fx_rates(&self, json: &str) -> bool {
+        let c_json = CString::new(json).unwrap();
+        // SAFETY: `self.0` and `c_json` are valid for this FFI call.
+        unsafe { scalk_set_fx_rates_json(self.0, c_json.as_ptr()) }
+    }
+
+    fn reset_fx_rates(&self) {
+        // SAFETY: `self.0` is a live engine allocated by `scalk_engine_new`.
+        unsafe {
+            scalk_reset_fx_rates(self.0);
+        }
     }
 
     fn eval_buffer(&self, buf: &str) -> Value {
@@ -1193,4 +1242,496 @@ fn v3_ffi_analyze_fn_json() {
         assert_eq!(pv["ok"], Value::Bool(false));
         scalk_string_free(p);
     }
+}
+
+#[test]
+fn v4_cached_prelude_and_opt_in_plot_analysis_ffi() {
+    // 1. Process-cached prelude makes repeated Engine::new() O(1) with isolated sessions
+    for _ in 0..50 {
+        let mut e = Engine::new();
+        assert_eq!(e.env_frame_count(), 3);
+        let v = e.eval_live("(simplify '(+ x x))").unwrap();
+        assert_eq!(v.format_full(e.format_opts()).primary, "(* 2 x)");
+    }
+    let e1 = TestEngine::new();
+    let e2 = TestEngine::new();
+    e1.eval_ok_primary("foo_iso = 123");
+    assert_eq!(e1.eval_ok_primary("foo_iso"), "123");
+    assert_eq!(e2.eval("foo_iso")["ok"], Value::Bool(false));
+
+    // 2. Opt-in `scalk_analyze_fn_opts_json` skips integral / derivative work cleanly
+    let eng = TestEngine::new();
+    let bare = eng.analyze_fn_opts("x^2 - 4", "x", -5.0, 5.0, 60, false, false);
+    assert_eq!(bare["ok"], Value::Bool(true));
+    assert_eq!(bare["roots"].as_array().unwrap().len(), 2);
+    assert_eq!(bare["extrema"].as_array().unwrap().len(), 1);
+    assert!((bare["y_intercept"].as_f64().unwrap() + 4.0).abs() < 1e-9);
+    assert!(bare["integral"].is_null(), "integral should be null when disabled: {bare}");
+    assert!(
+        bare["deriv_samples"].as_array().unwrap().is_empty(),
+        "deriv_samples should be empty when disabled: {bare}"
+    );
+
+    let int_only = eng.analyze_fn_opts("x^2 - 4", "x", -5.0, 5.0, 60, true, false);
+    assert!((int_only["integral"].as_f64().unwrap() - 130.0 / 3.0).abs() < 1e-5);
+    assert_eq!(int_only["deriv_samples"].as_array().unwrap().len(), 0);
+
+    let deriv_only = eng.analyze_fn_opts("x^2 - 4", "x", -5.0, 5.0, 60, false, true);
+    assert!(deriv_only["integral"].is_null());
+    assert_eq!(deriv_only["deriv_samples"].as_array().unwrap().len(), 60);
+
+    // Null pointer safety on `scalk_analyze_fn_opts_json`
+    // SAFETY: null pointers are explicitly guarded.
+    unsafe {
+        let p = scalk_analyze_fn_opts_json(
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null(),
+            0.0,
+            1.0,
+            10,
+            false,
+            false,
+        );
+        assert!(!p.is_null());
+        let pv: Value = serde_json::from_str(CStr::from_ptr(p).to_str().unwrap()).unwrap();
+        assert_eq!(pv["ok"], Value::Bool(false));
+        scalk_string_free(p);
+    }
+}
+
+#[test]
+fn v4_percentage_and_relative_tolerance_arithmetic() {
+    let eng = TestEngine::new();
+    assert_eq!(eng.eval_ok_primary("200 + 15%"), "230");
+    assert_eq!(eng.eval_ok_primary("200 - 20%"), "160");
+    assert_eq!(eng.eval_ok_primary("15% of 80"), "12");
+    assert_eq!(eng.eval_ok_primary("(10 + 5)% of 200"), "30");
+    assert_eq!(eng.eval_ok_primary("15%"), "0.15");
+    // Modulo preserved cleanly!
+    assert_eq!(eng.eval_ok_primary("10 % 3"), "1");
+    assert_eq!(eng.eval_ok_primary("10%3"), "1");
+
+    // Relative tolerance with `+-` and `±` on quantities & scalars
+    let r1 = eng.eval("4.7kOhm +- 5%");
+    assert_eq!(r1["ok"], Value::Bool(true));
+    assert_eq!(r1["primary"], "4.7 ± 0.235 kΩ");
+    assert_eq!(r1["secondary"], "±5%");
+
+    let r2 = eng.eval("4.7kOhm ± 5%");
+    assert_eq!(r2["ok"], Value::Bool(true));
+    assert_eq!(r2["primary"], "4.7 ± 0.235 kΩ");
+    assert_eq!(r2["secondary"], "±5%");
+
+    // Percentage change & symmetric difference
+    assert_eq!(eng.eval_ok_primary("pct-change(120, 150)"), "25%");
+    assert_eq!(eng.eval_ok_primary("pct-change(200, 150)"), "-25%");
+    assert_eq!(eng.eval_ok_primary("pct-diff(100, 150)"), "40%");
+    // Currency percentage addition
+    assert_eq!(eng.eval_ok_primary("100 USD + 15%"), "115 USD");
+}
+
+#[test]
+fn v4_simultaneous_systems_of_equations() {
+    let eng = TestEngine::new();
+
+    // Exact linear 2x2 systems
+    assert_eq!(eng.eval_ok_primary("solve([x + y = 10, 2*x - y = 5], [x, y])"), "[5 5]");
+    assert_eq!(eng.eval_ok_primary("solve([3*x + 2*y = 5, x - y = 1], [x, y])"), "[7/5 2/5]");
+    // Exact linear 3x3 system
+    assert_eq!(
+        eng.eval_ok_primary("solve([x + y + z = 6, 2*x - y + z = 3, x + 2*y - z = 2], [x, y, z])"),
+        "[1 2 3]"
+    );
+
+    // Nonlinear 2x2 system: circle & line -> (4, 3) or (-3, -4)
+    let nl = eng.eval_ok_primary("solve([x^2 + y^2 = 25, x - y = 1], [x, y])");
+    assert!(
+        nl == "[4.0 3.0]" || nl == "[-3.0 -4.0]",
+        "expected [4.0 3.0] or [-3.0 -4.0], got {nl}"
+    );
+
+    // Nonlinear system with explicit negative initial guess -> [-3.0 -4.0]
+    assert_eq!(
+        eng.eval_ok_primary("solve([x^2 + y^2 = 25, x - y = 1], [x, y], [-2, -3])"),
+        "[-3.0 -4.0]"
+    );
+
+    // 1-var solve and matrix `(solve A b)` remain 100% intact
+    assert_eq!(eng.eval_ok_primary("solve(2*x + 5 = 13, x)"), "4");
+    assert_eq!(eng.eval_ok_primary("(solve [[2 1] [1 3]] [5 10])"), "[1 3]");
+}
+
+#[test]
+fn v4_bitwise_infix_and_fixed_width_casts() {
+    let eng = TestEngine::new();
+
+    // C-style bitwise infix operators (spaced and compact)
+    assert_eq!(eng.eval_ok_primary("1 << 4"), "16");
+    assert_eq!(eng.eval_ok_primary("1<<4"), "16");
+    assert_eq!(eng.eval_ok_primary("32 >> 2"), "8");
+    assert_eq!(eng.eval_ok_primary("0xFF & 0x0F"), "15");
+    assert_eq!(eng.eval_ok_primary("0xFF&0x0F"), "15");
+    assert_eq!(eng.eval_ok_primary("0xF0 | 0x0F"), "255");
+    assert_eq!(eng.eval_ok_primary("0xF0|0x0F"), "255");
+    assert_eq!(eng.eval_ok_primary("0xFF xor 0x0F"), "240");
+    assert_eq!(eng.eval_ok_primary("(xor 0xFF 0x0F)"), "240");
+    assert_eq!(eng.eval_ok_primary("~0"), "-1");
+    assert_eq!(eng.eval_ok_primary("~0x0F & 0xFF"), "240");
+    assert_eq!(eng.eval_ok_primary("~(1 << 3) & 0xFF"), "247");
+    // Precedence: `+` > `<<` > `&` > `xor` > `|`
+    assert_eq!(eng.eval_ok_primary("1 << 2 + 1"), "8");
+    assert_eq!(eng.eval_ok_primary("0xFF & 1 << 4"), "16");
+
+    // Fixed-width wrapping & sign-extending casts
+    assert_eq!(eng.eval_ok_primary("u8(256)"), "0");
+    assert_eq!(eng.eval_ok_primary("u8(-1)"), "255");
+    assert_eq!(eng.eval_ok_primary("i8(255)"), "-1");
+    assert_eq!(eng.eval_ok_primary("i8(128)"), "-128");
+    assert_eq!(eng.eval_ok_primary("u16(-1)"), "65535");
+    assert_eq!(eng.eval_ok_primary("i16(32768)"), "-32768");
+    assert_eq!(eng.eval_ok_primary("u32(-1)"), "4294967295");
+    assert_eq!(eng.eval_ok_primary("i32(0x80000000)"), "-2147483648");
+    assert_eq!(eng.eval_ok_primary("u64(-1)"), "18446744073709551615");
+    assert_eq!(eng.eval_ok_primary("i64(-1)"), "-1");
+
+    // Byte swap, popcnt, clz
+    assert_eq!(eng.eval_ok_primary("bswap(0x1234, 16)"), "13330"); // 0x3412
+    assert_eq!(eng.eval_ok_primary("bswap(0x12345678)"), "2018915346"); // 0x78563412
+    assert_eq!(eng.eval_ok_primary("bswap(0x0102030405060708, 64)"), "578437695752307201");
+    assert_eq!(eng.eval_ok_primary("popcnt(0xFF)"), "8");
+    assert_eq!(eng.eval_ok_primary("clz(1)"), "63");
+    assert_eq!(eng.eval_ok_primary("clz(1, 8)"), "7");
+}
+
+#[test]
+fn v4_mixed_fractions_and_feet_inches_construction_math() {
+    let eng = TestEngine::new();
+
+    // Mixed fractions & improper rational tertiary chip
+    let m = eng.eval("2 1/2");
+    assert_eq!(m["ok"], Value::Bool(true));
+    assert_eq!(m["primary"], "5/2");
+    assert_eq!(m["secondary"], "= 2.5");
+    assert_eq!(m["tertiary"], "2 1/2");
+
+    let neg_m = eng.eval("-7/3");
+    assert_eq!(neg_m["tertiary"], "-2 1/3");
+
+    // Mixed fraction with unit & multiplication
+    assert_eq!(eng.eval_ok_primary("2 1/2 cup * 1.5"), "3.75 cup");
+
+    // Feet & inches construction math + nearest-1/16" tape-measure snap chip
+    let fi1 = eng.eval(r#"3' 7 3/8""#);
+    assert_eq!(fi1["ok"], Value::Bool(true));
+    assert_eq!(fi1["primary"], "347/96 ft");
+    assert_eq!(fi1["tertiary"], r#"3' 7 3/8""#);
+
+    let fi_sum = eng.eval(r#"3' 7 3/8" + 1' 11 1/2""#);
+    assert_eq!(fi_sum["ok"], Value::Bool(true));
+    assert_eq!(fi_sum["primary"], "535/96 ft");
+    assert_eq!(fi_sum["tertiary"], r#"5' 6 7/8""#);
+
+    // Float imperial length gets tape-measure chip in `secondary`
+    let fi_flt = eng.eval("66.875 in");
+    assert_eq!(fi_flt["secondary"], r#"5' 6 7/8""#);
+
+    // Lisp quotes, strings, and bare prefix `* 2 1/2` remain 100% intact
+    assert_eq!(eng.eval_ok_primary("* 2 1/2"), "1");
+    assert_eq!(eng.eval_ok_primary("(+ 2 1/2)"), "5/2");
+    assert_eq!(eng.eval_ok_primary("(car '(a b c))"), "a");
+    assert_eq!(eng.eval_ok_primary(r#"(str-concat "hello" " " "world")"#), r#""hello world""#);
+}
+
+#[test]
+fn v4_parallel_field_eng_table_and_subtotal() {
+    let eng = TestEngine::new();
+
+    // Infix parallel `||` (bare, SI suffix, units, compact, inside solve)
+    assert_eq!(eng.eval_ok_primary("10k || 10k"), "5000");
+    assert_eq!(eng.eval_ok_primary("10k||10k"), "5000");
+    assert_eq!(eng.eval_ok_primary("100Ohm || 100Ohm"), "50 Ω");
+    assert_eq!(eng.eval_ok_primary("10kOhm || 10kOhm"), "5 kΩ");
+    assert_eq!(eng.eval_ok_primary("10k + 10k || 10k"), "15000");
+    let r_solve = eng.eval("solve(10k || R = 3.3k, R)");
+    assert_eq!(r_solve["ok"], Value::Bool(true));
+    assert!(
+        r_solve["primary"].as_str().unwrap().starts_with("4925.373134"),
+        "solve(10k || R = 3.3k, R) got {r_solve}"
+    );
+    assert_eq!(eng.eval_ok_primary("solve(10000 || R = 3300, R)"), "330000/67");
+
+    // E12 / E24 / E96 resistor series & `r-pair`
+    assert_eq!(eng.eval_ok_primary("e12(4800)"), "4700");
+    assert_eq!(eng.eval_ok_primary("e24(5000)"), "5100");
+    assert_eq!(eng.eval_ok_primary("e24(4.8kOhm)"), "4.7 kΩ");
+    assert_eq!(eng.eval_ok_primary("e96(4950)"), "4990");
+    let rp = eng.eval_ok_primary("r-pair(5000)");
+    assert!(rp.contains("5000") && (rp.contains("parallel") || rp.contains("series")), "r-pair got {rp}");
+
+    // Colebrook-White Darcy friction factor
+    let f_turb = eng.eval_ok_primary("colebrook(100000, 0.0002)");
+    assert!(f_turb.starts_with("0.019005"), "colebrook turbulent got {f_turb}");
+    assert_eq!(eng.eval_ok_primary("colebrook(1000, 0)"), "0.064");
+
+    // HVAC psychrometrics (unit-aware for degF/degC and bare Celsius)
+    let dp_f = eng.eval_ok_primary("dew-point(75 degF, 55)");
+    assert!(dp_f.starts_with("57.7") && dp_f.contains("°F"), "dew-point(75 degF, 55) got {dp_f}");
+    let dp_c = eng.eval_ok_primary("dew-point(25, 50)");
+    assert!(dp_c.starts_with("13.8"), "dew-point(25, 50) got {dp_c}");
+    let wb_f = eng.eval_ok_primary("wet-bulb(75 degF, 55)");
+    assert!(wb_f.starts_with("64.") && wb_f.contains("°F"), "wet-bulb(75 degF, 55) got {wb_f}");
+    let wb_c = eng.eval_ok_primary("wet-bulb(20, 50)");
+    assert!(wb_c.starts_with("13.69") || wb_c.starts_with("13.7"), "wet-bulb(20, 50) got {wb_c}");
+    let h_btu = eng.eval_ok_primary("air-enthalpy(75 degF, 55)");
+    assert!(h_btu.starts_with("29.") && h_btu.contains("BTU/lb"), "air-enthalpy IP got {h_btu}");
+    let h_si = eng.eval_ok_primary("air-enthalpy(25 degC, 50)");
+    assert!(h_si.starts_with("50.") && h_si.contains("kJ/kg"), "air-enthalpy SI got {h_si}");
+
+    // Parametric sweep `table(...)`
+    let t1 = eng.eval("table(x^2, 0, 5, 1)");
+    assert_eq!(t1["ok"], Value::Bool(true));
+    assert_eq!(t1["type"], "table");
+    let t1_prim = t1["primary"].as_str().unwrap();
+    assert!(t1_prim.contains("x^2") && t1_prim.contains("25"), "table(x^2, 0, 5, 1) got:\n{t1_prim}");
+    assert!(t1["copy_ascii"].as_str().unwrap().contains("5,25"));
+
+    let t2 = eng.eval("table([sin, cos], [0, 1])");
+    assert_eq!(t2["ok"], Value::Bool(true));
+    assert_eq!(t2["type"], "table");
+    let t2_prim = t2["primary"].as_str().unwrap();
+    assert!(t2_prim.contains("sin(x)") && t2_prim.contains("cos(x)"), "table([sin, cos]) got:\n{t2_prim}");
+
+    // Buffer-aware `subtotal` across `; ---` section dividers
+    let buf = "100\n250\nsubtotal\n; --- Currency Block\n50 USD\n25 USD\nsubtotal\n";
+    let ev = eng.eval_buffer(buf);
+    assert_eq!(ev["ok"], Value::Bool(true));
+    let entries = ev["entries"].as_array().unwrap();
+    let subtotals: Vec<&str> = entries
+        .iter()
+        .filter(|e| e["source"] == "subtotal")
+        .map(|e| e["result"]["primary"].as_str().unwrap())
+        .collect();
+    assert_eq!(subtotals, vec!["350", "75 USD"]);
+
+    // Live interactive `subtotal`
+    eng.reset();
+    eng.eval_ok_primary("10");
+    eng.eval_ok_primary("20");
+    assert_eq!(eng.eval_ok_primary("subtotal"), "30");
+    eng.eval_ok_primary("5");
+    assert_eq!(eng.eval_ok_primary("subtotal"), "35");
+    eng.eval_ok_primary("; --- Next Section");
+    eng.eval_ok_primary("42");
+    assert_eq!(eng.eval_ok_primary("subtotal"), "42");
+}
+
+#[test]
+fn v4_currency_units_and_live_fx_override_ffi() {
+    let eng = TestEngine::new();
+
+    // All 30 ISO currency codes present in catalog under "Currency"
+    let cat = eng.catalog();
+    let currency_codes: Vec<&str> = cat["units"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|u| u["category"] == "Currency")
+        .map(|u| u["symbol"].as_str().unwrap())
+        .collect();
+    for code in [
+        "USD", "EUR", "GBP", "JPY", "CAD", "CHF", "AUD", "NZD", "CNY", "HKD",
+        "SGD", "SEK", "NOK", "DKK", "MXN", "BRL", "INR", "KRW", "PLN", "CZK",
+        "ZAR", "TRY", "ILS", "AED", "SAR", "THB", "TWD", "PHP", "IDR", "MYR",
+    ] {
+        assert!(
+            currency_codes.contains(&code),
+            "missing ISO currency `{code}` in catalog"
+        );
+    }
+
+    // Offline bundled rates work immediately
+    assert_eq!(eng.eval_ok_primary("100 USD -> EUR"), "92 EUR");
+    let jpy_usd = eng.eval("cv 5000 JPY USD");
+    assert_eq!(jpy_usd["ok"], Value::Bool(true));
+    assert!(
+        format!("{} {}", jpy_usd["primary"], jpy_usd["secondary"]).contains("33.3333"),
+        "5000 JPY -> USD got {jpy_usd}"
+    );
+    let mix = eng.eval_ok_primary("149.99 EUR + 20 USD");
+    assert!(mix.starts_with("168.39") && mix.contains("EUR"), "149.99 EUR + 20 USD got {mix}");
+    // Currency + Length is a dimensional error
+    assert_eq!(eng.eval("10 USD + 5 m")["ok"], Value::Bool(false));
+
+    // Runtime live FX rate override via FFI
+    assert!(eng.set_fx_rates(r#"{"EUR": 0.80, "JPY": 100.0}"#));
+    let eur_live = eng.eval_ok_primary("100 USD -> EUR");
+    assert!(eur_live == "80.0 EUR" || eur_live == "80 EUR", "live EUR got {eur_live}");
+    let jpy_live = eng.eval_ok_primary("cv 5000 JPY USD");
+    assert!(jpy_live == "50.0 USD" || jpy_live == "50 USD", "live JPY got {jpy_live}");
+
+    // Live FX rates survive `scalk_engine_reset`
+    eng.reset();
+    let eur_after_reset = eng.eval_ok_primary("100 USD -> EUR");
+    assert!(eur_after_reset == "80.0 EUR" || eur_after_reset == "80 EUR");
+
+    // Frankfurter nested `{"rates": {...}}` format also accepted
+    assert!(eng.set_fx_rates(r#"{"base":"USD","rates":{"GBP":0.5}}"#));
+    let gbp_live = eng.eval_ok_primary("100 USD -> GBP");
+    assert!(gbp_live == "50.0 GBP" || gbp_live == "50 GBP", "live GBP got {gbp_live}");
+
+    // Invalid JSON / null pointers return `false` safely
+    assert!(!eng.set_fx_rates("not json"));
+    assert!(!eng.set_fx_rates("{}"));
+    // SAFETY: null pointers explicitly guarded.
+    unsafe {
+        assert!(!scalk_set_fx_rates_json(std::ptr::null_mut(), std::ptr::null()));
+        scalk_reset_fx_rates(std::ptr::null_mut());
+    }
+
+    // `scalk_reset_fx_rates` immediately restores bundled offline reference currency rates
+    eng.reset_fx_rates();
+    assert_eq!(eng.eval_ok_primary("100 USD -> EUR"), "92 EUR");
+    let jpy_restored = eng.eval("cv 5000 JPY USD");
+    assert_eq!(jpy_restored["ok"], Value::Bool(true));
+    assert!(
+        format!("{} {}", jpy_restored["primary"], jpy_restored["secondary"]).contains("33.3333"),
+        "restored 5000 JPY -> USD got {jpy_restored}"
+    );
+    let gbp_restored = eng.eval_ok_primary("100 USD -> GBP");
+    assert_ne!(gbp_restored, "50.0 GBP");
+    assert_ne!(gbp_restored, "50 GBP");
+}
+
+#[test]
+fn v4_amort_and_invest_schedule_tables_and_catalog() {
+    let eng = TestEngine::new();
+
+    // Both `amort` and `invest` are registered in catalog builtins for syntax highlighting & search
+    let cat = eng.catalog();
+    let fn_names: Vec<&str> = cat["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["name"].as_str().unwrap())
+        .collect();
+    assert!(fn_names.contains(&"amort"), "catalog missing `amort` builtin");
+    assert!(fn_names.contains(&"invest"), "catalog missing `invest` builtin");
+
+    // `amort` with decimal rate (`0.065`) vs percent rate (`6.5%`) produce identical tables
+    let a_dec = eng.eval("amort(350000, 0.065, 360)");
+    let a_pct = eng.eval("amort(350000, 6.5%, 360)");
+    assert_eq!(a_dec["ok"], Value::Bool(true), "amort decimal failed: {a_dec}");
+    assert_eq!(a_pct["ok"], Value::Bool(true), "amort percent failed: {a_pct}");
+    assert_eq!(a_dec["type"], "table");
+    assert_eq!(a_pct["type"], "table");
+    assert_eq!(a_dec["primary"], a_pct["primary"]);
+    assert_eq!(a_dec["copy_ascii"], a_pct["copy_ascii"]);
+    assert_eq!(a_dec["secondary"], a_pct["secondary"]);
+
+    let prim = a_dec["primary"].as_str().unwrap();
+    let first_line = prim.lines().next().unwrap();
+    assert!(
+        first_line.contains("Mo")
+            && first_line.contains("Payment")
+            && first_line.contains("Principal")
+            && first_line.contains("Interest")
+            && first_line.contains("Balance"),
+        "unexpected amort header line: {first_line}"
+    );
+    let csv = a_dec["copy_ascii"].as_str().unwrap();
+    let csv_lines: Vec<&str> = csv.lines().collect();
+    assert_eq!(csv_lines[0], "Mo,Payment,Principal,Interest,Balance");
+    assert_eq!(csv_lines.len(), 361); // 1 header + 360 months
+    assert!(csv_lines[1].starts_with("1,2212.24,"), "month 1 got {}", csv_lines[1]);
+    assert!(csv_lines[360].starts_with("360,") && csv_lines[360].ends_with(",0.00"), "month 360 got {}", csv_lines[360]);
+
+    let sec = a_dec["secondary"].as_str().unwrap();
+    assert!(
+        sec.starts_with("Pmt: 2212.24 · Int: 446405.7"),
+        "unexpected amort summary: {sec}"
+    );
+    assert!(!sec.contains("Saved:"), "no extra_pmt should not show Saved: {sec}");
+
+    // `extra_pmt = 0` matches 3-arg call exactly
+    let a_zero_extra = eng.eval("amort(350000, 6.5%, 360, 0)");
+    assert_eq!(a_zero_extra["primary"], a_dec["primary"]);
+    assert_eq!(a_zero_extra["secondary"], a_dec["secondary"]);
+
+    // `amort` with positive `extra_pmt` pays off early and reports interest + months saved
+    let a_extra = eng.eval("amort(350000, 6.5%, 360, 300)");
+    assert_eq!(a_extra["ok"], Value::Bool(true), "amort extra failed: {a_extra}");
+    assert_eq!(a_extra["type"], "table");
+    let extra_csv_lines: Vec<&str> = a_extra["copy_ascii"].as_str().unwrap().lines().collect();
+    let actual_months = extra_csv_lines.len() - 1;
+    assert!(actual_months < 360 && actual_months > 200, "unexpected extra payoff months: {actual_months}");
+    assert!(extra_csv_lines.last().unwrap().ends_with(",0.00"));
+    let sec_extra = a_extra["secondary"].as_str().unwrap();
+    let expected_mo_saved = 360 - actual_months;
+    assert!(
+        sec_extra.starts_with("Pmt: 2212.24 · Int: ")
+            && sec_extra.contains(" · Saved: ")
+            && sec_extra.ends_with(&format!("({expected_mo_saved} mo)")),
+        "unexpected amort extra summary: {sec_extra}"
+    );
+
+    // `amort` handles 0% interest cleanly and Lisp syntax + currency inputs
+    let a_zero_rate = eng.eval("(amort 12000 0% 12)");
+    assert_eq!(a_zero_rate["ok"], Value::Bool(true));
+    assert_eq!(a_zero_rate["secondary"], "Pmt: 1000.00 · Int: 0.00");
+    let a_cur = eng.eval("amort(10000 USD, 0%, 10, 1000 USD)");
+    assert_eq!(a_cur["ok"], Value::Bool(true));
+    assert_eq!(a_cur["secondary"], "Pmt: 1000.00 · Int: 0.00 · Saved: 0.00 (5 mo)");
+
+    // `amort` strictly enforces bounds (`1..=1200` months, positive principal, non-negative rate/extra)
+    assert_eq!(eng.eval("amort(100000, 5%, 0)")["ok"], Value::Bool(false));
+    assert_eq!(eng.eval("amort(100000, 5%, 1201)")["ok"], Value::Bool(false));
+    assert_eq!(eng.eval("amort(-1000, 5%, 12)")["ok"], Value::Bool(false));
+    assert_eq!(eng.eval("amort(10000, -1%, 12)")["ok"], Value::Bool(false));
+    assert_eq!(eng.eval("amort(10000, 5%, 12, -50)")["ok"], Value::Bool(false));
+
+    // `invest` with decimal vs percent rate
+    let i_dec = eng.eval("invest(10000, 500, 0.07, 20)");
+    let i_pct = eng.eval("invest(10000, 500, 7%, 20)");
+    assert_eq!(i_dec["ok"], Value::Bool(true), "invest decimal failed: {i_dec}");
+    assert_eq!(i_pct["ok"], Value::Bool(true), "invest percent failed: {i_pct}");
+    assert_eq!(i_dec["type"], "table");
+    assert_eq!(i_dec["primary"], i_pct["primary"]);
+    assert_eq!(i_dec["copy_ascii"], i_pct["copy_ascii"]);
+    assert_eq!(i_dec["secondary"], i_pct["secondary"]);
+
+    let i_prim = i_dec["primary"].as_str().unwrap();
+    let i_hdr = i_prim.lines().next().unwrap();
+    assert!(
+        i_hdr.contains("Yr")
+            && i_hdr.contains("Contributed")
+            && i_hdr.contains("Growth")
+            && i_hdr.contains("Balance"),
+        "unexpected invest header: {i_hdr}"
+    );
+    let i_csv: Vec<&str> = i_dec["copy_ascii"].as_str().unwrap().lines().collect();
+    assert_eq!(i_csv[0], "Yr,Contributed,Growth,Balance");
+    assert_eq!(i_csv.len(), 21); // 1 header + 20 years
+    // Contributed at year 20 = 10000 + 500*240 = 130000.00
+    assert!(i_csv[20].starts_with("20,130000.00,"), "year 20 row got {}", i_csv[20]);
+
+    // Verify exact analytical value: 10000*(1+0.07/12)^240 + 500*((1+0.07/12)^240 - 1)/(0.07/12) ≈ 300850.74
+    let i_sec = i_dec["secondary"].as_str().unwrap();
+    assert!(
+        i_sec.starts_with("Final: 300850.7") && i_sec.contains(" · Gain: +170850.7"),
+        "unexpected invest summary: {i_sec}"
+    );
+
+    // `invest` handles 0% rate cleanly (zero growth, exact contribution sum)
+    let i_zero = eng.eval("invest(5000, 200, 0%, 10)");
+    assert_eq!(i_zero["ok"], Value::Bool(true));
+    assert_eq!(i_zero["secondary"], "Final: 29000.00 · Gain: +0.00");
+    let iz_csv: Vec<&str> = i_zero["copy_ascii"].as_str().unwrap().lines().collect();
+    assert_eq!(iz_csv[10], "10,29000.00,0.00,29000.00");
+
+    // `invest` strictly enforces bounds (`1..=100` years, non-negative initial/monthly)
+    assert_eq!(eng.eval("invest(1000, 100, 5%, 0)")["ok"], Value::Bool(false));
+    assert_eq!(eng.eval("invest(1000, 100, 5%, 101)")["ok"], Value::Bool(false));
+    assert_eq!(eng.eval("invest(-100, 100, 5%, 10)")["ok"], Value::Bool(false));
+    assert_eq!(eng.eval("invest(1000, -10, 5%, 10)")["ok"], Value::Bool(false));
 }

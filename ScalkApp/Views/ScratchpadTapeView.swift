@@ -2,6 +2,24 @@
 // 🄯 COPYLEFT 2027 william@theesfeld.net — scalk for iOS & iPadOS
 
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
+
+#if canImport(UIKit)
+extension Notification.Name {
+    static let scalkDeviceDidShake = Notification.Name("com.theesfeld.scalk.deviceDidShake")
+}
+
+extension UIWindow {
+    open override func motionEnded(_ motion: UIEvent.EventSubtype, with event: UIEvent?) {
+        if motion == .motionShake {
+            NotificationCenter.default.post(name: .scalkDeviceDidShake, object: nil)
+        }
+        super.motionEnded(motion, with: event)
+    }
+}
+#endif
 
 /// Top flagship live scrollable Scratchpad Tape + collapsible full Scratchpad Editor Mode.
 public struct ScratchpadTapeView: View {
@@ -20,8 +38,18 @@ public struct ScratchpadTapeView: View {
     let onImportFile: @MainActor () -> Void
     let onExportFormat: @MainActor (ScalkExportFormat) -> Void
 
-    @FocusState private var isScratchpadFocused: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var tapeFocalNamespace
+    @State private var isScratchpadFocused = false
     @State private var scrollToBottomTrigger: Int = 0
+    @State private var receiptSharePayload: TapeReceiptPayload?
+    @State private var typesetMathEntry: TapeEntry?
+    @State private var showParameterSliders = false
+    @State private var showSectionDividerPrompt = false
+    @State private var sectionDividerTitleDraft = ""
+    @State private var showSaveSnapshotPrompt = false
+    @State private var snapshotNameDraft = ""
+    @State private var showShakeUndoDialog = false
 
     public init(
         store: ScalkSessionStore,
@@ -82,9 +110,209 @@ public struct ScratchpadTapeView: View {
             }
         }
         .background(palette.bgCanvas)
+        .background {
+            // Hardware keyboard Undo / Redo shortcuts (`⌘Z` / `⇧⌘Z`)
+            Group {
+                Button("Undo") {
+                    guard store.canUndo else { return }
+                    haptics.utilityTap()
+                    store.undo()
+                }
+                .keyboardShortcut("z", modifiers: .command)
+
+                Button("Redo") {
+                    guard store.canRedo else { return }
+                    haptics.utilityTap()
+                    store.redo()
+                }
+                .keyboardShortcut("z", modifiers: [.command, .shift])
+            }
+            .frame(width: 0, height: 0)
+            .opacity(0.001)
+            .accessibilityHidden(true)
+        }
         .onChange(of: store.isScratchpadMode) { _, newValue in
             isScratchpadFocused = newValue
         }
+        #if canImport(UIKit)
+        .onReceive(NotificationCenter.default.publisher(for: .scalkDeviceDidShake)) { _ in
+            guard store.canUndo || store.canRedo else { return }
+            haptics.selectionChanged()
+            showShakeUndoDialog = true
+        }
+        #endif
+        .confirmationDialog(
+            store.canUndo ? "Undo \(store.undoActionName ?? "Last Change")?" : "Redo \(store.redoActionName ?? "Last Change")?",
+            isPresented: $showShakeUndoDialog,
+            titleVisibility: .visible
+        ) {
+            if store.canUndo {
+                Button(undoMenuTitle) {
+                    haptics.utilityTap()
+                    store.undo()
+                }
+            }
+            if store.canRedo {
+                Button(redoMenuTitle) {
+                    haptics.utilityTap()
+                    store.redo()
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        }
+        .alert("Insert Section Divider", isPresented: $showSectionDividerPrompt) {
+            TextField("Section title", text: $sectionDividerTitleDraft)
+            Button("Insert") {
+                let title = sectionDividerTitleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                haptics.utilityTap()
+                store.insertSectionDivider(title: title.isEmpty ? "Section" : title)
+                sectionDividerTitleDraft = ""
+            }
+            Button("Cancel", role: .cancel) {
+                sectionDividerTitleDraft = ""
+            }
+        } message: {
+            Text("Inserts a ; --- section divider and starts a fresh subtotal block.")
+        }
+        .alert("Save Scenario Snapshot", isPresented: $showSaveSnapshotPrompt) {
+            TextField("Snapshot name", text: $snapshotNameDraft)
+            Button("Save") {
+                let title = snapshotNameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                let fallbackName = "Scenario \(store.activeNotebook.snapshots.count + 1)"
+                _ = store.saveScenarioSnapshot(name: title.isEmpty ? fallbackName : title)
+                haptics.evalSuccess()
+                snapshotNameDraft = ""
+            }
+            Button("Cancel", role: .cancel) {
+                snapshotNameDraft = ""
+            }
+        } message: {
+            Text("Captures this notebook's current inputs and answers for side-by-side Option A vs Option B comparison.")
+        }
+        .sheet(item: $receiptSharePayload) { payload in
+            TapeReceiptPreviewSheet(payload: payload, haptics: haptics)
+        }
+        .sheet(item: $typesetMathEntry) { entry in
+            TypesetMathInspectorSheet(
+                entry: entry,
+                palette: palette,
+                fontChoice: preferences.fontChoice,
+                haptics: haptics,
+                onCopyLaTeX: { latex in
+                    store.copyText(latex, label: "Copied LaTeX")
+                }
+            )
+            .presentationDetents([.large])
+            .presentationDragIndicator(.visible)
+            .presentationCornerRadius(28)
+            .presentationBackground(palette.bgCanvas)
+        }
+        .sheet(isPresented: $showParameterSliders) {
+            ParameterSlidersSheet(
+                store: store,
+                preferences: preferences,
+                haptics: haptics,
+                palette: palette
+            )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+            .presentationCornerRadius(28)
+            .presentationBackground(palette.bgCanvas)
+        }
+    }
+
+    private var undoMenuTitle: String {
+        if let name = store.undoActionName, !name.isEmpty {
+            return "Undo \(name)"
+        }
+        return "Undo"
+    }
+
+    private var redoMenuTitle: String {
+        if let name = store.redoActionName, !name.isEmpty {
+            return "Redo \(name)"
+        }
+        return "Redo"
+    }
+
+    private func openFullTapeReceiptCard() {
+        let entries = store.entries
+        guard !entries.isEmpty else { return }
+        let lastSection = extractSectionSlice(for: entries.last?.id, in: entries)
+        receiptSharePayload = TapeReceiptPayload(
+            title: store.activeNotebook.title,
+            entries: entries,
+            sectionTitle: lastSection?.title,
+            sectionEntries: lastSection?.entries,
+            defaultToSection: false,
+            palette: palette,
+            fontChoice: preferences.fontChoice,
+            thousandsSeparator: preferences.thousandsSeparator
+        )
+    }
+
+    private func openSectionOrTapeReceiptCard(for entryID: UUID) {
+        let entries = store.entries
+        guard !entries.isEmpty else { return }
+
+        if let section = extractSectionSlice(for: entryID, in: entries) {
+            receiptSharePayload = TapeReceiptPayload(
+                title: store.activeNotebook.title,
+                entries: entries,
+                sectionTitle: section.title,
+                sectionEntries: section.entries,
+                defaultToSection: true,
+                palette: palette,
+                fontChoice: preferences.fontChoice,
+                thousandsSeparator: preferences.thousandsSeparator
+            )
+        } else {
+            openFullTapeReceiptCard()
+        }
+    }
+
+    private func extractSectionSlice(
+        for entryID: UUID?,
+        in entries: [TapeEntry]
+    ) -> (title: String, entries: [TapeEntry])? {
+        guard let entryID,
+              let idx = entries.firstIndex(where: { $0.id == entryID })
+        else {
+            return nil
+        }
+
+        let hasAnyDivider = entries.contains {
+            $0.isComment && TapeReceiptRenderer.sectionDividerTitle(for: $0.expression) != nil
+        }
+        guard hasAnyDivider else { return nil }
+
+        var startIdx = 0
+        var sectionTitle = store.activeNotebook.title
+        for i in stride(from: idx, through: 0, by: -1) {
+            if entries[i].isComment,
+               let title = TapeReceiptRenderer.sectionDividerTitle(for: entries[i].expression) {
+                startIdx = i
+                if !title.isEmpty {
+                    sectionTitle = title
+                }
+                break
+            }
+        }
+
+        var endIdx = entries.count
+        if idx + 1 < entries.count {
+            for i in (idx + 1)..<entries.count {
+                if entries[i].isComment,
+                   TapeReceiptRenderer.sectionDividerTitle(for: entries[i].expression) != nil {
+                    endIdx = i
+                    break
+                }
+            }
+        }
+
+        let slice = Array(entries[startIdx..<endIdx])
+        guard !slice.isEmpty, slice.count != entries.count else { return nil }
+        return (title: sectionTitle, entries: slice)
     }
 
     // MARK: - Whisper-Clean Top Bar (≥44pt Targets, Ultra-Clean λ Menu)
@@ -151,10 +379,55 @@ public struct ScratchpadTapeView: View {
                 Divider()
 
                 Button {
+                    haptics.utilityTap()
+                    store.undo()
+                } label: {
+                    Label(undoMenuTitle, systemImage: "arrow.uturn.backward")
+                }
+                .disabled(!store.canUndo)
+
+                Button {
+                    haptics.utilityTap()
+                    store.redo()
+                } label: {
+                    Label(redoMenuTitle, systemImage: "arrow.uturn.forward")
+                }
+                .disabled(!store.canRedo)
+
+                Divider()
+
+                Button {
                     haptics.equalsTap()
                     store.evaluateBuffer()
                 } label: {
                     Label("Evaluate All", systemImage: "play.fill")
+                }
+
+                if ScalkParameterExtractor.hasParameters(in: store.entries) {
+                    Button {
+                        haptics.utilityTap()
+                        showParameterSliders = true
+                    } label: {
+                        Label("What-If Sliders…", systemImage: "slider.horizontal.3")
+                    }
+                }
+
+                Button {
+                    haptics.utilityTap()
+                    let nextNumber = store.activeNotebook.snapshots.count + 1
+                    snapshotNameDraft = "Scenario \(nextNumber)"
+                    showSaveSnapshotPrompt = true
+                } label: {
+                    Label("Save Scenario Snapshot…", systemImage: "camera.aperture")
+                }
+                .disabled(store.entries.isEmpty)
+
+                Button {
+                    haptics.utilityTap()
+                    sectionDividerTitleDraft = ""
+                    showSectionDividerPrompt = true
+                } label: {
+                    Label("Insert Section Divider", systemImage: "line.3.horizontal")
                 }
 
                 Button {
@@ -165,6 +438,14 @@ public struct ScratchpadTapeView: View {
                 }
 
                 Divider()
+
+                Button {
+                    haptics.utilityTap()
+                    openFullTapeReceiptCard()
+                } label: {
+                    Label("Share Tape Card…", systemImage: "square.and.arrow.up.on.square")
+                }
+                .disabled(store.entries.isEmpty)
 
                 Button {
                     haptics.utilityTap()
@@ -269,20 +550,49 @@ public struct ScratchpadTapeView: View {
                                 TapeRowCardView(
                                     entry: entry,
                                     isLatestValid: entry.id == latestValidEntryID,
+                                    focalNamespace: tapeFocalNamespace,
                                     store: store,
                                     preferences: preferences,
                                     haptics: haptics,
                                     palette: palette,
-                                    onOpenConverterWith: onOpenConverterWith
+                                    onOpenConverterWith: onOpenConverterWith,
+                                    onInsertSectionDivider: {
+                                        sectionDividerTitleDraft = ""
+                                        showSectionDividerPrompt = true
+                                    },
+                                    onShareTapeCard: { rowID in
+                                        openSectionOrTapeReceiptCard(for: rowID)
+                                    },
+                                    onOpenTypesetMath: { selectedEntry in
+                                        typesetMathEntry = selectedEntry
+                                    }
                                 )
                                 .id(entry.id)
+                                .transition(
+                                    reduceMotion
+                                        ? .opacity
+                                        : .asymmetric(
+                                            insertion: .move(edge: .bottom)
+                                                .combined(with: .opacity)
+                                                .combined(with: .scale(scale: 0.97, anchor: .bottom)),
+                                            removal: .opacity
+                                        )
+                                )
                             }
+                            .animation(
+                                reduceMotion ? nil : .spring(duration: 0.30, bounce: 0.14),
+                                value: latestValidEntryID
+                            )
                         }
 
                         Color.clear
                             .frame(height: 2)
                             .id("tape-bottom-anchor")
                     }
+                    .animation(
+                        reduceMotion ? nil : .spring(duration: 0.28, bounce: 0.12),
+                        value: store.entries.count
+                    )
                     .padding(.horizontal, 14)
                     .padding(.top, 12)
                     .padding(.bottom, 10)
@@ -442,49 +752,23 @@ public struct ScratchpadTapeView: View {
 
     private var scratchpadEditorBody: some View {
         VStack(spacing: 0) {
-            TextEditor(text: $store.bufferText)
-                .focused($isScratchpadFocused)
-                .scalkMonoFont(preferences.fontChoice, size: CGFloat(preferences.fontSize), relativeTo: .body)
-                .foregroundStyle(palette.fgPrimary)
-                .scrollContentBackground(.hidden)
-                .background(palette.bgCanvas)
-                .autocorrectionDisabled()
-                .textInputAutocapitalization(.never)
-                .padding(.horizontal, 12)
-                .padding(.top, 4)
-
-            if !store.entries.isEmpty {
-                Divider().overlay(palette.borderSubtle)
-                ScrollView(.vertical, showsIndicators: false) {
-                    LazyVStack(alignment: .leading, spacing: 6) {
-                        ForEach(store.entries.suffix(6)) { entry in
-                            if !entry.isComment, let res = entry.result {
-                                HStack(spacing: 6) {
-                                    Text(entry.expression)
-                                        .scalkMonoFont(preferences.fontChoice, size: 12, relativeTo: .caption)
-                                        .foregroundStyle(palette.fgMuted)
-                                        .lineLimit(1)
-                                    Spacer(minLength: 6)
-                                    Text(res.ok ? "; => \(res.primary)" : "; ! \(res.error ?? "Error")")
-                                        .scalkMonoFont(preferences.fontChoice, size: 12, weight: .bold, relativeTo: .caption)
-                                        .foregroundStyle(res.ok ? palette.ok : palette.err)
-                                        .lineLimit(1)
-                                }
-                                .onTapGesture {
-                                    if res.ok {
-                                        haptics.evalSuccess()
-                                        store.copyText(res.primary, label: "Copied \(res.primary)")
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
+            SyntaxScratchpadView(
+                text: $store.bufferText,
+                isFocused: $isScratchpadFocused,
+                entries: store.entries,
+                palette: palette,
+                fontChoice: preferences.fontChoice,
+                fontSize: CGFloat(preferences.fontSize),
+                thousandsSeparator: preferences.thousandsSeparator,
+                onAutoEvaluate: {
+                    store.evaluateBuffer()
+                },
+                onCopyGutterResult: { value, label in
+                    haptics.evalSuccess()
+                    store.copyText(value, label: label)
                 }
-                .frame(maxHeight: 130)
-                .background(palette.bgChrome.opacity(0.7))
-            }
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             statusAndUndoBanner
                 .padding(.top, 4)
@@ -628,10 +912,11 @@ private struct LiveInputBarView: View {
         let raw = preview.primary
             .replacingOccurrences(of: "\n", with: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        if raw.hasPrefix("=") || raw.hasPrefix("≈") {
-            return raw
+        let formatted = ScalkNumberDisplayFormatter.format(raw, style: preferences.thousandsSeparator)
+        if formatted.hasPrefix("=") || formatted.hasPrefix("≈") {
+            return formatted
         }
-        return (preview.exact ? "= " : "≈ ") + raw
+        return (preview.exact ? "= " : "≈ ") + formatted
     }
 
     var body: some View {
@@ -667,9 +952,13 @@ private struct LiveInputBarView: View {
                         } else {
                             let text = store.inputText
                             let clampedCursor = min(max(store.cursorOffset, 0), text.count)
-                            let splitIdx = text.index(text.startIndex, offsetBy: clampedCursor)
-                            let prefixText = String(text[..<splitIdx])
-                            let suffixText = String(text[splitIdx...])
+                            let highlighted = ScalkSyntaxHighlighter.highlightSplitAtCursor(
+                                text,
+                                cursorOffset: clampedCursor,
+                                palette: palette,
+                                fontChoice: preferences.fontChoice,
+                                fontSize: inputFontSize + 2
+                            )
                             let ghostClosers = ScalkSyntaxHighlighter.unclosedClosingDelimiters(
                                 for: text,
                                 palette: palette,
@@ -678,16 +967,9 @@ private struct LiveInputBarView: View {
                                 opacity: 0.28
                             )
 
-                            if !prefixText.isEmpty {
-                                Text(
-                                    ScalkSyntaxHighlighter.highlight(
-                                        prefixText,
-                                        palette: palette,
-                                        fontChoice: preferences.fontChoice,
-                                        fontSize: inputFontSize + 2
-                                    )
-                                )
-                                .fixedSize(horizontal: true, vertical: false)
+                            if !highlighted.prefix.characters.isEmpty {
+                                Text(highlighted.prefix)
+                                    .fixedSize(horizontal: true, vertical: false)
                             }
 
                             BlinkingCaretView(
@@ -697,16 +979,9 @@ private struct LiveInputBarView: View {
                             )
                             .id("live-input-caret")
 
-                            if !suffixText.isEmpty {
-                                Text(
-                                    ScalkSyntaxHighlighter.highlight(
-                                        suffixText,
-                                        palette: palette,
-                                        fontChoice: preferences.fontChoice,
-                                        fontSize: inputFontSize + 2
-                                    )
-                                )
-                                .fixedSize(horizontal: true, vertical: false)
+                            if !highlighted.suffix.characters.isEmpty {
+                                Text(highlighted.suffix)
+                                    .fixedSize(horizontal: true, vertical: false)
                             }
 
                             if let ghostClosers {
@@ -908,11 +1183,15 @@ private struct LiveInputBarView: View {
 private struct TapeRowCardView: View {
     let entry: TapeEntry
     let isLatestValid: Bool
+    let focalNamespace: Namespace.ID
     let store: ScalkSessionStore
     let preferences: AppPreferences
     let haptics: HapticsEngine
     let palette: ScalkPalette
     let onOpenConverterWith: @MainActor (String?, String?) -> Void
+    let onInsertSectionDivider: @MainActor () -> Void
+    let onShareTapeCard: @MainActor (UUID) -> Void
+    let onOpenTypesetMath: @MainActor (TapeEntry) -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -921,6 +1200,7 @@ private struct TapeRowCardView: View {
     @FocusState private var isEditFieldFocused: Bool
 
     @State private var isPlotExpanded = false
+    @State private var isBitGridExpanded = false
     @State private var isScrubBarExpanded = false
     @State private var scrubScaleMultiplier: Double = 1.0
     @State private var isPolarSwapped = false
@@ -962,8 +1242,31 @@ private struct TapeRowCardView: View {
         PlottableFunctionInfo.detect(expression: entry.expression, result: entry.result)
     }
 
+    private var parsedFunctionTable: ScalkParsedFunctionTable? {
+        ScalkParsedFunctionTable.parse(expression: entry.expression, result: entry.result)
+    }
+
+    private var integerMagnitude: (isNegative: Bool, magnitude: UInt64)? {
+        guard !entry.isComment, let res = entry.result, res.ok else { return nil }
+        return parseIntegerMagnitude(from: res)
+    }
+
+    private var hasProgrammerBaseActive: Bool {
+        preferences.showHexPreview || preferences.showOctalPreview || preferences.showBinaryPreview
+    }
+
+    private var expressionHasRadixLiteral: Bool {
+        let lower = entry.expression.lowercased()
+        return lower.contains("0x")
+            || lower.contains("0b")
+            || lower.contains("0o")
+            || lower.contains("#x")
+            || lower.contains("#b")
+            || lower.contains("#o")
+    }
+
     private var canPlotData: Bool {
-        guard !entry.isComment, entry.result?.ok == true, plottableFunction == nil else {
+        guard !entry.isComment, entry.result?.ok == true, plottableFunction == nil, parsedFunctionTable == nil else {
             return false
         }
         return InlineDataPlotCardView.canPlot(entry: entry)
@@ -1005,6 +1308,16 @@ private struct TapeRowCardView: View {
             return stripChipPrefix(sec)
         }
         return res.primary
+    }
+
+    private func formattedDisplayedPrimaryText(for res: ScalkEvalResult) -> String {
+        if let table = parsedFunctionTable {
+            return "\(table.rowCount)×\(table.columnCount) table"
+        }
+        return ScalkNumberDisplayFormatter.format(
+            displayedPrimaryText(for: res),
+            style: preferences.thousandsSeparator
+        )
     }
 
     private func cleanPrimaryCopyPayload(for res: ScalkEvalResult) -> String {
@@ -1090,78 +1403,6 @@ private struct TapeRowCardView: View {
 
             rowCardContent
                 .offset(x: swipeOffsetX)
-                .simultaneousGesture(
-                    DragGesture(minimumDistance: 20)
-                        .onChanged { value in
-                            guard !isEditing, !isDirectScrubbing, !isInlineTrackScrubbing, !isPlotExpanded else { return }
-                            let dx = value.translation.width
-                            let dy = value.translation.height
-
-                            if swipeAxis == .undecided {
-                                if abs(dx) > abs(dy) * 1.5 && abs(dx) >= 16 {
-                                    swipeAxis = .horizontal
-                                } else if abs(dy) >= 10 {
-                                    swipeAxis = .vertical
-                                    return
-                                } else {
-                                    return
-                                }
-                            }
-
-                            guard swipeAxis == .horizontal else { return }
-
-                            if isDeleteRevealed {
-                                swipeOffsetX = min(0, max(-140, -68 + dx))
-                            } else if isCopyRevealed {
-                                swipeOffsetX = max(0, min(copyRevealWidth + 60, copyRevealWidth + dx))
-                            } else if dx < 0 {
-                                swipeOffsetX = max(-140, dx)
-                            } else if dx > 0 && canSwipeCopy {
-                                swipeOffsetX = min(150, dx)
-                            }
-                        }
-                        .onEnded { value in
-                            let wasHorizontal = (swipeAxis == .horizontal)
-                            swipeAxis = .undecided
-                            guard wasHorizontal, !isEditing, !isDirectScrubbing, !isInlineTrackScrubbing, !isPlotExpanded else {
-                                return
-                            }
-                            let dx = value.translation.width
-                            let dy = value.translation.height
-                            let predicted = value.predictedEndTranslation.width
-                            let clearlyHorizontal = abs(dx) > abs(dy) * 1.5
-
-                            // Full swipe-right (> 86pt) -> immediate primary copy + green flash
-                            if clearlyHorizontal && canSwipeCopy && !isDeleteRevealed && (
-                                (!isCopyRevealed && (dx > 86 || predicted > 165)) ||
-                                (isCopyRevealed && dx > 56)
-                            ), let res = entry.result {
-                                performSwipeCopy(
-                                    payload: cleanPrimaryCopyPayload(for: res),
-                                    label: "Copied \(displayedPrimaryText(for: res))"
-                                )
-                            } else if canSwipeCopy && !isDeleteRevealed && swipeOffsetX > 36 {
-                                withAnimation(.spring(duration: 0.22)) {
-                                    swipeOffsetX = copyRevealWidth
-                                    isCopyRevealed = true
-                                    isDeleteRevealed = false
-                                }
-                            } else if clearlyHorizontal && !isCopyRevealed && (
-                                (!isDeleteRevealed && (dx < -115 || predicted < -180)) ||
-                                (isDeleteRevealed && dx < -70)
-                            ) {
-                                performDelete()
-                            } else if !isCopyRevealed && swipeOffsetX < -36 {
-                                withAnimation(.spring(duration: 0.22)) {
-                                    swipeOffsetX = -68
-                                    isDeleteRevealed = true
-                                    isCopyRevealed = false
-                                }
-                            } else {
-                                closeSwipeReveal()
-                            }
-                        }
-                )
         }
         .accessibilityAction(named: "Copy Result") {
             if let res = entry.result, res.ok {
@@ -1184,6 +1425,11 @@ private struct TapeRowCardView: View {
             }
         }
         .onDisappear {
+            if isDirectScrubbing || isInlineTrackScrubbing {
+                isDirectScrubbing = false
+                isInlineTrackScrubbing = false
+                store.endScrubSession()
+            }
             inkBloomTask?.cancel()
             inkBloomTask = nil
             copyFlashTask?.cancel()
@@ -1204,6 +1450,67 @@ private struct TapeRowCardView: View {
                         RoundedRectangle(cornerRadius: 11, style: .continuous)
                             .fill(palette.bgActiveLine.opacity(0.32))
                     )
+            } else if let dividerTitle = TapeReceiptRenderer.sectionDividerTitle(for: entry.expression) {
+                HStack(spacing: 8) {
+                    Rectangle()
+                        .fill(palette.borderSubtle.opacity(palette.isHighContrast ? 0.95 : 0.72))
+                        .frame(height: 1)
+
+                    if !dividerTitle.isEmpty {
+                        Text(dividerTitle)
+                            .scalkMonoFont(
+                                preferences.fontChoice,
+                                size: max(11, baseFontSize - 3),
+                                weight: .semibold,
+                                relativeTo: .caption
+                            )
+                            .foregroundStyle(palette.fgMuted)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+
+                        Rectangle()
+                            .fill(palette.borderSubtle.opacity(palette.isHighContrast ? 0.95 : 0.72))
+                            .frame(height: 1)
+                    }
+                }
+                .padding(.vertical, 6)
+                .padding(.horizontal, 4)
+                .contentShape(Rectangle())
+                .hoverEffect(.highlight)
+                .onTapGesture {
+                    if isAnySwipeRevealed {
+                        closeSwipeReveal()
+                    } else {
+                        beginInlineEdit()
+                    }
+                }
+                .simultaneousGesture(rowHeaderSwipeGesture)
+                .contextMenu {
+                    Button {
+                        beginInlineEdit()
+                    } label: {
+                        Label("Edit Section Title", systemImage: "pencil")
+                    }
+                    Button {
+                        haptics.utilityTap()
+                        onShareTapeCard(entry.id)
+                    } label: {
+                        Label("Share Tape Card…", systemImage: "square.and.arrow.up.on.square")
+                    }
+                    Button {
+                        haptics.utilityTap()
+                        onInsertSectionDivider()
+                    } label: {
+                        Label("Insert Section Divider", systemImage: "line.3.horizontal")
+                    }
+                    Divider()
+                    Button(role: .destructive) {
+                        performDelete()
+                    } label: {
+                        Label("Delete Divider", systemImage: "trash")
+                    }
+                }
+                .accessibilityLabel(dividerTitle.isEmpty ? "Section divider" : "Section divider: \(dividerTitle)")
             } else {
                 Text(entry.expression)
                     .scalkMonoFont(preferences.fontChoice, size: baseFontSize - 1, italic: true, relativeTo: .body)
@@ -1212,11 +1519,32 @@ private struct TapeRowCardView: View {
                     .padding(.vertical, 3)
                     .padding(.horizontal, 6)
                     .contentShape(Rectangle())
+                    .hoverEffect(.highlight)
                     .onTapGesture {
                         if isAnySwipeRevealed {
                             closeSwipeReveal()
                         } else {
                             beginInlineEdit()
+                        }
+                    }
+                    .simultaneousGesture(rowHeaderSwipeGesture)
+                    .contextMenu {
+                        Button {
+                            beginInlineEdit()
+                        } label: {
+                            Label("Edit Comment", systemImage: "pencil")
+                        }
+                        Button {
+                            haptics.utilityTap()
+                            onInsertSectionDivider()
+                        } label: {
+                            Label("Insert Section Divider", systemImage: "line.3.horizontal")
+                        }
+                        Divider()
+                        Button(role: .destructive) {
+                            performDelete()
+                        } label: {
+                            Label("Delete Line", systemImage: "trash")
                         }
                     }
             }
@@ -1258,6 +1586,7 @@ private struct TapeRowCardView: View {
                     inlineEditorRow(baseFontSize: baseFontSize)
                 } else {
                     expressionAndPrimaryAnswerRow(baseFontSize: baseFontSize)
+                        .simultaneousGesture(rowHeaderSwipeGesture)
                     rightAlignedPreviewChipsRow
                     smartErrorFixRow
                 }
@@ -1265,6 +1594,44 @@ private struct TapeRowCardView: View {
                 if isScrubBarExpanded, let target = scrubTarget, !isEditing {
                     inlineScrubBar(target: target)
                         .transition(.opacity.combined(with: .move(edge: .top)))
+                }
+
+                if let table = parsedFunctionTable, !isEditing {
+                    FunctionTableCardView(
+                        table: table,
+                        palette: palette,
+                        fontChoice: preferences.fontChoice,
+                        thousandsSeparator: preferences.thousandsSeparator,
+                        haptics: haptics,
+                        onCopyValue: { value, label in
+                            store.copyText(value, label: label)
+                        }
+                    )
+                    .padding(.top, 4)
+                    .transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .top)))
+                }
+
+                if isBitGridExpanded, let intVal = integerMagnitude, !isEditing {
+                    InteractiveBitGridCardView(
+                        initialMagnitude: intVal.magnitude,
+                        initialIsNegative: intVal.isNegative,
+                        palette: palette,
+                        fontChoice: preferences.fontChoice,
+                        haptics: haptics,
+                        onInsertValue: { value in
+                            insertValueIntoInput(value)
+                        },
+                        onCopyValue: { value, label in
+                            store.copyText(value, label: label)
+                        },
+                        onCollapse: {
+                            withAnimation(reduceMotion ? nil : .spring(duration: 0.24)) {
+                                isBitGridExpanded = false
+                            }
+                        }
+                    )
+                    .padding(.top, 4)
+                    .transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .top)))
                 }
 
                 if isPlotExpanded, !isEditing {
@@ -1308,6 +1675,7 @@ private struct TapeRowCardView: View {
                     Rectangle()
                         .fill(palette.accent.opacity(0.88))
                         .frame(width: 2)
+                        .matchedGeometryEffect(id: "tape-focal-bar", in: focalNamespace)
                 }
             }
             .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
@@ -1315,14 +1683,90 @@ private struct TapeRowCardView: View {
                 RoundedRectangle(cornerRadius: 11, style: .continuous)
                     .strokeBorder(cardStroke, lineWidth: 1)
             )
+            .hoverEffect(.highlight)
         }
+    }
+
+    /// Swipe-right (copy) / swipe-left (delete) gesture attached strictly to the top expression+answer
+    /// container (and comment/divider rows) so expanded table/plot/bit-grid cards & scrolling chip
+    /// strips never fight horizontal swiping.
+    private var rowHeaderSwipeGesture: some Gesture {
+        DragGesture(minimumDistance: 20)
+            .onChanged { value in
+                guard !isEditing, !isDirectScrubbing, !isInlineTrackScrubbing else { return }
+                let dx = value.translation.width
+                let dy = value.translation.height
+
+                if swipeAxis == .undecided {
+                    if abs(dx) > abs(dy) * 1.5 && abs(dx) >= 16 {
+                        swipeAxis = .horizontal
+                    } else if abs(dy) >= 10 {
+                        swipeAxis = .vertical
+                        return
+                    } else {
+                        return
+                    }
+                }
+
+                guard swipeAxis == .horizontal else { return }
+
+                if isDeleteRevealed {
+                    swipeOffsetX = min(0, max(-140, -68 + dx))
+                } else if isCopyRevealed {
+                    swipeOffsetX = max(0, min(copyRevealWidth + 60, copyRevealWidth + dx))
+                } else if dx < 0 {
+                    swipeOffsetX = max(-140, dx)
+                } else if dx > 0 && canSwipeCopy {
+                    swipeOffsetX = min(150, dx)
+                }
+            }
+            .onEnded { value in
+                let wasHorizontal = (swipeAxis == .horizontal)
+                swipeAxis = .undecided
+                guard wasHorizontal, !isEditing, !isDirectScrubbing, !isInlineTrackScrubbing else {
+                    return
+                }
+                let dx = value.translation.width
+                let dy = value.translation.height
+                let predicted = value.predictedEndTranslation.width
+                let clearlyHorizontal = abs(dx) > abs(dy) * 1.5
+
+                if clearlyHorizontal && canSwipeCopy && !isDeleteRevealed && (
+                    (!isCopyRevealed && (dx > 86 || predicted > 165)) ||
+                    (isCopyRevealed && dx > 56)
+                ), let res = entry.result {
+                    performSwipeCopy(
+                        payload: cleanPrimaryCopyPayload(for: res),
+                        label: "Copied \(displayedPrimaryText(for: res))"
+                    )
+                } else if canSwipeCopy && !isDeleteRevealed && swipeOffsetX > 36 {
+                    withAnimation(reduceMotion ? nil : .spring(duration: 0.22)) {
+                        swipeOffsetX = copyRevealWidth
+                        isCopyRevealed = true
+                        isDeleteRevealed = false
+                    }
+                } else if clearlyHorizontal && !isCopyRevealed && (
+                    (!isDeleteRevealed && (dx < -115 || predicted < -180)) ||
+                    (isDeleteRevealed && dx < -70)
+                ) {
+                    performDelete()
+                } else if !isCopyRevealed && swipeOffsetX < -36 {
+                    withAnimation(reduceMotion ? nil : .spring(duration: 0.22)) {
+                        swipeOffsetX = -68
+                        isDeleteRevealed = true
+                        isCopyRevealed = false
+                    }
+                } else {
+                    closeSwipeReveal()
+                }
+            }
     }
 
     // MARK: - Line 1: Same-Line Expression (Left) + "; => Answer" (Right) with Graceful Stacked Fallback
 
     @ViewBuilder
     private func expressionAndPrimaryAnswerRow(baseFontSize: CGFloat) -> some View {
-        let isMultiline = entry.expression.contains("\n") || (entry.result?.primary.contains("\n") == true)
+        let isMultiline = entry.expression.contains("\n") || (parsedFunctionTable == nil && entry.result?.primary.contains("\n") == true)
 
         if isMultiline {
             stackedExpressionAndAnswer(baseFontSize: baseFontSize)
@@ -1353,6 +1797,7 @@ private struct TapeRowCardView: View {
             if entry.result != nil {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Spacer(minLength: 0)
+                    bitGridToggleButton
                     plotToggleButton
                     primaryResultView(baseFontSize: baseFontSize, singleLine: false)
                 }
@@ -1389,10 +1834,40 @@ private struct TapeRowCardView: View {
     private func inlineActionAndAnswerCluster(baseFontSize: CGFloat, singleLine: Bool) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
             scrubReadoutOrToggleButton
+            bitGridToggleButton
             plotToggleButton
             primaryResultView(baseFontSize: baseFontSize, singleLine: singleLine)
         }
         .fixedSize(horizontal: singleLine, vertical: false)
+    }
+
+    @ViewBuilder
+    private var bitGridToggleButton: some View {
+        if integerMagnitude != nil && (hasProgrammerBaseActive || expressionHasRadixLiteral || isBitGridExpanded) {
+            Button {
+                haptics.utilityTap()
+                withAnimation(reduceMotion ? nil : .spring(duration: 0.24)) {
+                    isBitGridExpanded.toggle()
+                }
+            } label: {
+                Image(systemName: "cpu")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(isBitGridExpanded ? (palette.isDark ? palette.bgCanvas : Color.white) : palette.tokUnit)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
+                    .background(
+                        Capsule()
+                            .fill(isBitGridExpanded ? palette.tokUnit : palette.bgSurface)
+                    )
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(palette.tokUnit.opacity(0.45), lineWidth: 1)
+                    )
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(isBitGridExpanded ? "Hide Bit Grid" : "Inspect Bits")
+        }
     }
 
     @ViewBuilder
@@ -1461,7 +1936,8 @@ private struct TapeRowCardView: View {
     private func primaryResultView(baseFontSize: CGFloat, singleLine: Bool) -> some View {
         if let res = entry.result {
             if res.ok {
-                let displayedPrimary = displayedPrimaryText(for: res)
+                let rawPrimary = displayedPrimaryText(for: res)
+                let formattedPrimary = formattedDisplayedPrimaryText(for: res)
                 let dragPayload = cleanPrimaryCopyPayload(for: res)
                 let answerFontSize = isLatestValid ? (baseFontSize + 3) : (baseFontSize + 1)
 
@@ -1472,7 +1948,7 @@ private struct TapeRowCardView: View {
                     }
                     haptics.utilityTap()
                     if hasPolarSecondary && isPolarSwapped {
-                        insertValueIntoInput(displayedPrimary)
+                        insertValueIntoInput(rawPrimary)
                     } else {
                         insertValueIntoInput(res.copyScalar.isEmpty ? res.copyAscii : res.copyScalar)
                     }
@@ -1488,7 +1964,7 @@ private struct TapeRowCardView: View {
                             .foregroundStyle(palette.fgMuted.opacity(0.55))
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
-                        Text(displayedPrimary)
+                        Text(formattedPrimary)
                             .scalkMonoFont(
                                 preferences.fontChoice,
                                 size: answerFontSize,
@@ -1502,7 +1978,7 @@ private struct TapeRowCardView: View {
                                 color: isInkBlooming ? palette.ok.opacity(0.42) : Color.clear,
                                 radius: isInkBlooming ? 4 : 0
                             )
-                            .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: displayedPrimary)
+                            .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: formattedPrimary)
                             .multilineTextAlignment(.trailing)
                             .lineLimit(singleLine ? 1 : nil)
                             .fixedSize(horizontal: singleLine, vertical: !singleLine)
@@ -1589,7 +2065,7 @@ private struct TapeRowCardView: View {
     @ViewBuilder
     private var smartErrorFixRow: some View {
         if let res = entry.result, !res.ok,
-           let suggestion = store.smartFixSuggestion(for: entry.expression, error: res.error ?? "") {
+           let suggestion = store.cachedSmartFix(for: entry) {
             HStack(spacing: 0) {
                 Spacer(minLength: 0)
                 Button {
@@ -1719,6 +2195,7 @@ private struct TapeRowCardView: View {
                         lastScrubStepIndex = 0
                         isDirectScrubbing = true
                         activeScrubReadout = detected.numberString
+                        store.beginScrubSession()
                         haptics.selectionChanged()
                     }
                     guard let baseline = scrubBaselineTarget, let drag else { return }
@@ -1738,6 +2215,7 @@ private struct TapeRowCardView: View {
                     scrubBaselineTarget = nil
                     activeScrubReadout = nil
                     lastScrubStepIndex = 0
+                    store.endScrubSession()
                 }
             }
     }
@@ -1765,6 +2243,7 @@ private struct TapeRowCardView: View {
                     isInlineTrackScrubbing = true
                     scrubBaselineTarget = target
                     lastScrubStepIndex = 0
+                    store.beginScrubSession()
                 },
                 onStepDelta: { delta in
                     guard let baseline = scrubBaselineTarget else { return }
@@ -1777,6 +2256,7 @@ private struct TapeRowCardView: View {
                     isInlineTrackScrubbing = false
                     scrubBaselineTarget = nil
                     lastScrubStepIndex = 0
+                    store.endScrubSession()
                 }
             )
 
@@ -2140,6 +2620,19 @@ private struct TapeRowCardView: View {
                 Label(isScrubBarExpanded ? "Hide Scrub Slider" : "Scrub Value", systemImage: "slider.horizontal.3")
             }
         }
+        if integerMagnitude != nil {
+            Button {
+                haptics.utilityTap()
+                withAnimation(reduceMotion ? nil : .spring(duration: 0.24)) {
+                    isBitGridExpanded.toggle()
+                }
+            } label: {
+                Label(
+                    isBitGridExpanded ? "Hide Bit Grid" : "Inspect Bits",
+                    systemImage: "cpu"
+                )
+            }
+        }
         if isPlottable {
             Button {
                 haptics.utilityTap()
@@ -2152,6 +2645,27 @@ private struct TapeRowCardView: View {
                     systemImage: "chart.xyaxis.line"
                 )
             }
+        }
+
+        Divider()
+
+        Button {
+            haptics.utilityTap()
+            onOpenTypesetMath(entry)
+        } label: {
+            Label("Typeset Math & LaTeX…", systemImage: "sum")
+        }
+        Button {
+            haptics.utilityTap()
+            onShareTapeCard(entry.id)
+        } label: {
+            Label("Share Tape Card…", systemImage: "square.and.arrow.up.on.square")
+        }
+        Button {
+            haptics.utilityTap()
+            onInsertSectionDivider()
+        } label: {
+            Label("Insert Section Divider", systemImage: "line.3.horizontal")
         }
 
         Divider()
@@ -2194,9 +2708,13 @@ private struct TapeRowCardView: View {
             let cleaned = stripChipPrefix(secondary)
             if !isRadixLiteral(cleaned) {
                 let isPolar = secondary.contains("∠")
-                let chipLabel = (isPolar && isPolarSwapped)
+                let rawLabel = (isPolar && isPolarSwapped)
                     ? res.primary
                     : formatSecondaryChip(secondary, isExact: res.secondaryIsExact)
+                let chipLabel = ScalkNumberDisplayFormatter.format(
+                    rawLabel,
+                    style: preferences.thousandsSeparator
+                )
                 let chipCopy = (isPolar && isPolarSwapped) ? res.primary : cleaned
                 items.append(
                     PreviewChipItem(
@@ -2259,10 +2777,14 @@ private struct TapeRowCardView: View {
         if preferences.showDecimalPreview, let tertiary = res.tertiary, !tertiary.isEmpty {
             let cleaned = stripChipPrefix(tertiary)
             if !isRadixLiteral(cleaned) {
+                let formatted = ScalkNumberDisplayFormatter.format(
+                    cleaned,
+                    style: preferences.thousandsSeparator
+                )
                 items.append(
                     PreviewChipItem(
                         id: "ter-\(cleaned)",
-                        label: cleaned,
+                        label: formatted,
                         copyValue: cleaned,
                         tint: palette.fgMuted,
                         isPolarSwapChip: false

@@ -198,6 +198,7 @@ public struct ScalkPalette: Sendable, Equatable {
     public let accentHex: String
     public let errHex: String
     public let warnHex: String
+    public let tokUnitHex: String
 
     /// Default output hex of the underlying theme before output-accent or custom overrides.
     public let themeDefaultOkHex: String
@@ -248,6 +249,33 @@ public struct ScalkPalette: Sendable, Equatable {
         let parens: [String]
         let isDark: Bool
         let isHighContrast: Bool
+
+        func withPureBlackOLED() -> RawHexPalette {
+            RawHexPalette(
+                bgCanvas: "#000000",
+                bgChrome: "#000000",
+                bgSurface: "#0C0D12",
+                bgActiveLine: "#14161E",
+                bgSelection: bgSelection,
+                fgPrimary: fgPrimary,
+                fgMuted: fgMuted,
+                borderSubtle: borderSubtle,
+                borderControl: borderControl,
+                accent: accent,
+                ok: ok,
+                err: err,
+                warn: warn,
+                tokKeyword: tokKeyword,
+                tokBuiltin: tokBuiltin,
+                tokNumber: tokNumber,
+                tokUnit: tokUnit,
+                tokString: tokString,
+                tokComment: tokComment,
+                parens: parens,
+                isDark: isDark,
+                isHighContrast: isHighContrast
+            )
+        }
     }
 
     private init(raw: RawHexPalette, resolvedOkHex: String) {
@@ -282,6 +310,7 @@ public struct ScalkPalette: Sendable, Equatable {
         self.accentHex = raw.accent
         self.errHex = raw.err
         self.warnHex = raw.warn
+        self.tokUnitHex = raw.tokUnit
         self.themeDefaultOkHex = raw.ok
     }
 
@@ -555,7 +584,8 @@ public struct ScalkPalette: Sendable, Equatable {
         colorScheme: ColorScheme,
         contrast: ColorSchemeContrast,
         outputAccent: OutputAccentID,
-        customOutputHex: String?
+        customOutputHex: String?,
+        pureBlackOLED: Bool = false
     ) -> ScalkPalette {
         let base: RawHexPalette
         switch theme {
@@ -593,19 +623,23 @@ public struct ScalkPalette: Sendable, Equatable {
             base = rawHighContrastDark
         }
 
+        let resolvedBase = (pureBlackOLED && base.isDark && !base.isHighContrast)
+            ? base.withPureBlackOLED()
+            : base
+
         let resolvedOkHex: String
         if let custom = customOutputHex?.trimmingCharacters(in: .whitespacesAndNewlines),
            isValidHex(custom) {
             resolvedOkHex = custom.uppercased()
         } else {
             resolvedOkHex = outputAccent.resolveHex(
-                isDark: base.isDark,
-                isHighContrast: base.isHighContrast,
-                defaultHex: base.ok
+                isDark: resolvedBase.isDark,
+                isHighContrast: resolvedBase.isHighContrast,
+                defaultHex: resolvedBase.ok
             )
         }
 
-        return ScalkPalette(raw: base, resolvedOkHex: resolvedOkHex)
+        return ScalkPalette(raw: resolvedBase, resolvedOkHex: resolvedOkHex)
     }
 
     // MARK: Hex & WCAG 2.1 Relative Luminance Utilities
@@ -998,10 +1032,49 @@ extension View {
     }
 }
 
-// MARK: - iOS 26 Liquid Glass Helpers (Accessibility & High Contrast Safe)
+// MARK: - iOS 26 Liquid Glass Optical Finish & Helpers (Accessibility & High Contrast Safe)
+
+/// User-selectable optical finish for Liquid Glass keypad keys, pills, and surfaces.
+public enum ScalkGlassFinish: String, CaseIterable, Identifiable, Codable, Sendable {
+    case clear
+    case frosted
+    case matte
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .clear: "Clear"
+        case .frosted: "Frosted"
+        case .matte: "Matte"
+        }
+    }
+
+    public var summaryText: String {
+        switch self {
+        case .clear:
+            "Ultra-translucent Liquid Glass that maximizes canvas refraction."
+        case .frosted:
+            "Balanced Liquid Glass optics with crisp legibility."
+        case .matte:
+            "Solid ceramic fills with clean borders and zero translucency."
+        }
+    }
+}
+
+private struct ScalkGlassFinishKey: EnvironmentKey {
+    static let defaultValue: ScalkGlassFinish = .frosted
+}
+
+extension EnvironmentValues {
+    public var scalkGlassFinish: ScalkGlassFinish {
+        get { self[ScalkGlassFinishKey.self] }
+        set { self[ScalkGlassFinishKey.self] = newValue }
+    }
+}
 
 /// Adaptive container wrapping iOS 26 `GlassEffectContainer`, automatically falling back
-/// to a plain layout wrapper when Reduce Transparency or High Contrast is enabled.
+/// to a plain layout wrapper when Reduce Transparency, High Contrast, or Matte finish is enabled.
 public struct ScalkGlassContainer<Content: View>: View {
     private let spacing: CGFloat?
     private let palette: ScalkPalette
@@ -1009,6 +1082,7 @@ public struct ScalkGlassContainer<Content: View>: View {
 
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.scalkGlassFinish) private var glassFinish
 
     public init(
         spacing: CGFloat? = nil,
@@ -1021,7 +1095,10 @@ public struct ScalkGlassContainer<Content: View>: View {
     }
 
     private var useSolidFallback: Bool {
-        reduceTransparency || colorSchemeContrast == .increased || palette.isHighContrast
+        reduceTransparency
+            || colorSchemeContrast == .increased
+            || palette.isHighContrast
+            || glassFinish == .matte
     }
 
     public var body: some View {
@@ -1042,9 +1119,13 @@ private struct ScalkGlassSurfaceModifier<S: InsettableShape>: ViewModifier {
 
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.scalkGlassFinish) private var glassFinish
 
     private var useSolidFallback: Bool {
-        reduceTransparency || colorSchemeContrast == .increased || palette.isHighContrast
+        reduceTransparency
+            || colorSchemeContrast == .increased
+            || palette.isHighContrast
+            || glassFinish == .matte
     }
 
     @ViewBuilder
@@ -1066,9 +1147,28 @@ private struct ScalkGlassSurfaceModifier<S: InsettableShape>: ViewModifier {
                     )
                 }
         } else {
-            let glass: Glass = tint.map { Glass.regular.tint($0) } ?? .regular
+            let baseStyle: Glass = (glassFinish == .clear) ? .clear : .regular
+            let glass: Glass = tint.map { baseStyle.tint($0) } ?? baseStyle
             content
                 .glassEffect(glass, in: shape)
+                .overlay {
+                    if palette.isDark {
+                        shape
+                            .strokeBorder(
+                                LinearGradient(
+                                    stops: [
+                                        .init(color: Color.white.opacity(0.14), location: 0.0),
+                                        .init(color: Color.white.opacity(0.04), location: 0.40),
+                                        .init(color: Color.clear, location: 1.0)
+                                    ],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                ),
+                                lineWidth: 0.75
+                            )
+                            .allowsHitTesting(false)
+                    }
+                }
         }
     }
 }
@@ -1081,9 +1181,13 @@ private struct ScalkGlassKeyModifier<S: InsettableShape>: ViewModifier {
 
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.scalkGlassFinish) private var glassFinish
 
     private var useSolidFallback: Bool {
-        reduceTransparency || colorSchemeContrast == .increased || palette.isHighContrast
+        reduceTransparency
+            || colorSchemeContrast == .increased
+            || palette.isHighContrast
+            || glassFinish == .matte
     }
 
     @ViewBuilder
@@ -1103,7 +1207,8 @@ private struct ScalkGlassKeyModifier<S: InsettableShape>: ViewModifier {
                     shape.strokeBorder(borderColor, lineWidth: palette.isHighContrast ? 2 : 1)
                 }
         } else {
-            let base: Glass = tint.map { Glass.regular.tint($0) } ?? .regular
+            let baseStyle: Glass = (glassFinish == .clear) ? .clear : .regular
+            let base: Glass = tint.map { baseStyle.tint($0) } ?? baseStyle
             let resolved: Glass = interactive ? base.interactive() : base
             content
                 .glassEffect(resolved, in: shape)
@@ -1123,6 +1228,21 @@ private struct ScalkGlassKeyModifier<S: InsettableShape>: ViewModifier {
                                 lineWidth: 0.85
                             )
                             .allowsHitTesting(false)
+                    } else {
+                        shape
+                            .strokeBorder(
+                                LinearGradient(
+                                    stops: [
+                                        .init(color: Color.white.opacity(0.14), location: 0.0),
+                                        .init(color: Color.white.opacity(0.04), location: 0.40),
+                                        .init(color: Color.clear, location: 1.0)
+                                    ],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                ),
+                                lineWidth: 0.75
+                            )
+                            .allowsHitTesting(false)
                     }
                 }
         }
@@ -1137,9 +1257,13 @@ private struct ScalkGlassPillModifier: ViewModifier {
 
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.scalkGlassFinish) private var glassFinish
 
     private var useSolidFallback: Bool {
-        reduceTransparency || colorSchemeContrast == .increased || palette.isHighContrast
+        reduceTransparency
+            || colorSchemeContrast == .increased
+            || palette.isHighContrast
+            || glassFinish == .matte
     }
 
     @ViewBuilder
@@ -1165,8 +1289,9 @@ private struct ScalkGlassPillModifier: ViewModifier {
                     shape.strokeBorder(border, lineWidth: palette.isHighContrast ? 2 : 1)
                 }
         } else {
+            let baseStyle: Glass = (glassFinish == .clear) ? .clear : .regular
             let effectiveTint: Color? = isActive ? (tint ?? palette.accent.opacity(0.28)) : tint
-            let base: Glass = effectiveTint.map { Glass.regular.tint($0) } ?? .regular
+            let base: Glass = effectiveTint.map { baseStyle.tint($0) } ?? baseStyle
             let resolved: Glass = interactive ? base.interactive() : base
             content
                 .glassEffect(resolved, in: shape)
@@ -1184,6 +1309,21 @@ private struct ScalkGlassPillModifier: ViewModifier {
                                     endPoint: .bottom
                                 ),
                                 lineWidth: 0.8
+                            )
+                            .allowsHitTesting(false)
+                    } else {
+                        shape
+                            .strokeBorder(
+                                LinearGradient(
+                                    stops: [
+                                        .init(color: Color.white.opacity(0.14), location: 0.0),
+                                        .init(color: Color.white.opacity(0.04), location: 0.40),
+                                        .init(color: Color.clear, location: 1.0)
+                                    ],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                ),
+                                lineWidth: 0.75
                             )
                             .allowsHitTesting(false)
                     }

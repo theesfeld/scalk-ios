@@ -290,5 +290,5 @@ jobs:
         shell: sh
         run: |
           set -eu
-          rm -f "${RUNNER_TEMP}"/AuthKey_*.p8 "${RUNNER_TEMP}/ExportOptions.plist" "${RUNNER_TEMP}/Scalk.entitlements" "${RUNNER_TEMP}/ScalkWidgets.entitlements"
+          rm -f "${RUNNER_TEMP}"/AuthKey_*.p8 "${RUNNER_TEMP}/ExportOptions.plist" "${RUNNER_TEMP}/Scalk.entitlements" "${RUNNER_TEMP}/ScalkWidgets.entitlements" "${RUNNER_TEMP}/ScalkActionExtension.entitlements"
           rm -rf "${RUNNER_TEMP}/scalk.xcarchive" "${RUNNER_TEMP}/export"

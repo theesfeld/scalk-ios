@@ -709,6 +709,37 @@ fn write_val_iterative(jb: &mut JsonBuf, root: Val, prec: u32) -> EvalResult<()>
                         stack.push(JsonTask::ArrSep(idx == 0));
                     }
                 }
+                Val::Table(t) => {
+                    jb.open_obj()?;
+                    jb.key("type", true)?;
+                    jb.write_str("table")?;
+                    jb.key("exact", false)?;
+                    jb.write_null()?;
+                    jb.key("headers", false)?;
+                    jb.open_arr()?;
+                    for (idx, h) in t.headers.iter().enumerate() {
+                        if idx > 0 {
+                            jb.push_char(',')?;
+                        }
+                        jb.write_str(h)?;
+                    }
+                    jb.close_arr(t.headers.is_empty())?;
+                    jb.key("rows", false)?;
+                    let empty_rows = t.rows.is_empty();
+                    jb.open_arr()?;
+                    stack.push(JsonTask::CloseObj { empty: false });
+                    stack.push(JsonTask::CloseArr { empty: empty_rows });
+                    for (r_idx, row) in t.rows.into_iter().enumerate().rev() {
+                        let empty_cols = row.is_empty();
+                        stack.push(JsonTask::CloseArr { empty: empty_cols });
+                        for (c_idx, cell) in row.into_iter().enumerate().rev() {
+                            stack.push(JsonTask::Val(cell));
+                            stack.push(JsonTask::ArrSep(c_idx == 0));
+                        }
+                        stack.push(JsonTask::OpenArr);
+                        stack.push(JsonTask::ArrSep(r_idx == 0));
+                    }
+                }
                 Val::Matrix(m) => {
                     jb.open_obj()?;
                     jb.key("type", true)?;
@@ -1250,6 +1281,33 @@ pub fn parse_csv_to_val(src: &str, delim: char, prec: u32, span: Span) -> EvalRe
 pub fn format_val_csv(val: &Val, opts: FormatOpts) -> String {
     let mut out = String::new();
     match val {
+        Val::Table(t) => {
+            let cell_opts = match t.fixed_decimals {
+                Some(dp) => FormatOpts {
+                    mode: crate::engine::value::FormatMode::Fixed,
+                    display_digits: dp,
+                    ..opts
+                },
+                None => opts,
+            };
+            for (c, h) in t.headers.iter().enumerate() {
+                if c > 0 {
+                    out.push(',');
+                }
+                out.push_str(&csv_escape_field(h, ','));
+            }
+            out.push('\n');
+            for row in &t.rows {
+                for (c, cell) in row.iter().enumerate() {
+                    if c > 0 {
+                        out.push(',');
+                    }
+                    let s = cell.format_full(cell_opts).copy_ascii;
+                    out.push_str(&csv_escape_field(&s, ','));
+                }
+                out.push('\n');
+            }
+        }
         Val::Matrix(m) => {
             for r in 0..m.rows {
                 for c in 0..m.cols {

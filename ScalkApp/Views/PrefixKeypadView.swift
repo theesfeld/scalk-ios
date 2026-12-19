@@ -20,7 +20,9 @@ public struct PrefixKeypadView: View {
     let onToggleScratchpad: () -> Void
 
     @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var dragOffset: CGFloat = 0
+    @State private var keypadGridWidth: CGFloat = 0
 
     private var isCompactVertical: Bool {
         verticalSizeClass == .compact
@@ -70,72 +72,122 @@ public struct PrefixKeypadView: View {
         [ScientificKeyItem(label: "d/dx", token: "sym-deriv ", hint: "Symbolic derivative"), ScientificKeyItem(label: "∫", token: "integrate ", hint: "Definite integral")],
     ]
 
+    private struct QuickTemplateItem: Identifiable, Sendable {
+        let id: String
+        let title: String
+        let icon: String
+        let block: String
+    }
+
+    private let quickTemplates: [QuickTemplateItem] = [
+        QuickTemplateItem(
+            id: "qt-system",
+            title: "Simultaneous System",
+            icon: "equal.square",
+            block: "solve([x + y = 10, 2*x - y = 5], [x, y])"
+        ),
+        QuickTemplateItem(
+            id: "qt-percent",
+            title: "Percentage (+15%)",
+            icon: "percent",
+            block: "200 + 15%"
+        ),
+        QuickTemplateItem(
+            id: "qt-parallel",
+            title: "Parallel Resistors (10k || 10k)",
+            icon: "bolt.horizontal",
+            block: "10k || 10k"
+        ),
+        QuickTemplateItem(
+            id: "qt-table",
+            title: "Parametric Table",
+            icon: "tablecells",
+            block: "table(x^2, 0, 5, 1)"
+        ),
+        QuickTemplateItem(
+            id: "qt-deriv",
+            title: "Derivatives (f & f′)",
+            icon: "chart.xyaxis.line",
+            block: """
+            f(x) = x^3 - 3*x + 2
+            (deriv f 2)
+            """
+        ),
+    ]
+
     public var body: some View {
         VStack(spacing: gridSpacing) {
-            // Grabber handle + utility strip own the swipe-down collapse gesture exclusively
-            VStack(spacing: isCompactVertical ? 4 : 8) {
+            // Grabber handle owns the swipe-down collapse gesture exclusively (28pt hit area; never wrapping cv/fx/ans Menus)
+            VStack(spacing: isCompactVertical ? 2 : 4) {
                 Button {
                     haptics.utilityTap()
                     onToggleScratchpad()
                 } label: {
                     Capsule()
                         .fill(palette.fgMuted.opacity(0.38))
-                        .frame(width: 40, height: 4)
+                        .frame(width: 36, height: 3.5)
                         .frame(maxWidth: .infinity)
-                        .frame(height: isCompactVertical ? 14 : 18)
+                        .frame(height: 28)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .hoverEffect(.highlight)
                 .accessibilityLabel("Collapse Keypad to Scratchpad Editor")
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 20)
+                        .onChanged { value in
+                            guard !store.isCursorScrubbing else {
+                                if dragOffset != 0 { dragOffset = 0 }
+                                return
+                            }
+                            if value.translation.height > 0 && abs(value.translation.height) > abs(value.translation.width) * 1.5 {
+                                dragOffset = value.translation.height
+                            }
+                        }
+                        .onEnded { value in
+                            guard !store.isCursorScrubbing else {
+                                withAnimation(reduceMotion ? nil : .spring(duration: 0.24)) {
+                                    dragOffset = 0
+                                }
+                                return
+                            }
+                            let isVerticalDown = value.translation.height > 0 &&
+                                abs(value.translation.height) > abs(value.translation.width) * 1.5
+                            let shouldCollapse = isVerticalDown &&
+                                (value.translation.height > 56 || value.predictedEndTranslation.height > 120)
+                            withAnimation(reduceMotion ? nil : .spring(duration: 0.28)) {
+                                dragOffset = 0
+                            }
+                            if shouldCollapse {
+                                haptics.utilityTap()
+                                onToggleScratchpad()
+                            }
+                        }
+                )
 
                 ScalkGlassContainer(spacing: gridSpacing, palette: palette) {
                     utilityPillStrip
                 }
             }
-            .contentShape(Rectangle())
-            .simultaneousGesture(
-                DragGesture(minimumDistance: 20)
-                    .onChanged { value in
-                        guard !store.isCursorScrubbing else {
-                            if dragOffset != 0 { dragOffset = 0 }
-                            return
-                        }
-                        if value.translation.height > 0 && abs(value.translation.height) > abs(value.translation.width) * 1.5 {
-                            dragOffset = value.translation.height
-                        }
-                    }
-                    .onEnded { value in
-                        guard !store.isCursorScrubbing else {
-                            withAnimation(.spring(duration: 0.24)) {
-                                dragOffset = 0
-                            }
-                            return
-                        }
-                        let isVerticalDown = value.translation.height > 0 &&
-                            abs(value.translation.height) > abs(value.translation.width) * 1.5
-                        let shouldCollapse = isVerticalDown &&
-                            (value.translation.height > 56 || value.predictedEndTranslation.height > 120)
-                        withAnimation(.spring(duration: 0.28)) {
-                            dragOffset = 0
-                        }
-                        if shouldCollapse {
-                            haptics.utilityTap()
-                            onToggleScratchpad()
-                        }
-                    }
-            )
 
             ScalkGlassContainer(spacing: gridSpacing, palette: palette) {
                 HStack(spacing: gridSpacing) {
                     if showScientificColumn {
+                        let sciWidth = scientificPadWidth(for: keypadGridWidth)
                         scientificPrefixPad
-                            .frame(maxWidth: .infinity)
+                            .frame(width: sciWidth)
+                            .frame(maxWidth: sciWidth == nil ? .infinity : nil)
                     }
 
                     mainPrefixGrid
                         .frame(maxWidth: .infinity)
                         .layoutPriority(1.6)
                 }
+            }
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.size.width
+            } action: { newWidth in
+                keypadGridWidth = newWidth
             }
             .simultaneousGesture(
                 DragGesture(minimumDistance: 28)
@@ -146,23 +198,23 @@ public struct PrefixKeypadView: View {
                         }
                         let dx = value.translation.width
                         let dy = value.translation.height
-                        if dy > 16 && dy > abs(dx) * 2.0 {
+                        if dy > 32 && dy > abs(dx) * 2.5 {
                             dragOffset = dy
                         }
                     }
                     .onEnded { value in
                         guard !store.isCursorScrubbing else {
-                            withAnimation(.spring(duration: 0.24)) {
+                            withAnimation(reduceMotion ? nil : .spring(duration: 0.24)) {
                                 dragOffset = 0
                             }
                             return
                         }
                         let dx = value.translation.width
                         let dy = value.translation.height
-                        let isStrictlyVerticalDown = dy > 78 && dy > abs(dx) * 2.0
+                        let isStrictlyVerticalDown = dy > 78 && dy > abs(dx) * 2.5
                         let isDeliberatePace = abs(value.predictedEndTranslation.height - dy) < 180 || dy > 110
                         let shouldCollapse = isStrictlyVerticalDown && isDeliberatePace
-                        withAnimation(.spring(duration: 0.28)) {
+                        withAnimation(reduceMotion ? nil : .spring(duration: 0.28)) {
                             dragOffset = 0
                         }
                         if shouldCollapse {
@@ -178,26 +230,38 @@ public struct PrefixKeypadView: View {
         .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
     }
 
-    // MARK: - Slim 3-Pill Utility Strip (cv, fx share 3 cols; ans exact 1-col right-aligned)
+    // MARK: - Slim 3-Pill Utility Strip (Aligned Over 4-Col Main Grid; Tap + Hold Quick Menus)
+
+    private func scientificPadWidth(for totalWidth: CGFloat) -> CGFloat? {
+        guard totalWidth > 0 else { return nil }
+        let colWidth = max(0, (totalWidth - 5 * gridSpacing) / 6)
+        return colWidth * 2 + gridSpacing
+    }
 
     private var utilityPillStrip: some View {
         GeometryReader { geo in
             let totalWidth = geo.size.width
-            let ansWidth = max(0, (totalWidth - 3 * gridSpacing) / 4)
-            let sharedWidth = max(0, (totalWidth - ansWidth - 2 * gridSpacing) / 2)
+            let sciWidth: CGFloat = showScientificColumn
+                ? (scientificPadWidth(for: totalWidth) ?? 0)
+                : 0
+            let mainWidth: CGFloat = showScientificColumn
+                ? max(0, totalWidth - sciWidth - gridSpacing)
+                : totalWidth
+            let ansWidth = max(0, (mainWidth - 3 * gridSpacing) / 4)
+            let sharedWidth = max(0, (mainWidth - ansWidth - 2 * gridSpacing) / 2)
 
             HStack(spacing: gridSpacing) {
-                utilityPill(title: "cv", tint: palette.tokUnit, accessibilityLabel: "Unit Converter") {
-                    haptics.utilityTap()
-                    onOpenConverter()
+                if showScientificColumn, sciWidth > 0 {
+                    Color.clear
+                        .frame(width: sciWidth, height: utilityStripHeight)
+                        .allowsHitTesting(false)
                 }
-                .frame(width: sharedWidth, height: utilityStripHeight)
 
-                utilityPill(title: "fx", tint: palette.tokBuiltin, accessibilityLabel: "Functions & Templates") {
-                    haptics.utilityTap()
-                    onOpenFunctions()
-                }
-                .frame(width: sharedWidth, height: utilityStripHeight)
+                cvUtilityPill
+                    .frame(width: sharedWidth, height: utilityStripHeight)
+
+                fxUtilityPill
+                    .frame(width: sharedWidth, height: utilityStripHeight)
 
                 ansUtilityPill
                     .frame(width: ansWidth, height: utilityStripHeight)
@@ -206,29 +270,161 @@ public struct PrefixKeypadView: View {
         .frame(height: utilityStripHeight)
     }
 
-    private func utilityPill(
-        title: String,
-        tint: Color,
-        accessibilityLabel: String,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            Text(title)
+    /// `cv` pill: tap opens the Unit Converter sheet; hold pops recent conversion pairs for 1-gesture conversion.
+    private var cvUtilityPill: some View {
+        Menu {
+            Button {
+                haptics.utilityTap()
+                onOpenConverter()
+            } label: {
+                Label("Open Unit Converter…", systemImage: "arrow.left.arrow.right")
+            }
+
+            if !preferences.recentUnitPairs.isEmpty {
+                Section("Recent Conversions") {
+                    ForEach(preferences.recentUnitPairs) { pair in
+                        Button {
+                            runQuickUnitConversion(pair)
+                        } label: {
+                            Label(
+                                "\(pair.fromUnit) → \(pair.toUnit)",
+                                systemImage: "arrow.right.circle"
+                            )
+                        }
+                    }
+                }
+            }
+        } label: {
+            Text("cv")
                 .scalkMonoFont(preferences.fontChoice, size: isCompactVertical ? 13 : 15, weight: .bold, relativeTo: .callout)
                 .foregroundStyle(palette.fgPrimary)
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(Capsule())
+        } primaryAction: {
+            haptics.utilityTap()
+            onOpenConverter()
         }
-        .buttonStyle(
-            ScalkPressButtonStyle(
-                glass: .pill(palette: palette, tint: tint.opacity(0.14), isActive: false),
-                haptics: haptics
-            )
-        )
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .scalkGlassPill(palette: palette, tint: palette.tokUnit.opacity(0.14), isActive: false, interactive: true)
         .contentShape(Capsule())
-        .accessibilityLabel(accessibilityLabel)
+        .hoverEffect(.lift)
+        .accessibilityLabel("Unit Converter, hold for recent unit conversions")
+    }
+
+    /// `fx` pill: tap opens Functions & Templates sheet; hold pops custom + quick templates for 1-gesture run.
+    private var fxUtilityPill: some View {
+        Menu {
+            Button {
+                haptics.utilityTap()
+                onOpenFunctions()
+            } label: {
+                Label("Open Functions & Templates…", systemImage: "function")
+            }
+
+            if !preferences.customTemplates.isEmpty {
+                Section("Custom Templates") {
+                    ForEach(preferences.customTemplates.prefix(6)) { template in
+                        Button {
+                            runQuickTemplateBlock(title: template.title, block: template.body)
+                        } label: {
+                            Label(template.title, systemImage: "star.square.on.square")
+                        }
+                    }
+                }
+            }
+
+            Section("Quick Templates") {
+                ForEach(quickTemplates) { item in
+                    Button {
+                        runQuickTemplateBlock(title: item.title, block: item.block)
+                    } label: {
+                        Label(item.title, systemImage: item.icon)
+                    }
+                }
+            }
+        } label: {
+            ZStack {
+                Text("fx")
+                    .scalkMonoFont(preferences.fontChoice, size: isCompactVertical ? 13 : 15, weight: .bold, relativeTo: .callout)
+                    .foregroundStyle(palette.fgPrimary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .overlay(alignment: .topTrailing) {
+                if !preferences.customTemplates.isEmpty {
+                    Circle()
+                        .fill(palette.tokBuiltin.opacity(0.85))
+                        .frame(width: 5, height: 5)
+                        .padding(.top, 6)
+                        .padding(.trailing, 9)
+                }
+            }
+            .contentShape(Capsule())
+        } primaryAction: {
+            haptics.utilityTap()
+            onOpenFunctions()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .scalkGlassPill(palette: palette, tint: palette.tokBuiltin.opacity(0.14), isActive: false, interactive: true)
+        .contentShape(Capsule())
+        .hoverEffect(.lift)
+        .accessibilityLabel("Functions & Templates, hold for quick templates")
+    }
+
+    private func runQuickUnitConversion(_ pair: ScalkUnitPair) {
+        let trimmedInput = store.inputText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetValue: String
+        let usedInput: Bool
+        if !trimmedInput.isEmpty {
+            targetValue = trimmedInput
+            usedInput = true
+        } else if store.hasValidTapeAnswer {
+            targetValue = "ans"
+            usedInput = false
+        } else {
+            targetValue = "1"
+            usedInput = false
+        }
+
+        let expr = "cv \(targetValue) \(pair.fromUnit) \(pair.toUnit)"
+        let result = store.evaluateExpression(expr)
+        preferences.recordUnitPair(from: pair.fromUnit, to: pair.toUnit, category: pair.category)
+        if result.ok {
+            if usedInput {
+                store.clearInput()
+            }
+            haptics.equalsTap()
+        } else {
+            haptics.evalError()
+        }
+    }
+
+    private func runQuickTemplateBlock(title: String, block: String) {
+        let trimmed = block.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if !trimmed.contains("\n") {
+            let res = store.evaluateExpression(trimmed)
+            if res.ok {
+                haptics.equalsTap()
+                store.showStatus("Ran \(title)")
+            } else {
+                haptics.evalError()
+            }
+        } else {
+            let existing = store.bufferText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if existing.isEmpty {
+                store.bufferText = trimmed
+            } else {
+                let separator = store.bufferText.hasSuffix("\n") ? "\n" : "\n\n"
+                store.bufferText = store.bufferText + separator + trimmed
+            }
+            store.evaluateBuffer()
+            haptics.evalSuccess()
+            store.showStatus("Ran \(title)")
+        }
     }
 
     /// `ans` pill: tap inserts `ans`; hold opens a menu of `ans`, quick variable binding, + all `store.userBindings`.
@@ -293,6 +489,7 @@ public struct PrefixKeypadView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .scalkGlassPill(palette: palette, tint: palette.ok.opacity(0.14), isActive: false, interactive: true)
         .contentShape(Capsule())
+        .hoverEffect(.lift)
         .accessibilityLabel("Insert ans, hold for user variables and functions")
     }
 
@@ -367,20 +564,12 @@ public struct PrefixKeypadView: View {
                 )
             }
 
-            // Row 4: 1 · 2 · 3 · +
+            // Row 4: 1 · 2 · 3 · + [hold: Σ block subtotal]
             GridRow {
                 digitKey("1")
                 digitKey("2")
                 digitKey("3")
-                operatorKey(
-                    symbol: "+",
-                    op: "+",
-                    macroKeyID: nil,
-                    defaultAlternate: nil,
-                    defaultCornerGlyph: nil,
-                    spaceBeforeAlternate: false,
-                    accessibility: "Add"
-                )
+                plusSubtotalKey
             }
 
             // Row 5: [   0   ] (2 cols, hold: 10^) · . [hold: /] · ⌫ [hold: clear input]
@@ -432,10 +621,12 @@ public struct PrefixKeypadView: View {
                                     cornerRadius: isCompactVertical ? 12 : 16,
                                     tint: palette.bgSurface.opacity(0.22)
                                 ),
-                                haptics: haptics
+                                haptics: haptics,
+                                isHardwareEchoed: isHardwareEchoActive(for: [item.label, item.token.trimmingCharacters(in: .whitespaces)])
                             )
                         )
                         .contentShape(RoundedRectangle(cornerRadius: isCompactVertical ? 12 : 16, style: .continuous))
+                        .hoverEffect(.lift)
                         .accessibilityLabel(item.hint)
                     }
                 }
@@ -461,10 +652,12 @@ public struct PrefixKeypadView: View {
         .buttonStyle(
             ScalkPressButtonStyle(
                 glass: .key(palette: palette, cornerRadius: keyCornerRadius, tint: nil),
-                haptics: haptics
+                haptics: haptics,
+                isHardwareEchoed: isHardwareEchoActive(for: [digit])
             )
         )
         .contentShape(RoundedRectangle(cornerRadius: keyCornerRadius, style: .continuous))
+        .hoverEffect(.lift)
         .accessibilityLabel(digit)
     }
 
@@ -476,6 +669,7 @@ public struct PrefixKeypadView: View {
             palette: palette,
             haptics: haptics,
             tint: nil,
+            isHardwareEchoed: isHardwareEchoActive(for: ["0"]),
             minimumLongPressDuration: 0.35,
             longPressActionName: "Insert \(custom ?? "10^")",
             onTap: {
@@ -513,6 +707,7 @@ public struct PrefixKeypadView: View {
         let resolvedAlternate = custom ?? defaultAlternate
         let corner = defaultCornerGlyph.map { cornerGlyphText(custom: custom, defaultGlyph: $0) }
             ?? custom.map { compactMacroLabel($0) }
+        let isEchoed = isHardwareEchoActive(for: [op, symbol])
 
         return Group {
             if let alternate = resolvedAlternate {
@@ -521,6 +716,7 @@ public struct PrefixKeypadView: View {
                     palette: palette,
                     haptics: haptics,
                     tint: palette.accent.opacity(0.16),
+                    isHardwareEchoed: isEchoed,
                     minimumLongPressDuration: 0.35,
                     longPressActionName: "Insert \(alternate.trimmingCharacters(in: .whitespaces))",
                     onTap: {
@@ -561,27 +757,65 @@ public struct PrefixKeypadView: View {
                 .buttonStyle(
                     ScalkPressButtonStyle(
                         glass: .key(palette: palette, cornerRadius: keyCornerRadius, tint: palette.accent.opacity(0.16)),
-                        haptics: haptics
+                        haptics: haptics,
+                        isHardwareEchoed: isEchoed
                     )
                 )
                 .contentShape(RoundedRectangle(cornerRadius: keyCornerRadius, style: .continuous))
+                .hoverEffect(.lift)
                 .accessibilityLabel(accessibility)
             }
         }
     }
 
+    private var plusSubtotalKey: some View {
+        ScalkDualActionKey(
+            cornerRadius: keyCornerRadius,
+            palette: palette,
+            haptics: haptics,
+            tint: palette.accent.opacity(0.16),
+            isHardwareEchoed: isHardwareEchoActive(for: ["+"]),
+            minimumLongPressDuration: 0.35,
+            longPressActionName: "Evaluate Block Subtotal",
+            onTap: {
+                haptics.operatorTap()
+                store.appendOperator("+")
+            },
+            onLongPress: {
+                let res = store.evaluateBlockSubtotal()
+                if res.ok {
+                    haptics.equalsTap()
+                } else {
+                    haptics.evalError()
+                }
+            }
+        ) { isBlooming in
+            Text("+")
+                .font(ScalkFonts.keypadFont(choice: preferences.fontChoice, size: operatorFontSize, weight: .semibold))
+                .foregroundStyle(palette.accent)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .overlay(alignment: .topTrailing) {
+                    cornerBadge("Σ", isBlooming: isBlooming)
+                }
+        }
+        .accessibilityLabel("Add, hold for block subtotal")
+    }
+
     private var acKey: some View {
-        let isInputEmpty = store.inputText.isEmpty
+        let isInputEmpty = !store.hasInput
         let label = isInputEmpty ? "AC" : "C"
         return ScalkDualActionKey(
             cornerRadius: keyCornerRadius,
             palette: palette,
             haptics: haptics,
             tint: palette.warn.opacity(0.14),
+            isHardwareEchoed: isHardwareEchoActive(for: ["AC", "C", "escape"]),
             minimumLongPressDuration: 0.45,
             longPressActionName: "Clear Tape",
             onTap: {
-                if store.inputText.isEmpty {
+                if !store.hasInput {
                     if !store.entries.isEmpty {
                         haptics.evalWarning()
                         store.showStatus("Hold AC to clear tape")
@@ -594,7 +828,7 @@ public struct PrefixKeypadView: View {
                 }
             },
             onLongPress: {
-                guard !store.entries.isEmpty || !store.inputText.isEmpty || !store.bufferText.isEmpty else {
+                guard !store.entries.isEmpty || store.hasInput || !store.bufferText.isEmpty else {
                     haptics.utilityTap()
                     return
                 }
@@ -620,6 +854,7 @@ public struct PrefixKeypadView: View {
             palette: palette,
             haptics: haptics,
             tint: palette.tokKeyword.opacity(0.12),
+            isHardwareEchoed: isHardwareEchoActive(for: ["()", "(", ")"]),
             minimumLongPressDuration: 0.35,
             longPressActionName: "Insert \(custom ?? "square brackets")",
             onTap: {
@@ -656,6 +891,7 @@ public struct PrefixKeypadView: View {
             palette: palette,
             haptics: haptics,
             tint: nil,
+            isHardwareEchoed: isHardwareEchoActive(for: ["."]),
             minimumLongPressDuration: 0.35,
             longPressActionName: "Insert \(custom ?? "fraction slash")",
             onTap: {
@@ -682,16 +918,17 @@ public struct PrefixKeypadView: View {
 
     /// Dedicated Backspace key (`⌫`) in the right thumb zone; hold to clear current input.
     private var backspaceKey: some View {
-        let hasInput = !store.inputText.isEmpty
+        let hasInput = store.hasInput
         return ScalkDualActionKey(
             cornerRadius: keyCornerRadius,
             palette: palette,
             haptics: haptics,
             tint: palette.warn.opacity(0.12),
+            isHardwareEchoed: isHardwareEchoActive(for: ["⌫", "backspace", "delete"]),
             minimumLongPressDuration: 0.38,
             longPressActionName: "Clear current input",
             onTap: {
-                guard !store.inputText.isEmpty else {
+                guard store.hasInput else {
                     haptics.utilityTap()
                     return
                 }
@@ -699,7 +936,7 @@ public struct PrefixKeypadView: View {
                 store.backspace()
             },
             onLongPress: {
-                guard !store.inputText.isEmpty else {
+                guard store.hasInput else {
                     haptics.utilityTap()
                     return
                 }
@@ -724,6 +961,7 @@ public struct PrefixKeypadView: View {
             haptics: haptics,
             fontChoice: preferences.fontChoice,
             fontSize: isCompactVertical ? 19 : 24,
+            isHardwareEchoed: isHardwareEchoActive(for: [" ", "space", "␣"]),
             onTap: {
                 haptics.spaceTap()
                 store.insertSpace()
@@ -750,6 +988,7 @@ public struct PrefixKeypadView: View {
             palette: palette,
             haptics: haptics,
             tint: palette.accent.opacity(0.82),
+            isHardwareEchoed: isHardwareEchoActive(for: ["=", "return", "enter"]),
             minimumLongPressDuration: 0.35,
             longPressActionName: "Evaluate and Copy Answer",
             onTap: {
@@ -763,6 +1002,7 @@ public struct PrefixKeypadView: View {
             onLongPress: {
                 guard let result = store.evaluateAndCopyCurrentInput() else {
                     haptics.evalWarning()
+                    store.showStatus("Nothing to copy")
                     return
                 }
                 if result.ok {
@@ -779,9 +1019,9 @@ public struct PrefixKeypadView: View {
                 .minimumScaleFactor(0.7)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .overlay(alignment: .topTrailing) {
-                    cornerBadge(
-                        "copy",
-                        color: fgColor.opacity(0.78),
+                    cornerIconBadge(
+                        "doc.on.doc",
+                        color: fgColor.opacity(0.8),
                         bloomBackdrop: fgColor,
                         isBlooming: isBlooming
                     )
@@ -791,6 +1031,12 @@ public struct PrefixKeypadView: View {
     }
 
     // MARK: - Helpers
+
+    private func isHardwareEchoActive(for keys: [String]) -> Bool {
+        guard let echoed = store.echoedHardwareKey else { return false }
+        let lowerEcho = echoed.lowercased()
+        return keys.contains { $0.lowercased() == lowerEcho }
+    }
 
     private var characterBeforeCursor: Character? {
         let clamped = min(max(store.cursorOffset, 0), store.inputText.count)
@@ -817,12 +1063,37 @@ public struct PrefixKeypadView: View {
                 }
             }
             .shadow(color: isBlooming ? palette.accent.opacity(0.55) : .clear, radius: isBlooming ? 4 : 0)
-            .scaleEffect(isBlooming ? 1.28 : 1.0, anchor: .topTrailing)
-            .animation(.spring(duration: 0.16, bounce: 0.25), value: isBlooming)
+            .scaleEffect(isBlooming && !reduceMotion ? 1.28 : 1.0, anchor: .topTrailing)
+            .animation(reduceMotion ? nil : .spring(duration: 0.16, bounce: 0.25), value: isBlooming)
             .lineLimit(1)
             .minimumScaleFactor(0.7)
             .padding(.top, isCompactVertical ? 3 : 5)
             .padding(.trailing, isCompactVertical ? 5 : 7)
+            .allowsHitTesting(false)
+    }
+
+    private func cornerIconBadge(
+        _ systemName: String,
+        color: Color? = nil,
+        bloomBackdrop: Color? = nil,
+        isBlooming: Bool = false
+    ) -> some View {
+        Image(systemName: systemName)
+            .font(.system(size: isCompactVertical ? 8.5 : 10, weight: isBlooming ? .bold : .semibold))
+            .foregroundStyle(isBlooming ? palette.accent : (color ?? palette.fgMuted.opacity(0.72)))
+            .padding(.horizontal, isBlooming && bloomBackdrop != nil ? 4 : 0)
+            .padding(.vertical, isBlooming && bloomBackdrop != nil ? 2 : 0)
+            .background {
+                if isBlooming, let bloomBackdrop {
+                    Capsule()
+                        .fill(bloomBackdrop)
+                }
+            }
+            .shadow(color: isBlooming ? palette.accent.opacity(0.55) : .clear, radius: isBlooming ? 4 : 0)
+            .scaleEffect(isBlooming && !reduceMotion ? 1.28 : 1.0, anchor: .topTrailing)
+            .animation(reduceMotion ? nil : .spring(duration: 0.16, bounce: 0.25), value: isBlooming)
+            .padding(.top, isCompactVertical ? 4 : 6)
+            .padding(.trailing, isCompactVertical ? 6 : 8)
             .allowsHitTesting(false)
     }
 
@@ -877,11 +1148,14 @@ private struct ScalkDualActionKey<Label: View>: View {
     let palette: ScalkPalette
     let haptics: HapticsEngine
     let tint: Color?
+    var isHardwareEchoed: Bool = false
     let minimumLongPressDuration: Double
     let longPressActionName: String
     let onTap: @MainActor () -> Void
     let onLongPress: @MainActor () -> Void
     @ViewBuilder let label: (_ isAlternateBlooming: Bool) -> Label
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var isPressed = false
     @State private var isTrackingTouch = false
@@ -910,11 +1184,20 @@ private struct ScalkDualActionKey<Label: View>: View {
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        let isVisuallyDepressed = isPressed || isHardwareEchoed
         label(isAlternateBlooming)
             .scalkGlassKey(palette: palette, cornerRadius: cornerRadius, tint: tint, interactive: true)
-            .scaleEffect(isPressed ? 0.95 : 1.0)
-            .animation(.spring(duration: 0.14, bounce: 0.18), value: isPressed)
+            .overlay {
+                if isHardwareEchoed {
+                    shape
+                        .strokeBorder(palette.accent.opacity(0.85), lineWidth: 1.6)
+                        .allowsHitTesting(false)
+                }
+            }
+            .scaleEffect(isVisuallyDepressed && !reduceMotion ? 0.95 : 1.0)
+            .animation(reduceMotion ? nil : .spring(duration: 0.14, bounce: 0.18), value: isVisuallyDepressed)
             .contentShape(shape)
+            .hoverEffect(.lift)
             .onGeometryChange(for: CGSize.self) { proxy in
                 proxy.size
             } action: { newSize in
@@ -994,6 +1277,7 @@ private struct ScalkSpacebarKey: View {
     let haptics: HapticsEngine
     let fontChoice: ScalkFontChoice
     let fontSize: CGFloat
+    var isHardwareEchoed: Bool = false
     let onTap: @MainActor () -> Void
     let onBeginScrubbing: @MainActor () -> Void
     let onMoveCursor: @MainActor (Int) -> Void
@@ -1001,6 +1285,8 @@ private struct ScalkSpacebarKey: View {
 
     private static let holdDuration: Double = 0.26
     private static let stepWidth: CGFloat = 12
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var isPressed = false
     @State private var isTrackingTouch = false
@@ -1018,12 +1304,13 @@ private struct ScalkSpacebarKey: View {
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        let isVisuallyDepressed = (isPressed && !isScrubbing) || isHardwareEchoed
         HStack(spacing: isScrubbing ? 10 : 0) {
             if isScrubbing {
                 Text("‹")
                     .font(ScalkFonts.keypadFont(choice: fontChoice, size: max(14, fontSize - 5), weight: .bold))
                     .foregroundStyle(palette.accent)
-                    .transition(.opacity.combined(with: .scale(scale: 0.8)))
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.8)))
             }
 
             Text("␣")
@@ -1036,11 +1323,11 @@ private struct ScalkSpacebarKey: View {
                 Text("›")
                     .font(ScalkFonts.keypadFont(choice: fontChoice, size: max(14, fontSize - 5), weight: .bold))
                     .foregroundStyle(palette.accent)
-                    .transition(.opacity.combined(with: .scale(scale: 0.8)))
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.8)))
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .animation(.easeOut(duration: 0.14), value: isScrubbing)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isScrubbing)
         .scalkGlassKey(
             palette: palette,
             cornerRadius: cornerRadius,
@@ -1048,15 +1335,16 @@ private struct ScalkSpacebarKey: View {
             interactive: true
         )
         .overlay {
-            if isScrubbing {
+            if isScrubbing || isHardwareEchoed {
                 shape
-                    .strokeBorder(palette.accent.opacity(0.75), lineWidth: 1.5)
+                    .strokeBorder(palette.accent.opacity(isHardwareEchoed ? 0.85 : 0.75), lineWidth: 1.5)
                     .allowsHitTesting(false)
             }
         }
-        .scaleEffect(isPressed && !isScrubbing ? 0.95 : 1.0)
-        .animation(.spring(duration: 0.14, bounce: 0.18), value: isPressed)
+        .scaleEffect(isVisuallyDepressed && !reduceMotion ? 0.95 : 1.0)
+        .animation(reduceMotion ? nil : .spring(duration: 0.14, bounce: 0.18), value: isVisuallyDepressed)
         .contentShape(shape)
+        .hoverEffect(.lift)
         .onGeometryChange(for: CGSize.self) { proxy in
             proxy.size
         } action: { newSize in
@@ -1159,14 +1447,23 @@ private enum ScalkPressGlassStyle: Sendable {
 private struct ScalkPressButtonStyle: ButtonStyle {
     let glass: ScalkPressGlassStyle
     let haptics: HapticsEngine?
+    let isHardwareEchoed: Bool
 
-    init(glass: ScalkPressGlassStyle, haptics: HapticsEngine? = nil) {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    init(
+        glass: ScalkPressGlassStyle,
+        haptics: HapticsEngine? = nil,
+        isHardwareEchoed: Bool = false
+    ) {
         self.glass = glass
         self.haptics = haptics
+        self.isHardwareEchoed = isHardwareEchoed
     }
 
     @MainActor
     func makeBody(configuration: Configuration) -> some View {
+        let isVisuallyDepressed = configuration.isPressed || isHardwareEchoed
         Group {
             switch glass {
             case .key(let palette, let cornerRadius, let tint):
@@ -1174,16 +1471,30 @@ private struct ScalkPressButtonStyle: ButtonStyle {
                 configuration.label
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .scalkGlassKey(palette: palette, cornerRadius: cornerRadius, tint: tint, interactive: true)
-                    .scaleEffect(configuration.isPressed ? 0.95 : 1.0)
-                    .animation(.spring(duration: 0.14, bounce: 0.18), value: configuration.isPressed)
+                    .overlay {
+                        if isHardwareEchoed {
+                            shape
+                                .strokeBorder(palette.accent.opacity(0.85), lineWidth: 1.6)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .scaleEffect(isVisuallyDepressed && !reduceMotion ? 0.95 : 1.0)
+                    .animation(reduceMotion ? nil : .spring(duration: 0.14, bounce: 0.18), value: isVisuallyDepressed)
                     .contentShape(shape)
 
             case .pill(let palette, let tint, let isActive):
                 configuration.label
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .scalkGlassPill(palette: palette, tint: tint, isActive: isActive, interactive: true)
-                    .scaleEffect(configuration.isPressed ? 0.95 : 1.0)
-                    .animation(.spring(duration: 0.14, bounce: 0.18), value: configuration.isPressed)
+                    .overlay {
+                        if isHardwareEchoed {
+                            Capsule()
+                                .strokeBorder(palette.accent.opacity(0.85), lineWidth: 1.5)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .scaleEffect(isVisuallyDepressed && !reduceMotion ? 0.95 : 1.0)
+                    .animation(reduceMotion ? nil : .spring(duration: 0.14, bounce: 0.18), value: isVisuallyDepressed)
                     .contentShape(Capsule())
             }
         }

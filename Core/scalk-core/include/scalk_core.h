@@ -44,6 +44,18 @@ char *scalk_analyze_fn_json(
     double x_max,
     size_t sample_count
 );
+char *scalk_analyze_fn_opts_json(
+    ScalkEngine *engine,
+    const char *expr,
+    const char *var,
+    double x_min,
+    double x_max,
+    size_t sample_count,
+    bool include_integral,
+    bool include_deriv
+);
+bool scalk_set_fx_rates_json(ScalkEngine *engine, const char *rates_json);
+void scalk_reset_fx_rates(ScalkEngine *engine);
 char *scalk_export_markdown(ScalkEngine *eng, const char *buffer, const char *source_name);
 char *scalk_export_session_json(ScalkEngine *eng, const char *buffer, const char *source_name);
 char *scalk_export_csv(ScalkEngine *eng, const char *buffer);

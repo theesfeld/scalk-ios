@@ -14,7 +14,7 @@ use crate::engine::chem::{lookup_element_by_name_or_sym, lookup_element_by_z, pa
 use crate::engine::constants::lookup_phys_const;
 use crate::engine::dim::{DimVec, UnitTag};
 use crate::engine::dsp::{convolve_or_correlate, fft_vec};
-use crate::engine::limits::{MAX_LIST_LEN, MAX_MPZ_BITS};
+use crate::engine::limits::{MAX_AMORT_MONTHS, MAX_INVEST_YEARS, MAX_LIST_LEN, MAX_MPZ_BITS};
 use crate::engine::linalg;
 use crate::engine::num::{
     NumCtx, abs_val, add_vals, bits_to_ieee754, cbrt_val, div_vals, exp_val, ieee754_bits,
@@ -26,8 +26,9 @@ use crate::engine::span::{Diagnostic, EvalResult, Span};
 use crate::engine::special;
 use crate::engine::units::{coherent_si_symbol, parse_unit_expr};
 use crate::engine::value::{
-    AngleMode, ComplexVal, FormatMode, FormatOpts, MatrixVal, UncVal, Val,
+    AngleMode, ComplexVal, FormatMode, FormatOpts, MatrixVal, Quantity, TableVal, UncVal, Val,
     format_eng_quantity, format_float_str, make_exact_val, make_inexact_val, make_si_quantity,
+    quantity_display_magnitude,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -258,6 +259,21 @@ pub const BUILTIN_DOCS: &[BuiltinDoc] = &[
     BuiltinDoc { name: "convolve", sig: "(convolve a b ['full|'same|'valid])", summary: "1D discrete convolution (preserves exact rationals)", cat: DocCat::Eng },
     BuiltinDoc { name: "correlate", sig: "(correlate a b ['full|'same|'valid])", summary: "1D discrete cross-correlation", cat: DocCat::Eng },
     // Units, Uncertainty & Chemistry
+    BuiltinDoc { name: "pct-change", sig: "(pct-change a b)", summary: "Percentage change (b - a) / |a| × 100%", cat: DocCat::Math },
+    BuiltinDoc { name: "pct-diff", sig: "(pct-diff a b)", summary: "Symmetric percentage difference |a - b| / mean(|a|, |b|) × 100%", cat: DocCat::Math },
+    BuiltinDoc { name: "par", sig: "(par z1 z2 ...) | z1 || z2", summary: "Parallel combination 1 / sum(1/z_i) (unit-aware, 0-safe)", cat: DocCat::Eng },
+    BuiltinDoc { name: "e12", sig: "(e12 x)", summary: "Nearest IEC 60063 E12 standard resistor value (unit-aware)", cat: DocCat::Eng },
+    BuiltinDoc { name: "e24", sig: "(e24 x)", summary: "Nearest IEC 60063 E24 standard resistor value (unit-aware)", cat: DocCat::Eng },
+    BuiltinDoc { name: "e96", sig: "(e96 x)", summary: "Nearest IEC 60063 E96 standard resistor value (unit-aware)", cat: DocCat::Eng },
+    BuiltinDoc { name: "r-pair", sig: "(r-pair target)", summary: "Best E24 series or parallel resistor pair matching target", cat: DocCat::Eng },
+    BuiltinDoc { name: "colebrook", sig: "(colebrook Re rel-rough)", summary: "Darcy-Weisbach friction factor via Colebrook-White equation", cat: DocCat::Eng },
+    BuiltinDoc { name: "dew-point", sig: "(dew-point T RH)", summary: "HVAC dew-point temperature (unit-aware for degF/degC/K)", cat: DocCat::Eng },
+    BuiltinDoc { name: "wet-bulb", sig: "(wet-bulb T RH)", summary: "HVAC psychrometric wet-bulb temperature (unit-aware)", cat: DocCat::Eng },
+    BuiltinDoc { name: "air-enthalpy", sig: "(air-enthalpy T RH [P])", summary: "HVAC moist-air specific enthalpy (kJ/kg or BTU/lb)", cat: DocCat::Eng },
+    BuiltinDoc { name: "table", sig: "table(f, start, end, step) | table([f, g], xs)", summary: "Parametric function evaluation table", cat: DocCat::SymStats },
+    BuiltinDoc { name: "amort", sig: "amort(principal, rate, months [, extra])", summary: "Loan amortization schedule table with payment, principal, interest & savings", cat: DocCat::Eng },
+    BuiltinDoc { name: "invest", sig: "invest(initial, monthly, rate, years)", summary: "Compound investment growth schedule table by year", cat: DocCat::Eng },
+    BuiltinDoc { name: "subtotal", sig: "subtotal | (subtotal)", summary: "Running sum of values since last '; ---' section divider", cat: DocCat::Math },
     BuiltinDoc { name: "u", sig: "(u expr unit) | (qty expr unit)", summary: "Attach physical unit (e.g. (u 9.81 m/s^2))", cat: DocCat::Units },
     BuiltinDoc { name: "to", sig: "(to qty unit)", summary: "Convert quantity to compatible unit", cat: DocCat::Units },
     BuiltinDoc { name: "cv", sig: "(cv val from [to] target) | (cv qty target)", summary: "Short alias for conv/convert — convert units (fpm/cfm/gpm/psi/inH2O, compound & English names)", cat: DocCat::Units },
@@ -283,11 +299,20 @@ pub const BUILTIN_DOCS: &[BuiltinDoc] = &[
     // Bitwise, Radix & Formatting
     BuiltinDoc { name: "bit-and", sig: "(bit-and a b ...)", summary: "Bitwise AND on integers", cat: DocCat::Eng },
     BuiltinDoc { name: "bit-or", sig: "(bit-or a b ...)", summary: "Bitwise OR on integers", cat: DocCat::Eng },
-    BuiltinDoc { name: "bit-xor", sig: "(bit-xor a b ...)", summary: "Bitwise XOR on integers", cat: DocCat::Eng },
-    BuiltinDoc { name: "bit-not", sig: "(bit-not a)", summary: "Bitwise NOT (~a = -a - 1)", cat: DocCat::Eng },
-    BuiltinDoc { name: "bit-shl", sig: "(bit-shl a k)", summary: "Left bit shift a << k", cat: DocCat::Eng },
-    BuiltinDoc { name: "bit-shr", sig: "(bit-shr a k)", summary: "Arithmetic right bit shift a >> k", cat: DocCat::Eng },
-    BuiltinDoc { name: "popcount", sig: "(popcount n [bits])", summary: "Count set 1-bits (unsigned mask if bits given)", cat: DocCat::Eng },
+    BuiltinDoc { name: "bit-xor", sig: "(bit-xor a b ...) | a xor b", summary: "Bitwise XOR on integers (alias: xor)", cat: DocCat::Eng },
+    BuiltinDoc { name: "bit-not", sig: "(bit-not a) | ~a", summary: "Bitwise NOT (~a = -a - 1)", cat: DocCat::Eng },
+    BuiltinDoc { name: "bit-shl", sig: "(bit-shl a k) | a << k", summary: "Left bit shift a << k", cat: DocCat::Eng },
+    BuiltinDoc { name: "bit-shr", sig: "(bit-shr a k) | a >> k", summary: "Arithmetic right bit shift a >> k", cat: DocCat::Eng },
+    BuiltinDoc { name: "u8", sig: "(u8 n)", summary: "Wrap integer to unsigned 8-bit [0..255]", cat: DocCat::Eng },
+    BuiltinDoc { name: "i8", sig: "(i8 n)", summary: "Wrap & sign-extend integer to signed 8-bit [-128..127]", cat: DocCat::Eng },
+    BuiltinDoc { name: "u16", sig: "(u16 n)", summary: "Wrap integer to unsigned 16-bit [0..65535]", cat: DocCat::Eng },
+    BuiltinDoc { name: "i16", sig: "(i16 n)", summary: "Wrap & sign-extend integer to signed 16-bit", cat: DocCat::Eng },
+    BuiltinDoc { name: "u32", sig: "(u32 n)", summary: "Wrap integer to unsigned 32-bit", cat: DocCat::Eng },
+    BuiltinDoc { name: "i32", sig: "(i32 n)", summary: "Wrap & sign-extend integer to signed 32-bit", cat: DocCat::Eng },
+    BuiltinDoc { name: "u64", sig: "(u64 n)", summary: "Wrap integer to unsigned 64-bit", cat: DocCat::Eng },
+    BuiltinDoc { name: "i64", sig: "(i64 n)", summary: "Wrap & sign-extend integer to signed 64-bit", cat: DocCat::Eng },
+    BuiltinDoc { name: "bswap", sig: "(bswap n [bits])", summary: "Reverse byte order of 16-, 32-, or 64-bit integer", cat: DocCat::Eng },
+    BuiltinDoc { name: "popcount", sig: "(popcount n [bits])", summary: "Count set 1-bits (unsigned mask if bits given; alias: popcnt)", cat: DocCat::Eng },
     BuiltinDoc { name: "bit-len", sig: "(bit-len n)", summary: "Minimum bit length of integer", cat: DocCat::Eng },
     BuiltinDoc { name: "ctz", sig: "(ctz n [bits])", summary: "Count trailing zero bits", cat: DocCat::Eng },
     BuiltinDoc { name: "ieee754-bits", sig: "(ieee754-bits x ['f64|'f32|'f16])", summary: "IEEE-754 unsigned bit pattern of float", cat: DocCat::Eng },
@@ -979,14 +1004,22 @@ pub fn call_builtin(
                 .ok_or_else(|| Diagnostic::overflow(span, "Date difference overflow"))?;
             Ok(crate::engine::num::make_days_qty(diff))
         }
-        // Units, Uncertainty, Chemistry, Constants
+        // Units, Uncertainty, Chemistry, Constants, Percentage & Field Engineering
         "si" | "si-base" | "dim" | "same-dim?" | "+-" | "val" | "err" | "rel-err"
         | "element" | "molar-mass" | "formula-counts" | "const-info" => {
             eval_science_builtins(name, args, ctx, fmt_opts, span)
         }
-        // Bitwise, Radix & Formatting
-        "bit-and" | "bit-or" | "bit-xor" | "bit-not" | "bit-shl" | "bit-shr"
-        | "popcount" | "bit-len" | "ctz" | "ieee754-bits" | "bits->ieee754"
+        "__pct" | "__add_pct" | "__sub_pct" | "__unc_pct" | "pct-change" | "pct-diff" => {
+            eval_pct_builtins(name, args, ctx, span)
+        }
+        "par" | "e12" | "e24" | "e96" | "r-pair" | "colebrook" | "dew-point" | "wet-bulb"
+        | "air-enthalpy" => eval_field_eng_builtins(name, args, ctx, span),
+        "amort" | "invest" => eval_finance_table_builtins(name, args, ctx, span),
+        // Bitwise, Fixed-Width Casts, Radix & Formatting
+        "bit-and" | "&" | "bit-or" | "|" | "bit-xor" | "xor" | "bit-not" | "~"
+        | "bit-shl" | "<<" | "bit-shr" | ">>"
+        | "u8" | "i8" | "u16" | "i16" | "u32" | "i32" | "u64" | "i64" | "bswap"
+        | "popcount" | "popcnt" | "bit-len" | "ctz" | "ieee754-bits" | "bits->ieee754"
         | "hex" | "bin" | "oct" | "radix" | "sci" | "eng" | "fix" => {
             eval_bitwise_and_format(name, args, ctx, fmt_opts, span)
         }
@@ -1482,29 +1515,29 @@ fn eval_bitwise_and_format(
     span: Span,
 ) -> EvalResult<Val> {
     match op {
-        "bit-and" => {
+        "bit-and" | "&" => {
             if args.is_empty() { return Ok(Val::Int(Integer::from(-1))); }
             let mut acc = expect_int(&args[0], op, span)?.clone();
             for a in &args[1..] { acc &= expect_int(a, op, span)?; }
             Ok(Val::Int(acc))
         }
-        "bit-or" => {
+        "bit-or" | "|" => {
             if args.is_empty() { return Ok(Val::Int(Integer::from(0))); }
             let mut acc = expect_int(&args[0], op, span)?.clone();
             for a in &args[1..] { acc |= expect_int(a, op, span)?; }
             Ok(Val::Int(acc))
         }
-        "bit-xor" => {
+        "bit-xor" | "xor" => {
             if args.is_empty() { return Ok(Val::Int(Integer::from(0))); }
             let mut acc = expect_int(&args[0], op, span)?.clone();
             for a in &args[1..] { acc ^= expect_int(a, op, span)?; }
             Ok(Val::Int(acc))
         }
-        "bit-not" => {
+        "bit-not" | "~" => {
             check_arity(op, args, 1, span)?;
             Ok(Val::Int(!expect_int(&args[0], op, span)?.clone()))
         }
-        "bit-shl" => {
+        "bit-shl" | "<<" => {
             check_arity(op, args, 2, span)?;
             let a = expect_int(&args[0], op, span)?;
             let k = expect_i32(&args[1], op, span)?;
@@ -1514,14 +1547,67 @@ fn eval_bitwise_and_format(
             }
             Ok(Val::Int(a.clone() << (k as u32)))
         }
-        "bit-shr" => {
+        "bit-shr" | ">>" => {
             check_arity(op, args, 2, span)?;
             let a = expect_int(&args[0], op, span)?;
             let k = expect_i32(&args[1], op, span)?;
             if k < 0 { return Err(Diagnostic::domain(span, "'bit-shr' shift count must be non-negative")); }
             Ok(Val::Int(a.clone() >> (k as u32)))
         }
-        "popcount" => {
+        "u8" | "i8" | "u16" | "i16" | "u32" | "i32" | "u64" | "i64" => {
+            check_arity(op, args, 1, span)?;
+            let n = expect_int(&args[0], op, span)?;
+            let (bits, signed): (u32, bool) = match op {
+                "u8" => (8, false),
+                "i8" => (8, true),
+                "u16" => (16, false),
+                "i16" => (16, true),
+                "u32" => (32, false),
+                "i32" => (32, true),
+                "u64" => (64, false),
+                "i64" => (64, true),
+                _ => unreachable!(),
+            };
+            let modulus = Integer::from(1) << bits;
+            let mask = modulus.clone() - 1;
+            let wrapped = n.clone() & mask;
+            if signed {
+                let sign_bit = Integer::from(1) << (bits - 1);
+                if wrapped >= sign_bit {
+                    return Ok(Val::Int(wrapped - modulus));
+                }
+            }
+            Ok(Val::Int(wrapped))
+        }
+        "bswap" => {
+            if args.is_empty() || args.len() > 2 {
+                return Err(Diagnostic::arity(span, "bswap", "1 or 2", args.len()));
+            }
+            let n = expect_int(&args[0], "bswap", span)?;
+            let bits = if let Some(b) = args.get(1) {
+                expect_i32(b, "bswap", span)?
+            } else {
+                32
+            };
+            if !matches!(bits, 16 | 32 | 64) {
+                return Err(Diagnostic::domain(
+                    span,
+                    "'bswap' bit width must be 16, 32, or 64",
+                ));
+            }
+            let mask: Integer = (Integer::from(1) << (bits as u32)) - 1;
+            let masked: Integer = n.clone() & mask;
+            let low = masked
+                .to_u64()
+                .ok_or_else(|| Diagnostic::domain(span, "'bswap' width must be 16, 32, or 64"))?;
+            let swapped: u64 = match bits {
+                16 => u64::from((low as u16).swap_bytes()),
+                32 => u64::from((low as u32).swap_bytes()),
+                _ => low.swap_bytes(),
+            };
+            Ok(Val::Int(Integer::from(swapped)))
+        }
+        "popcount" | "popcnt" => {
             if args.is_empty() || args.len() > 2 { return Err(Diagnostic::arity(span, op, "1 or 2", args.len())); }
             let mut n = expect_int(&args[0], op, span)?.clone();
             if let Some(bv) = args.get(1) {
@@ -1693,8 +1779,16 @@ fn eval_collections_and_preds(op: &str, args: &[Val], ctx: NumCtx, span: Span) -
         }
         "nth" => {
             check_arity(op, args, 2, span)?;
-            let seq = expect_seq(&args[0], op, span)?;
             let idx = args[1].as_usize().ok_or_else(|| Diagnostic::domain(span, "'nth' index must be non-negative integer"))?;
+            if let Val::Table(t) = &args[0] {
+                return t
+                    .rows
+                    .get(idx)
+                    .cloned()
+                    .map(Val::Vec)
+                    .ok_or_else(|| Diagnostic::domain(span, format!("Row index {idx} out of bounds (rows {})", t.rows.len())));
+            }
+            let seq = expect_seq(&args[0], op, span)?;
             seq.get(idx).cloned().ok_or_else(|| Diagnostic::domain(span, format!("Index {idx} out of bounds (length {})", seq.len())))
         }
         "last" => {
@@ -1709,6 +1803,7 @@ fn eval_collections_and_preds(op: &str, args: &[Val], ctx: NumCtx, span: Span) -
                 Val::List(xs) | Val::Vec(xs) => xs.len(),
                 Val::Str(s) => s.chars().count(),
                 Val::Matrix(m) => m.rows,
+                Val::Table(t) => t.rows.len(),
                 other => return Err(Diagnostic::type_err(span, format!("'{op}' expects sequence or string, got '{}'", other.type_name()))),
             };
             Ok(Val::Int(Integer::from(n)))
@@ -1893,6 +1988,7 @@ fn eval_collections_and_preds(op: &str, args: &[Val], ctx: NumCtx, span: Span) -
         "empty?" | "null?" => { check_arity(op, args, 1, span)?; Ok(Val::Bool(matches!(&args[0], Val::Nil) || matches!(&args[0], Val::List(xs) | Val::Vec(xs) if xs.is_empty()))) }
         "vec?" => { check_arity(op, args, 1, span)?; Ok(Val::Bool(matches!(args[0], Val::Vec(_)))) }
         "mat?" => { check_arity(op, args, 1, span)?; Ok(Val::Bool(matches!(args[0], Val::Matrix(_)))) }
+        "table?" => { check_arity(op, args, 1, span)?; Ok(Val::Bool(matches!(args[0], Val::Table(_)))) }
         "string?" => { check_arity(op, args, 1, span)?; Ok(Val::Bool(matches!(args[0], Val::Str(_)))) }
         "symbol?" => { check_arity(op, args, 1, span)?; Ok(Val::Bool(matches!(args[0], Val::Sym(_)))) }
         "bool?" => { check_arity(op, args, 1, span)?; Ok(Val::Bool(matches!(args[0], Val::Bool(_)))) }
@@ -1906,5 +2002,818 @@ fn eval_collections_and_preds(op: &str, args: &[Val], ctx: NumCtx, span: Span) -
         "even?" => { check_arity(op, args, 1, span)?; Ok(Val::Bool(expect_int(&args[0], "even?", span)?.is_even())) }
         "odd?" => { check_arity(op, args, 1, span)?; Ok(Val::Bool(expect_int(&args[0], "odd?", span)?.is_odd())) }
         _ => Err(Diagnostic::unbound(span, format!("Unknown builtin '{op}'"))),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Percentage & Relative Tolerance Builtins
+// ---------------------------------------------------------------------------
+
+fn make_pct_qty(scalar: Val) -> Val {
+    Val::Qty(Quantity {
+        mag: Box::new(scalar),
+        dim: DimVec::ZERO,
+        tag: UnitTag::None,
+        disp_scale: crate::engine::units::ScaleVal::Exact(crate::engine::big::Rational::from((1, 100))),
+        disp_offset: None,
+        disp_ascii: "pct".to_string(),
+        disp_pretty: "%".to_string(),
+    })
+}
+
+fn eval_pct_builtins(op: &str, args: &[Val], ctx: NumCtx, span: Span) -> EvalResult<Val> {
+    match op {
+        "__pct" => {
+            check_arity(op, args, 1, span)?;
+            let f = expect_float(&args[0], ctx.prec, "%", span)?;
+            Ok(Val::Float(f / 100))
+        }
+        "__add_pct" | "__sub_pct" => {
+            check_arity(op, args, 2, span)?;
+            let frac = div_vals(&args[1], &Val::Int(Integer::from(100)), ctx, span)?;
+            let delta = mul_vals(&args[0], &frac, ctx, span)?;
+            if op == "__add_pct" {
+                add_vals(&args[0], &delta, ctx, span)
+            } else {
+                sub_vals(&args[0], &delta, ctx, span)
+            }
+        }
+        "__unc_pct" => {
+            check_arity(op, args, 2, span)?;
+            let pf = expect_float(&args[1], ctx.prec, "+-", span)?.abs() / 100;
+            if let Val::Qty(q) = &args[0] {
+                let vf = expect_float(&q.mag, ctx.prec, "+-", span)?;
+                let ef = vf.clone().abs() * pf;
+                let mut out = q.clone();
+                out.mag = Box::new(Val::Unc(UncVal { val: vf, err: ef }));
+                Ok(Val::Qty(out))
+            } else {
+                let vf = expect_float(&args[0], ctx.prec, "+-", span)?;
+                let ef = vf.clone().abs() * pf;
+                Ok(Val::Unc(UncVal { val: vf, err: ef }))
+            }
+        }
+        "pct-change" => {
+            check_arity(op, args, 2, span)?;
+            let diff = sub_vals(&args[1], &args[0], ctx, span)?;
+            let denom = abs_val(&args[0], ctx, span)?;
+            let ratio = div_vals(&diff, &denom, ctx, span)?;
+            let scalar = match ratio {
+                Val::Qty(q) if q.dim.is_zero() => *q.mag,
+                other => other,
+            };
+            Ok(make_pct_qty(scalar))
+        }
+        "pct-diff" => {
+            check_arity(op, args, 2, span)?;
+            let diff = abs_val(&sub_vals(&args[0], &args[1], ctx, span)?, ctx, span)?;
+            let sum_abs = add_vals(&abs_val(&args[0], ctx, span)?, &abs_val(&args[1], ctx, span)?, ctx, span)?;
+            let avg = div_vals(&sum_abs, &Val::Int(Integer::from(2)), ctx, span)?;
+            let ratio = div_vals(&diff, &avg, ctx, span)?;
+            let scalar = match ratio {
+                Val::Qty(q) if q.dim.is_zero() => *q.mag,
+                other => other,
+            };
+            Ok(make_pct_qty(scalar))
+        }
+        _ => unreachable!(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Field Engineering Pack: Parallel `par`, E12/E24/E96, `r-pair`, Colebrook, HVAC Psychrometrics
+// ---------------------------------------------------------------------------
+
+const E12_SERIES: &[f64] = &[1.0, 1.2, 1.5, 1.8, 2.2, 2.7, 3.3, 3.9, 4.7, 5.6, 6.8, 8.2];
+const E24_SERIES: &[f64] = &[
+    1.0, 1.1, 1.2, 1.3, 1.5, 1.6, 1.8, 2.0, 2.2, 2.4, 2.7, 3.0,
+    3.3, 3.6, 3.9, 4.3, 4.7, 5.1, 5.6, 6.2, 6.8, 7.5, 8.2, 9.1,
+];
+const E96_SERIES: &[f64] = &[
+    1.00, 1.02, 1.05, 1.07, 1.10, 1.13, 1.15, 1.18, 1.21, 1.24, 1.27, 1.30,
+    1.33, 1.37, 1.40, 1.43, 1.47, 1.50, 1.54, 1.58, 1.62, 1.65, 1.69, 1.74,
+    1.78, 1.82, 1.87, 1.91, 1.96, 2.00, 2.05, 2.10, 2.15, 2.21, 2.26, 2.32,
+    2.37, 2.43, 2.49, 2.55, 2.61, 2.67, 2.74, 2.80, 2.87, 2.94, 3.01, 3.09,
+    3.16, 3.24, 3.32, 3.40, 3.48, 3.57, 3.65, 3.74, 3.83, 3.92, 4.02, 4.12,
+    4.22, 4.32, 4.42, 4.53, 4.64, 4.75, 4.87, 4.99, 5.11, 5.23, 5.36, 5.49,
+    5.62, 5.76, 5.90, 6.04, 6.19, 6.34, 6.49, 6.65, 6.81, 6.98, 7.15, 7.32,
+    7.50, 7.68, 7.87, 8.06, 8.25, 8.45, 8.66, 8.87, 9.09, 9.31, 9.53, 9.76,
+];
+
+fn nearest_e_series(val: f64, series: &[f64]) -> f64 {
+    let exp = val.log10().floor();
+    let decade = 10.0_f64.powf(exp);
+    let mut best = series[0] * decade;
+    let mut best_err = (val - best).abs();
+    for &shift in &[-1.0_f64, 0.0, 1.0] {
+        let d = 10.0_f64.powf(exp + shift);
+        for &m in series {
+            let cand = m * d;
+            let err = (val - cand).abs();
+            if err < best_err {
+                best_err = err;
+                best = cand;
+            }
+        }
+    }
+    // Eliminate binary float noise like `4699.999999999999`
+    let sig_scale = 10.0_f64.powf(3.0 - best.log10().floor());
+    (best * sig_scale).round() / sig_scale
+}
+
+fn clean_e_val(x: f64, prec: u32) -> Val {
+    let r = x.round();
+    if (x - r).abs() <= 1e-9 * x.abs().max(1.0) && r.abs() < 1e15 {
+        Val::Int(Integer::from(r as i64))
+    } else {
+        Val::Float(Float::with_val(prec, x))
+    }
+}
+
+fn val_is_zero_numeric(v: &Val) -> bool {
+    match v {
+        Val::Int(n) => *n == 0,
+        Val::Rat(r) => *r == 0,
+        Val::Float(f) => f.is_zero(),
+        Val::Qty(q) => val_is_zero_numeric(&q.mag),
+        _ => false,
+    }
+}
+
+fn extract_temp_c(v: &Val, prec: u32, op: &str, span: Span) -> EvalResult<(f64, Option<String>)> {
+    match v {
+        Val::Qty(q) => {
+            if q.dim != (DimVec { e: [0, 0, 0, 0, 1, 0, 0, 0, 0] }) {
+                return Err(Diagnostic::dimension(
+                    span,
+                    format!("'{op}' expects a temperature (degC, degF, K) or bare °C number, got [{}]", q.disp_pretty),
+                ));
+            }
+            let k = q
+                .mag
+                .to_float(prec)
+                .ok_or_else(|| Diagnostic::type_err(span, format!("'{op}' temperature must be real")))?
+                .to_f64();
+            let tc = k - 273.15;
+            Ok((tc, Some(q.disp_ascii.clone())))
+        }
+        other => {
+            let tc = expect_float(other, prec, op, span)?.to_f64();
+            Ok((tc, None))
+        }
+    }
+}
+
+fn wrap_temp_c(tc: f64, unit_opt: Option<&str>, prec: u32, span: Span) -> EvalResult<Val> {
+    let Some(u_str) = unit_opt else {
+        return Ok(Val::Float(Float::with_val(prec, tc)));
+    };
+    let (val_in_u, target_u) = match u_str {
+        "degF" => (tc * 9.0 / 5.0 + 32.0, "degF"),
+        "K" => (tc + 273.15, "K"),
+        "degR" => ((tc + 273.15) * 9.0 / 5.0, "degR"),
+        _ => (tc, "degC"),
+    };
+    let pu = parse_unit_expr(target_u, prec, span)?;
+    Ok(crate::engine::value::make_quantity_from_unit(
+        Val::Float(Float::with_val(prec, val_in_u)),
+        &pu,
+        prec,
+    ))
+}
+
+fn extract_rh_pct(v: &Val, prec: u32, op: &str, span: Span) -> EvalResult<f64> {
+    let rh = match v {
+        Val::Qty(q) if q.dim.is_zero() => {
+            quantity_display_magnitude(q, prec)
+                .to_float(prec)
+                .ok_or_else(|| Diagnostic::type_err(span, format!("'{op}' RH must be real")))?
+                .to_f64()
+        }
+        other => expect_float(other, prec, op, span)?.to_f64(),
+    };
+    if !rh.is_finite() || rh <= 0.0 || rh > 100.0 {
+        return Err(Diagnostic::domain(
+            span,
+            format!("'{op}' relative humidity RH must be in (0, 100]%"),
+        ));
+    }
+    Ok(rh)
+}
+
+fn eval_field_eng_builtins(op: &str, args: &[Val], ctx: NumCtx, span: Span) -> EvalResult<Val> {
+    match op {
+        "par" => {
+            if args.is_empty() {
+                return Err(Diagnostic::arity(span, "par", "at least 1", 0));
+            }
+            if args.len() == 1 {
+                return Ok(args[0].clone());
+            }
+            if let Val::Qty(first_q) = &args[0] {
+                for a in &args[1..] {
+                    match a {
+                        Val::Qty(q) if q.dim == first_q.dim => {}
+                        Val::Qty(q) => {
+                            return Err(Diagnostic::dimension(
+                                span,
+                                format!(
+                                    "Incompatible units in parallel '||': [{}] and [{}]",
+                                    first_q.disp_pretty, q.disp_pretty
+                                ),
+                            ));
+                        }
+                        _ => {
+                            return Err(Diagnostic::dimension(
+                                span,
+                                format!(
+                                    "Incompatible units in parallel '||': [{}] and dimensionless scalar",
+                                    first_q.disp_pretty
+                                ),
+                            ));
+                        }
+                    }
+                }
+                if args.iter().any(val_is_zero_numeric) {
+                    let mut out = first_q.clone();
+                    out.mag = Box::new(Val::Int(Integer::from(0)));
+                    return Ok(Val::Qty(out));
+                }
+                let one = Val::Int(Integer::from(1));
+                let mut inv_sum = Val::Int(Integer::from(0));
+                for a in args {
+                    if let Val::Qty(q) = a {
+                        let recip = div_vals(&one, &q.mag, ctx, span)?;
+                        inv_sum = add_vals(&inv_sum, &recip, ctx, span)?;
+                    }
+                }
+                let res_mag = div_vals(&one, &inv_sum, ctx, span)?;
+                let mut out = first_q.clone();
+                out.mag = Box::new(res_mag);
+                return Ok(Val::Qty(out));
+            }
+            if args.iter().any(val_is_zero_numeric) {
+                return Ok(Val::Int(Integer::from(0)));
+            }
+            let one = Val::Int(Integer::from(1));
+            let mut inv_sum = Val::Int(Integer::from(0));
+            for a in args {
+                let recip = div_vals(&one, a, ctx, span)?;
+                inv_sum = add_vals(&inv_sum, &recip, ctx, span)?;
+            }
+            div_vals(&one, &inv_sum, ctx, span)
+        }
+        "e12" | "e24" | "e96" => {
+            check_arity(op, args, 1, span)?;
+            let series = match op {
+                "e12" => E12_SERIES,
+                "e24" => E24_SERIES,
+                _ => E96_SERIES,
+            };
+            if let Val::Qty(q) = &args[0] {
+                let disp = quantity_display_magnitude(q, ctx.prec)
+                    .to_float(ctx.prec)
+                    .ok_or_else(|| Diagnostic::type_err(span, format!("'{op}' expects a real number")))?
+                    .to_f64();
+                if !disp.is_finite() || disp <= 0.0 {
+                    return Err(Diagnostic::domain(span, format!("'{op}' expects a positive value")));
+                }
+                let snapped_disp = nearest_e_series(disp, series);
+                let pu = parse_unit_expr(&q.disp_ascii, ctx.prec, span)?;
+                return Ok(crate::engine::value::make_quantity_from_unit(
+                    clean_e_val(snapped_disp, ctx.prec),
+                    &pu,
+                    ctx.prec,
+                ));
+            }
+            let x = expect_float(&args[0], ctx.prec, op, span)?.to_f64();
+            if !x.is_finite() || x <= 0.0 {
+                return Err(Diagnostic::domain(span, format!("'{op}' expects a positive value")));
+            }
+            Ok(clean_e_val(nearest_e_series(x, series), ctx.prec))
+        }
+        "r-pair" => {
+            check_arity(op, args, 1, span)?;
+            let target = match &args[0] {
+                Val::Qty(q) => q
+                    .mag
+                    .to_float(ctx.prec)
+                    .ok_or_else(|| Diagnostic::type_err(span, "'r-pair' expects a real resistance"))?
+                    .to_f64(),
+                other => expect_float(other, ctx.prec, op, span)?.to_f64(),
+            };
+            if !target.is_finite() || target <= 0.0 {
+                return Err(Diagnostic::domain(span, "'r-pair' requires a positive target resistance"));
+            }
+            let base_exp = target.log10().floor() as i32;
+            let mut cands = Vec::with_capacity(E24_SERIES.len() * 5);
+            for dec in (base_exp - 2)..=(base_exp + 2) {
+                let scale = 10.0_f64.powi(dec);
+                for &m in E24_SERIES {
+                    cands.push(m * scale);
+                }
+            }
+            let mut best_err = f64::INFINITY;
+            let mut best_r1 = 0.0_f64;
+            let mut best_r2 = 0.0_f64;
+            let mut best_val = 0.0_f64;
+            let mut best_parallel = false;
+            for (i, &r1) in cands.iter().enumerate() {
+                for &r2 in &cands[i..] {
+                    let s_val = r1 + r2;
+                    let s_err = (s_val - target).abs() / target;
+                    if s_err < best_err {
+                        best_err = s_err;
+                        best_r1 = r1;
+                        best_r2 = r2;
+                        best_val = s_val;
+                        best_parallel = false;
+                    }
+                    let p_val = (r1 * r2) / (r1 + r2);
+                    let p_err = (p_val - target).abs() / target;
+                    if p_err < best_err {
+                        best_err = p_err;
+                        best_r1 = r1;
+                        best_r2 = r2;
+                        best_val = p_val;
+                        best_parallel = true;
+                    }
+                }
+            }
+            let fmt_r = |r: f64| {
+                let rounded = r.round();
+                if (r - rounded).abs() <= 1e-6 * r.abs().max(1.0) {
+                    format!("{}", rounded as i64)
+                } else {
+                    format!("{r:.4}")
+                }
+            };
+            let kind = if best_parallel { "parallel" } else { "series" };
+            let sym = if best_parallel { "||" } else { "+" };
+            Ok(Val::Str(format!(
+                "{} {sym} {} = {} ({kind}, err {:.3}%)",
+                fmt_r(best_r1),
+                fmt_r(best_r2),
+                fmt_r(best_val),
+                best_err * 100.0
+            )))
+        }
+        "colebrook" => {
+            check_arity(op, args, 2, span)?;
+            let re = expect_float(&args[0], ctx.prec, op, span)?.to_f64();
+            let rel_rough = expect_float(&args[1], ctx.prec, op, span)?.to_f64();
+            if !re.is_finite() || re <= 0.0 {
+                return Err(Diagnostic::domain(span, "'colebrook' Reynolds number Re must be positive"));
+            }
+            if !rel_rough.is_finite() || rel_rough < 0.0 {
+                return Err(Diagnostic::domain(span, "'colebrook' relative roughness must be non-negative"));
+            }
+            if re < 2300.0 {
+                return Ok(Val::Float(Float::with_val(ctx.prec, 64.0 / re)));
+            }
+            // Haaland initial guess, then bounded fixed-point / Halley iterations
+            let inv_sqrt_init =
+                -1.8 * ((rel_rough / 3.7).powf(1.11) + 6.9 / re).log10();
+            let mut inv_sqrt = if inv_sqrt_init.is_finite() && inv_sqrt_init > 0.0 {
+                inv_sqrt_init
+            } else {
+                7.0
+            };
+            for _ in 0..64 {
+                let next = -2.0 * (rel_rough / 3.7 + 2.51 * inv_sqrt / re).log10();
+                if !next.is_finite() {
+                    break;
+                }
+                if (next - inv_sqrt).abs() < 1e-14 * next.abs().max(1.0) {
+                    inv_sqrt = next;
+                    break;
+                }
+                inv_sqrt = next;
+            }
+            let f = 1.0 / (inv_sqrt * inv_sqrt);
+            Ok(Val::Float(Float::with_val(ctx.prec, f)))
+        }
+        "dew-point" => {
+            check_arity(op, args, 2, span)?;
+            let (tc, unit_opt) = extract_temp_c(&args[0], ctx.prec, op, span)?;
+            let rh = extract_rh_pct(&args[1], ctx.prec, op, span)?;
+            if !(-100.0..=150.0).contains(&tc) {
+                return Err(Diagnostic::domain(span, "'dew-point' temperature out of physical range"));
+            }
+            let a = 17.625_f64;
+            let b = 243.04_f64;
+            let alpha = (rh / 100.0).ln() + (a * tc) / (b + tc);
+            let td_c = (b * alpha) / (a - alpha);
+            wrap_temp_c(td_c, unit_opt.as_deref(), ctx.prec, span)
+        }
+        "wet-bulb" => {
+            check_arity(op, args, 2, span)?;
+            let (tc, unit_opt) = extract_temp_c(&args[0], ctx.prec, op, span)?;
+            let rh = extract_rh_pct(&args[1], ctx.prec, op, span)?;
+            if !(-50.0..=100.0).contains(&tc) {
+                return Err(Diagnostic::domain(span, "'wet-bulb' temperature out of physical range"));
+            }
+            // Stull (2011) empirical wet-bulb formula
+            let tw_c = tc * (0.151_977 * (rh + 8.313_659).sqrt()).atan()
+                + (tc + rh).atan()
+                - (rh - 1.676_331).atan()
+                + 0.003_918_38 * rh.powf(1.5) * (0.023_101 * rh).atan()
+                - 4.686_035;
+            wrap_temp_c(tw_c, unit_opt.as_deref(), ctx.prec, span)
+        }
+        "air-enthalpy" => {
+            if args.len() < 2 || args.len() > 3 {
+                return Err(Diagnostic::arity(span, "air-enthalpy", "2 or 3", args.len()));
+            }
+            let (tc, unit_opt) = extract_temp_c(&args[0], ctx.prec, op, span)?;
+            let rh = extract_rh_pct(&args[1], ctx.prec, op, span)?;
+            let p_kpa = if let Some(p_arg) = args.get(2) {
+                match p_arg {
+                    Val::Qty(q) => {
+                        if q.dim != (DimVec { e: [-1, 1, -2, 0, 0, 0, 0, 0, 0] }) {
+                            return Err(Diagnostic::dimension(span, "'air-enthalpy' 3rd argument must be Pressure"));
+                        }
+                        q.mag
+                            .to_float(ctx.prec)
+                            .ok_or_else(|| Diagnostic::type_err(span, "'air-enthalpy' pressure must be real"))?
+                            .to_f64()
+                            / 1000.0
+                    }
+                    other => expect_float(other, ctx.prec, op, span)?.to_f64(),
+                }
+            } else {
+                101.325
+            };
+            let p_ws = 0.610_94 * (17.625 * tc / (tc + 243.04)).exp();
+            let p_w = (rh / 100.0) * p_ws;
+            if p_kpa <= p_w {
+                return Err(Diagnostic::domain(span, "'air-enthalpy' pressure must exceed vapor pressure"));
+            }
+            let w = 0.621_945 * p_w / (p_kpa - p_w);
+            match unit_opt.as_deref() {
+                Some("degF" | "degR") => {
+                    let tf = tc * 9.0 / 5.0 + 32.0;
+                    let h_btu_lb = 0.240 * tf + w * (1061.0 + 0.444 * tf);
+                    let pu = parse_unit_expr("BTU/lb", ctx.prec, span)?;
+                    Ok(crate::engine::value::make_quantity_from_unit(
+                        Val::Float(Float::with_val(ctx.prec, h_btu_lb)),
+                        &pu,
+                        ctx.prec,
+                    ))
+                }
+                Some(_) => {
+                    let h_kj_kg = 1.006 * tc + w * (2501.0 + 1.86 * tc);
+                    let pu = parse_unit_expr("kJ/kg", ctx.prec, span)?;
+                    Ok(crate::engine::value::make_quantity_from_unit(
+                        Val::Float(Float::with_val(ctx.prec, h_kj_kg)),
+                        &pu,
+                        ctx.prec,
+                    ))
+                }
+                None => {
+                    let h_kj_kg = 1.006 * tc + w * (2501.0 + 1.86 * tc);
+                    Ok(Val::Float(Float::with_val(ctx.prec, h_kj_kg)))
+                }
+            }
+        }
+        _ => unreachable!(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Financial Schedule Tables: `amort` & `invest`
+// ---------------------------------------------------------------------------
+
+fn clean_money_zero(x: f64) -> f64 {
+    if x.abs() < 1e-11 { 0.0 } else { x }
+}
+
+fn extract_money_f64(
+    v: &Val,
+    ref_currency: Option<&Quantity>,
+    prec: u32,
+    op: &str,
+    arg_label: &str,
+    span: Span,
+) -> EvalResult<f64> {
+    match v {
+        Val::Qty(q) => {
+            if q.dim != DimVec::CURRENCY {
+                return Err(Diagnostic::dimension(
+                    span,
+                    format!(
+                        "'{op}' {arg_label} must be a scalar or currency, got [{}]",
+                        q.disp_pretty
+                    ),
+                ));
+            }
+            let mag_val = if let Some(ref_q) = ref_currency {
+                let converted = Quantity {
+                    mag: q.mag.clone(),
+                    dim: q.dim,
+                    tag: ref_q.tag,
+                    disp_scale: ref_q.disp_scale.clone(),
+                    disp_offset: None,
+                    disp_ascii: ref_q.disp_ascii.clone(),
+                    disp_pretty: ref_q.disp_pretty.clone(),
+                };
+                quantity_display_magnitude(&converted, prec)
+            } else {
+                quantity_display_magnitude(q, prec)
+            };
+            let f = mag_val
+                .to_float(prec)
+                .ok_or_else(|| Diagnostic::type_err(span, format!("'{op}' {arg_label} must be real")))?
+                .to_f64();
+            if !f.is_finite() {
+                return Err(Diagnostic::domain(span, format!("'{op}' {arg_label} must be finite")));
+            }
+            Ok(f)
+        }
+        other => {
+            let f = expect_float(other, prec, op, span)?.to_f64();
+            if !f.is_finite() {
+                return Err(Diagnostic::domain(span, format!("'{op}' {arg_label} must be finite")));
+            }
+            Ok(f)
+        }
+    }
+}
+
+fn extract_rate_f64(v: &Val, prec: u32, op: &str, span: Span) -> EvalResult<f64> {
+    let f = match v {
+        Val::Qty(q) if q.dim.is_zero() => q
+            .mag
+            .to_float(prec)
+            .ok_or_else(|| Diagnostic::type_err(span, format!("'{op}' annual rate must be real")))?
+            .to_f64(),
+        Val::Qty(q) => {
+            return Err(Diagnostic::dimension(
+                span,
+                format!(
+                    "'{op}' annual rate must be dimensionless or percent, got [{}]",
+                    q.disp_pretty
+                ),
+            ));
+        }
+        other => expect_float(other, prec, op, span)?.to_f64(),
+    };
+    if !f.is_finite() {
+        return Err(Diagnostic::domain(span, format!("'{op}' annual rate must be finite")));
+    }
+    Ok(f)
+}
+
+fn extract_bounded_count(
+    v: &Val,
+    min: usize,
+    max: usize,
+    prec: u32,
+    op: &str,
+    label: &str,
+    span: Span,
+) -> EvalResult<usize> {
+    if let Some(n) = v.as_usize() {
+        if (min..=max).contains(&n) {
+            return Ok(n);
+        }
+        return Err(Diagnostic::domain(
+            span,
+            format!("'{op}' {label} must be an integer in {min}..={max}, got {n}"),
+        ));
+    }
+    let f = expect_float(v, prec, op, span)?.to_f64();
+    if f.is_finite() && (f - f.round()).abs() < 1e-9 && f >= min as f64 && f <= max as f64 {
+        return Ok(f.round() as usize);
+    }
+    Err(Diagnostic::domain(
+        span,
+        format!("'{op}' {label} must be an integer in {min}..={max}"),
+    ))
+}
+
+fn simulate_amort_totals(
+    principal: f64,
+    monthly_rate: f64,
+    months: usize,
+    base_pmt: f64,
+) -> (f64, usize) {
+    let mut balance = principal;
+    let mut total_interest = 0.0_f64;
+    let mut actual_months = 0usize;
+    let limit = months.min(MAX_AMORT_MONTHS);
+    for mo in 1..=limit {
+        if balance <= 1e-9 {
+            break;
+        }
+        let interest = balance * monthly_rate;
+        let desired_principal = base_pmt - interest;
+        if mo == limit || desired_principal >= balance - 1e-9 {
+            total_interest += interest;
+            actual_months = mo;
+            break;
+        }
+        balance -= desired_principal;
+        total_interest += interest;
+        actual_months = mo;
+    }
+    (clean_money_zero(total_interest), actual_months)
+}
+
+fn eval_finance_table_builtins(
+    op: &str,
+    args: &[Val],
+    ctx: NumCtx,
+    span: Span,
+) -> EvalResult<Val> {
+    match op {
+        "amort" => {
+            if args.len() < 3 || args.len() > 4 {
+                return Err(Diagnostic::arity(span, "amort", "3 or 4", args.len()));
+            }
+            let ref_cur = match &args[0] {
+                Val::Qty(q) if q.dim == DimVec::CURRENCY => Some(q),
+                _ => None,
+            };
+            let principal = extract_money_f64(&args[0], None, ctx.prec, "amort", "principal", span)?;
+            if principal <= 0.0 {
+                return Err(Diagnostic::domain(span, "'amort' principal must be positive"));
+            }
+            let annual_rate = extract_rate_f64(&args[1], ctx.prec, "amort", span)?;
+            if annual_rate < 0.0 {
+                return Err(Diagnostic::domain(span, "'amort' annual rate must be non-negative"));
+            }
+            let months =
+                extract_bounded_count(&args[2], 1, MAX_AMORT_MONTHS, ctx.prec, "amort", "months", span)?;
+            let extra_pmt = if let Some(extra_arg) = args.get(3) {
+                let extra =
+                    extract_money_f64(extra_arg, ref_cur, ctx.prec, "amort", "extra_pmt", span)?;
+                if extra < 0.0 {
+                    return Err(Diagnostic::domain(
+                        span,
+                        "'amort' extra_pmt must be non-negative",
+                    ));
+                }
+                extra
+            } else {
+                0.0
+            };
+
+            let monthly_rate = annual_rate / 12.0;
+            let base_pmt = if monthly_rate == 0.0 {
+                principal / (months as f64)
+            } else {
+                let factor = (1.0 + monthly_rate).powi(months as i32);
+                if !factor.is_finite() || factor <= 1.0 {
+                    return Err(Diagnostic::overflow(
+                        span,
+                        "'amort' interest rate and term overflowed",
+                    ));
+                }
+                principal * (monthly_rate * factor) / (factor - 1.0)
+            };
+            if !base_pmt.is_finite() {
+                return Err(Diagnostic::overflow(span, "'amort' payment overflowed"));
+            }
+
+            let limit = months.min(MAX_AMORT_MONTHS);
+            let mut rows = Vec::with_capacity(limit);
+            let mut balance = principal;
+            let mut total_interest = 0.0_f64;
+
+            for mo in 1..=limit {
+                if balance <= 1e-9 {
+                    break;
+                }
+                let interest = balance * monthly_rate;
+                let desired_principal = (base_pmt - interest) + extra_pmt;
+                let (payment, principal_paid) = if mo == limit || desired_principal >= balance - 1e-9
+                {
+                    let p_paid = balance;
+                    balance = 0.0;
+                    (p_paid + interest, p_paid)
+                } else {
+                    balance -= desired_principal;
+                    (base_pmt + extra_pmt, desired_principal)
+                };
+                total_interest += interest;
+                rows.push(vec![
+                    Val::Int(Integer::from(mo)),
+                    Val::Float(Float::with_val(ctx.prec, clean_money_zero(payment))),
+                    Val::Float(Float::with_val(ctx.prec, clean_money_zero(principal_paid))),
+                    Val::Float(Float::with_val(ctx.prec, clean_money_zero(interest))),
+                    Val::Float(Float::with_val(ctx.prec, clean_money_zero(balance))),
+                ]);
+                if balance == 0.0 {
+                    break;
+                }
+            }
+
+            let total_interest = clean_money_zero(total_interest);
+            let summary = if extra_pmt > 0.0 {
+                let (base_interest, base_months) =
+                    simulate_amort_totals(principal, monthly_rate, limit, base_pmt);
+                let interest_saved = clean_money_zero((base_interest - total_interest).max(0.0));
+                let months_saved = base_months.saturating_sub(rows.len());
+                format!(
+                    "Pmt: {base_pmt:.2} · Int: {total_interest:.2} · Saved: {interest_saved:.2} ({months_saved} mo)"
+                )
+            } else {
+                format!("Pmt: {base_pmt:.2} · Int: {total_interest:.2}")
+            };
+
+            Ok(Val::Table(TableVal {
+                headers: vec![
+                    "Mo".to_string(),
+                    "Payment".to_string(),
+                    "Principal".to_string(),
+                    "Interest".to_string(),
+                    "Balance".to_string(),
+                ],
+                rows,
+                summary: Some(summary),
+                fixed_decimals: Some(2),
+            }))
+        }
+        "invest" => {
+            check_arity(op, args, 4, span)?;
+            let ref_cur = match &args[0] {
+                Val::Qty(q) if q.dim == DimVec::CURRENCY => Some(q),
+                _ => None,
+            };
+            let initial = extract_money_f64(&args[0], None, ctx.prec, "invest", "initial", span)?;
+            if initial < 0.0 {
+                return Err(Diagnostic::domain(span, "'invest' initial amount must be non-negative"));
+            }
+            let monthly_contrib =
+                extract_money_f64(&args[1], ref_cur, ctx.prec, "invest", "monthly_contrib", span)?;
+            if monthly_contrib < 0.0 {
+                return Err(Diagnostic::domain(
+                    span,
+                    "'invest' monthly contribution must be non-negative",
+                ));
+            }
+            let annual_rate = extract_rate_f64(&args[2], ctx.prec, "invest", span)?;
+            if annual_rate < -1.0 {
+                return Err(Diagnostic::domain(
+                    span,
+                    "'invest' annual rate must be >= -100%",
+                ));
+            }
+            let years = extract_bounded_count(
+                &args[3],
+                1,
+                MAX_INVEST_YEARS,
+                ctx.prec,
+                "invest",
+                "years",
+                span,
+            )?;
+
+            let monthly_rate = annual_rate / 12.0;
+            let limit = years.min(MAX_INVEST_YEARS);
+            let mut rows = Vec::with_capacity(limit);
+            let mut balance = initial;
+            let mut contributed = initial;
+
+            for yr in 1..=limit {
+                for _ in 0..12 {
+                    balance = balance * (1.0 + monthly_rate) + monthly_contrib;
+                    contributed += monthly_contrib;
+                }
+                if !balance.is_finite() {
+                    return Err(Diagnostic::overflow(span, "'invest' balance overflowed"));
+                }
+                let growth = clean_money_zero(balance - contributed);
+                rows.push(vec![
+                    Val::Int(Integer::from(yr)),
+                    Val::Float(Float::with_val(ctx.prec, clean_money_zero(contributed))),
+                    Val::Float(Float::with_val(ctx.prec, growth)),
+                    Val::Float(Float::with_val(ctx.prec, clean_money_zero(balance))),
+                ]);
+            }
+
+            let final_bal = clean_money_zero(balance);
+            let total_gain = clean_money_zero(balance - contributed);
+            let gain_str = if total_gain >= 0.0 {
+                format!("+{total_gain:.2}")
+            } else {
+                format!("{total_gain:.2}")
+            };
+            let summary = format!("Final: {final_bal:.2} · Gain: {gain_str}");
+
+            Ok(Val::Table(TableVal {
+                headers: vec![
+                    "Yr".to_string(),
+                    "Contributed".to_string(),
+                    "Growth".to_string(),
+                    "Balance".to_string(),
+                ],
+                rows,
+                summary: Some(summary),
+                fixed_decimals: Some(2),
+            }))
+        }
+        _ => unreachable!(),
     }
 }

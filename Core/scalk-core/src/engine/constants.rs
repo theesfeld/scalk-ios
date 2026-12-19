@@ -31,7 +31,7 @@ pub struct PhysConstDef {
 
 #[allow(clippy::too_many_arguments)]
 const fn d(l: i8, m: i8, t: i8, i: i8, th: i8, n: i8, j: i8, b: i8) -> DimVec {
-    DimVec { e: [l, m, t, i, th, n, j, b] }
+    DimVec { e: [l, m, t, i, th, n, j, b, 0] }
 }
 
 pub const CODATA_TABLE: &[PhysConstDef] = &[

@@ -6,7 +6,7 @@
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::sync::{Arc, OnceLock};
 
 use crate::engine::big::ops::Pow;
 use crate::engine::big::rand::RandState;
@@ -15,7 +15,7 @@ use crate::engine::big::{Float, Integer, Rational, const_e};
 use crate::engine::builtins::{BUILTIN_DOCS, DocCat, call_builtin, lookup_builtin_doc};
 use crate::engine::constants::{CODATA_TABLE, ConstValSpec, lookup_phys_const, suggest_phys_const};
 use crate::engine::dim::{DimVec, UnitTag};
-use crate::engine::lexer::Token;
+use crate::engine::lexer::{TokKind, Token, tokenize};
 use crate::engine::limits::{
     DEFAULT_DISPLAY_DIGITS, DEFAULT_MPFR_PREC, MAX_AST_DEPTH, MAX_BRENT_ITERS, MAX_CALL_DEPTH,
     MAX_DISPLAY_DIGITS, MAX_EVAL_STEPS, MAX_HISTORY, MAX_IMPORT_DEPTH, MAX_MPFR_PREC,
@@ -32,11 +32,11 @@ use crate::engine::parser::{
 };
 use crate::engine::prelude::PRELUDE_SRC;
 use crate::engine::span::{Diagnostic, EvalResult, Span};
-use crate::engine::units::{ParsedUnit, ScaleVal, parse_unit_expr_with_custom};
+use crate::engine::units::{ParsedUnit, ScaleVal, parse_unit_expr_with_custom_and_fx};
 use crate::engine::value::{
-    AngleMode, Closure, FormatMode, FormatOpts, Quantity, Val, add_rat_to_val,
-    make_quantity_from_unit, make_si_quantity, quantity_display_magnitude, scale_val_div,
-    sub_rat_from_val,
+    AngleMode, Closure, FormatMode, FormatOpts, MatrixVal, Quantity, TableVal, Val,
+    add_rat_to_val, make_quantity_from_unit, make_si_quantity, quantity_display_magnitude,
+    scale_val_div, sub_rat_from_val,
 };
 
 #[derive(Debug, Clone)]
@@ -45,13 +45,109 @@ struct EnvFrame {
     bindings: HashMap<String, Val>,
 }
 
+#[derive(Debug, Clone)]
+enum EnvSlot {
+    Shared(Arc<EnvFrame>),
+    Owned(EnvFrame),
+}
+
+impl EnvSlot {
+    #[inline]
+    fn frame(&self) -> &EnvFrame {
+        match self {
+            Self::Shared(arc) => arc,
+            Self::Owned(f) => f,
+        }
+    }
+
+    #[inline]
+    fn frame_mut(&mut self) -> &mut EnvFrame {
+        match self {
+            Self::Owned(f) => f,
+            Self::Shared(arc) => {
+                let owned = (**arc).clone();
+                *self = Self::Owned(owned);
+                match self {
+                    Self::Owned(f) => f,
+                    Self::Shared(_) => unreachable!(),
+                }
+            }
+        }
+    }
+}
+
+static BASE_ENV_CACHE: OnceLock<(Arc<EnvFrame>, Arc<EnvFrame>)> = OnceLock::new();
+
+fn cached_root_and_prelude() -> &'static (Arc<EnvFrame>, Arc<EnvFrame>) {
+    BASE_ENV_CACHE.get_or_init(|| {
+        let mut eng = Engine {
+            envs: Vec::with_capacity(16),
+            root_env: 0,
+            prelude_env: 1,
+            session_env: 1,
+            custom_units: HashMap::new(),
+            fx_rates: HashMap::new(),
+            block_results: Vec::new(),
+            prec: DEFAULT_MPFR_PREC,
+            display_digits: DEFAULT_DISPLAY_DIGITS,
+            exact_mode: true,
+            angle_mode: AngleMode::Rad,
+            format_mode: FormatMode::Auto,
+            pretty_units: true,
+            history: Vec::new(),
+            ans: None,
+            import_depth: 0,
+            read_only_preview: false,
+            env_escape_mark: 0,
+            env_escaped: false,
+            rng: RandState::new(),
+        };
+
+        // Frame 0: Immutable root builtins & constants
+        let mut root_map = HashMap::with_capacity(384);
+        for &name in ALL_BUILTIN_NAMES {
+            root_map.insert(name.to_string(), Val::Builtin(name));
+        }
+        root_map.insert("true".to_string(), Val::Bool(true));
+        root_map.insert("false".to_string(), Val::Bool(false));
+        root_map.insert("t".to_string(), Val::Bool(true));
+        root_map.insert("nil".to_string(), Val::Nil);
+        eng.envs.push(EnvSlot::Owned(EnvFrame { parent: None, bindings: root_map }));
+
+        // Frame 1: Immutable prelude functions (parsed & evaluated ONCE per process!)
+        eng.envs.push(EnvSlot::Owned(EnvFrame {
+            parent: Some(0),
+            bindings: HashMap::with_capacity(200),
+        }));
+
+        if let Ok(forms) = parse_strict_lisp(PRELUDE_SRC) {
+            for form in forms {
+                let _ = eng.eval_expr_with_budget(form, 1, MAX_PRELUDE_STEPS);
+            }
+        }
+
+        let mut iter = eng.envs.into_iter();
+        let root_frame = match iter.next().unwrap() {
+            EnvSlot::Owned(f) => Arc::new(f),
+            EnvSlot::Shared(a) => a,
+        };
+        let prelude_frame = match iter.next().unwrap() {
+            EnvSlot::Owned(f) => Arc::new(f),
+            EnvSlot::Shared(a) => a,
+        };
+        (root_frame, prelude_frame)
+    })
+}
+
 /// Complete self-contained `scalk` evaluation engine.
 pub struct Engine {
-    envs: Vec<EnvFrame>,
+    envs: Vec<EnvSlot>,
     root_env: usize,
     prelude_env: usize,
     session_env: usize,
     custom_units: HashMap<String, ParsedUnit>,
+    fx_rates: HashMap<String, f64>,
+    block_results: Vec<Val>,
     pub prec: u32,
     pub display_digits: usize,
     pub exact_mode: bool,
@@ -328,10 +424,14 @@ const ALL_BUILTIN_NAMES: &[&str] = &[
     "mat-ref", "mat-rows", "mat-cols", "mat-from-rows",
     "fft", "ifft", "convolve", "correlate", "poly-roots",
     "si", "si-base", "dim", "same-dim?", "+-", "val", "err", "rel-err",
+    "__pct", "__add_pct", "__sub_pct", "__unc_pct", "pct-change", "pct-diff",
+    "par", "e12", "e24", "e96", "r-pair", "colebrook", "dew-point", "wet-bulb", "air-enthalpy",
+    "amort", "invest",
     "date-diff",
     "element", "molar-mass", "formula-counts", "const-info",
-    "bit-and", "bit-or", "bit-xor", "bit-not", "bit-shl", "bit-shr",
-    "popcount", "bit-len", "ctz", "ieee754-bits", "bits->ieee754",
+    "bit-and", "&", "bit-or", "|", "bit-xor", "xor", "bit-not", "~", "bit-shl", "<<", "bit-shr", ">>",
+    "u8", "i8", "u16", "i16", "u32", "i32", "u64", "i64", "bswap",
+    "popcount", "popcnt", "bit-len", "ctz", "ieee754-bits", "bits->ieee754",
     "hex", "bin", "oct", "radix", "sci", "eng", "fix",
     "list", "vec", "cons", "car", "first", "cdr", "rest", "cadr", "second",
     "nth", "last", "len", "length", "assoc", "append", "concat", "reverse",
@@ -339,7 +439,7 @@ const ALL_BUILTIN_NAMES: &[&str] = &[
     "list->vec", "vec->list", "vec-set", "symbol<?",
     "str-len", "str-ref", "substr", "str-concat",
     "number?", "integer?", "rational?", "real?", "complex?", "exact?", "inexact?",
-    "qty?", "unc?", "date?", "list?", "pair?", "cons?", "empty?", "null?", "vec?", "mat?",
+    "qty?", "unc?", "date?", "list?", "pair?", "cons?", "empty?", "null?", "vec?", "mat?", "table?",
     "string?", "symbol?", "bool?", "fn?", "procedure?",
     "finite?", "infinite?", "nan?", "zero?", "positive?", "negative?", "even?", "odd?",
     // HOFs, Numerical Callbacks, Session & Mode Builtins handled directly in Engine
@@ -357,12 +457,21 @@ impl Default for Engine {
 
 impl Engine {
     pub fn new() -> Self {
-        let mut eng = Self {
-            envs: Vec::with_capacity(64),
+        let (root_arc, prelude_arc) = cached_root_and_prelude();
+        let mut envs = Vec::with_capacity(32);
+        envs.push(EnvSlot::Shared(Arc::clone(root_arc)));
+        envs.push(EnvSlot::Shared(Arc::clone(prelude_arc)));
+        // Frame 2: Mutable live user session overlay
+        envs.push(EnvSlot::Owned(EnvFrame { parent: Some(1), bindings: HashMap::new() }));
+
+        Self {
+            envs,
             root_env: 0,
             prelude_env: 1,
             session_env: 2,
             custom_units: HashMap::new(),
+            fx_rates: HashMap::new(),
+            block_results: Vec::new(),
             prec: DEFAULT_MPFR_PREC,
             display_digits: DEFAULT_DISPLAY_DIGITS,
             exact_mode: true,
@@ -376,32 +485,43 @@ impl Engine {
             env_escape_mark: 0,
             env_escaped: false,
             rng: RandState::new(),
-        };
-
-        // Frame 0: Immutable root builtins & constants
-        let mut root_map = HashMap::with_capacity(320);
-        for &name in ALL_BUILTIN_NAMES {
-            root_map.insert(name.to_string(), Val::Builtin(name));
         }
-        root_map.insert("true".to_string(), Val::Bool(true));
-        root_map.insert("false".to_string(), Val::Bool(false));
-        root_map.insert("t".to_string(), Val::Bool(true));
-        root_map.insert("nil".to_string(), Val::Nil);
-        eng.envs.push(EnvFrame { parent: None, bindings: root_map });
+    }
 
-        // Frame 1: Immutable prelude functions (parsed once at startup!)
-        eng.envs.push(EnvFrame { parent: Some(0), bindings: HashMap::with_capacity(200) });
-
-        // Load compiled-in Lisp prelude once with dedicated fuel budget
-        if let Ok(forms) = parse_strict_lisp(PRELUDE_SRC) {
-            for form in forms {
-                let _ = eng.eval_expr_with_budget(form, 1, MAX_PRELUDE_STEPS);
+    pub fn set_fx_rates_json(&mut self, rates_json: &str) -> bool {
+        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(rates_json) else {
+            return false;
+        };
+        let obj = if let Some(inner) = parsed.get("rates").and_then(serde_json::Value::as_object) {
+            inner
+        } else if let Some(top) = parsed.as_object() {
+            top
+        } else {
+            return false;
+        };
+        let mut applied = 0usize;
+        for (k, v) in obj {
+            let Some(rate) = v.as_f64() else {
+                continue;
+            };
+            if rate.is_finite() && rate > 0.0 {
+                let code = k.trim().to_ascii_uppercase();
+                if code.len() == 3 && code.bytes().all(|b| b.is_ascii_uppercase()) {
+                    if code == "USD" {
+                        self.fx_rates.insert(code, 1.0);
+                    } else {
+                        self.fx_rates.insert(code, rate);
+                    }
+                    applied += 1;
+                }
             }
         }
+        applied > 0
+    }
 
-        // Frame 2: Mutable live user session overlay
-        eng.envs.push(EnvFrame { parent: Some(1), bindings: HashMap::new() });
-        eng
+    /// Clear runtime live FX overrides and restore bundled offline reference currency rates.
+    pub fn reset_fx_rates(&mut self) {
+        self.fx_rates.clear();
     }
 
     pub const fn num_ctx(&self) -> NumCtx {
@@ -425,9 +545,10 @@ impl Engine {
     /// O(1) session reset — discards user session bindings while keeping `Root+Prelude` hot!
     pub fn reset_session(&mut self) {
         self.envs.truncate(2);
-        self.envs.push(EnvFrame { parent: Some(1), bindings: HashMap::new() });
+        self.envs.push(EnvSlot::Owned(EnvFrame { parent: Some(1), bindings: HashMap::new() }));
         self.session_env = 2;
         self.custom_units.clear();
+        self.block_results.clear();
         self.history.clear();
         self.ans = None;
     }
@@ -440,28 +561,57 @@ impl Engine {
     /// Evaluate a snippet (single expression, bare line `* 5 6`, PEMDAS `2 + 3 * 4`, or block)
     /// in the live session environment.
     pub fn eval_live(&mut self, src: &str) -> EvalResult<Val> {
-        let forms = parse_program(src)?;
+        let tokens = tokenize(src, true)?;
+        let divider_offs = collect_section_divider_offsets(src, &tokens);
+        let forms = parse_program_with_tokens(&tokens)?;
         if forms.is_empty() {
+            if !divider_offs.is_empty() {
+                self.block_results.clear();
+            }
             return Ok(Val::Nil);
         }
         let mut last = Val::Nil;
+        let mut prev_end = 0usize;
         for form in forms {
+            if divider_offs.iter().any(|&off| off >= prev_end && off < form.span.off) {
+                self.block_results.clear();
+            }
+            let is_sub = is_subtotal_expr(&form);
+            let form_end = form.span.end();
             last = self.eval_expr_with_budget(form, self.session_env, MAX_EVAL_STEPS)?;
             self.record_history(last.clone());
+            if !is_sub {
+                self.record_block_result(&last);
+            }
+            prev_end = form_end;
+        }
+        if divider_offs.iter().any(|&off| off >= prev_end) {
+            self.block_results.clear();
         }
         Ok(last)
     }
 
     /// Evaluate a region/block returning per-form outcomes in the live session environment.
     pub fn eval_region_live(&mut self, src: &str) -> EvalResult<Vec<FormEvalOutcome>> {
-        let forms = parse_program(src)?;
+        let tokens = tokenize(src, true)?;
+        let divider_offs = collect_section_divider_offsets(src, &tokens);
+        let forms = parse_program_with_tokens(&tokens)?;
         let mut outcomes = Vec::with_capacity(forms.len());
+        let mut prev_end = 0usize;
         for form in forms {
+            if divider_offs.iter().any(|&off| off >= prev_end && off < form.span.off) {
+                self.block_results.clear();
+            }
             let sp = form.span;
+            let is_sub = is_subtotal_expr(&form);
             match self.eval_expr_with_budget(form, self.session_env, MAX_EVAL_STEPS) {
                 Ok(v) => {
                     self.record_history(v.clone());
+                    if !is_sub {
+                        self.record_block_result(&v);
+                    }
                     outcomes.push(FormEvalOutcome { span: sp, result: Ok(v) });
+                    prev_end = sp.end();
                 }
                 Err(e) => {
                     outcomes.push(FormEvalOutcome { span: sp, result: Err(e) });
@@ -476,33 +626,61 @@ impl Engine {
     /// Runs top-to-bottom in a fresh session frame over immutable `Root+Prelude`, truncating
     /// prior session frames so repeated buffer evaluations never leak `EnvFrame` heap memory.
     pub fn eval_buffer_fresh(&mut self, src: &str) -> EvalResult<Vec<FormEvalOutcome>> {
-        let forms = parse_program(src)?;
-        Ok(self.eval_buffer_fresh_forms(forms))
+        let tokens = tokenize(src, true)?;
+        self.eval_buffer_fresh_with_src_tokens(src, &tokens)
     }
 
     /// Whole-buffer evaluation from an already-tokenized slice (eliminates double lexing in FFI).
     pub fn eval_buffer_fresh_tokens(&mut self, tokens: &[Token]) -> EvalResult<Vec<FormEvalOutcome>> {
         let forms = parse_program_with_tokens(tokens)?;
-        Ok(self.eval_buffer_fresh_forms(forms))
+        Ok(self.eval_buffer_fresh_forms(forms, &[]))
     }
 
-    fn eval_buffer_fresh_forms(&mut self, forms: Vec<Expr>) -> Vec<FormEvalOutcome> {
+    /// Whole-buffer evaluation with source text & pre-lexed tokens (tracks `; ---` dividers for `subtotal`).
+    pub fn eval_buffer_fresh_with_src_tokens(
+        &mut self,
+        src: &str,
+        tokens: &[Token],
+    ) -> EvalResult<Vec<FormEvalOutcome>> {
+        let divider_offs = collect_section_divider_offsets(src, tokens);
+        let forms = parse_program_with_tokens(tokens)?;
+        Ok(self.eval_buffer_fresh_forms(forms, &divider_offs))
+    }
+
+    fn eval_buffer_fresh_forms(
+        &mut self,
+        forms: Vec<Expr>,
+        divider_offs: &[usize],
+    ) -> Vec<FormEvalOutcome> {
         let saved_history = std::mem::take(&mut self.history);
         let saved_ans = self.ans.take();
         // Truncate prior session frames (keeping immutable root=0 and prelude=1 hot)
         self.envs.truncate(2);
-        self.envs.push(EnvFrame { parent: Some(self.prelude_env), bindings: HashMap::new() });
+        self.envs.push(EnvSlot::Owned(EnvFrame {
+            parent: Some(self.prelude_env),
+            bindings: HashMap::new(),
+        }));
         self.session_env = 2;
         self.custom_units.clear();
+        self.block_results.clear();
 
         let mut outcomes = Vec::with_capacity(forms.len());
         let mut had_error = false;
+        let mut prev_end = 0usize;
         for form in forms {
+            if divider_offs.iter().any(|&off| off >= prev_end && off < form.span.off) {
+                self.block_results.clear();
+            }
             let sp = form.span;
+            let is_sub = is_subtotal_expr(&form);
             match self.eval_expr_with_budget(form, self.session_env, MAX_EVAL_STEPS) {
                 Ok(v) => {
                     self.record_history(v.clone());
+                    if !is_sub {
+                        self.record_block_result(&v);
+                    }
                     outcomes.push(FormEvalOutcome { span: sp, result: Ok(v) });
+                    prev_end = sp.end();
                 }
                 Err(e) => {
                     had_error = true;
@@ -510,6 +688,9 @@ impl Engine {
                     break;
                 }
             }
+        }
+        if divider_offs.iter().any(|&off| off >= prev_end) {
+            self.block_results.clear();
         }
 
         // Keep fresh env live (full swap on success; partial 1..k-1 committed on error for debugging!)
@@ -616,15 +797,19 @@ impl Engine {
         // 64-bit working precision gives >full IEEE-754 f64 accuracy (53 bits) at 4-10x higher speed.
         self.prec = saved_prec.min(64);
 
+        self.envs[overlay_env]
+            .frame_mut()
+            .bindings
+            .insert(var.to_string(), Val::Float(Float::with_val(self.prec, x_min)));
         for (i, slot) in out_y[..n].iter_mut().enumerate() {
             let x = if n == 1 {
                 x_min
             } else {
                 x_min + (x_max - x_min) * (i as f64) / ((n - 1) as f64)
             };
-            self.envs[overlay_env]
-                .bindings
-                .insert(var.to_string(), Val::Float(Float::with_val(self.prec, x)));
+            if let Some(binding) = self.envs[overlay_env].frame_mut().bindings.get_mut(var) {
+                *binding = Val::Float(Float::with_val(self.prec, x));
+            }
             let y = match self.eval_expr_with_budget(
                 eval_form.clone(),
                 overlay_env,
@@ -643,10 +828,7 @@ impl Engine {
         n
     }
 
-    /// Analyze a 1D real function over `[x_min, x_max]` for smart inline plots:
-    /// real roots (sign-change + Brent/bisection + touch-roots), local extrema (golden-section),
-    /// y-intercept, adaptive Simpson definite integral, and central-difference derivative samples.
-    /// All loops are strictly bounded (Power of 10); runs in a discarded read-only overlay frame.
+    /// Analyze a 1D real function over `[x_min, x_max]` for smart inline plots (full analysis).
     pub fn analyze_fn(
         &mut self,
         expr: &str,
@@ -654,6 +836,23 @@ impl Engine {
         x_min: f64,
         x_max: f64,
         sample_count: usize,
+    ) -> FnAnalysis {
+        self.analyze_fn_opts(expr, var_name, x_min, x_max, sample_count, true, true)
+    }
+
+    /// Analyze a 1D real function over `[x_min, x_max]` with opt-in integral and derivative
+    /// computation, reusing the primary sample grid for bracketing and Simpson endpoints.
+    /// All loops are strictly bounded (Power of 10); runs in a discarded read-only overlay frame.
+    #[allow(clippy::too_many_arguments)]
+    pub fn analyze_fn_opts(
+        &mut self,
+        expr: &str,
+        var_name: &str,
+        x_min: f64,
+        x_max: f64,
+        sample_count: usize,
+        include_integral: bool,
+        include_deriv: bool,
     ) -> FnAnalysis {
         const MAX_FEATURES: usize = 32;
         const BISECT_ITERS: usize = 60;
@@ -711,13 +910,17 @@ impl Engine {
         self.read_only_preview = true;
         self.prec = saved_prec.min(64);
 
+        self.envs[overlay_env]
+            .frame_mut()
+            .bindings
+            .insert(var.to_string(), Val::Float(Float::with_val(self.prec, x_min)));
         let eval_at = |eng: &mut Self, x: f64| -> f64 {
             if !x.is_finite() {
                 return f64::NAN;
             }
-            eng.envs[overlay_env]
-                .bindings
-                .insert(var.to_string(), Val::Float(Float::with_val(eng.prec, x)));
+            if let Some(binding) = eng.envs[overlay_env].frame_mut().bindings.get_mut(var) {
+                *binding = Val::Float(Float::with_val(eng.prec, x));
+            }
             let y = match eng.eval_expr_with_budget(
                 eval_form.clone(),
                 overlay_env,
@@ -898,20 +1101,25 @@ impl Engine {
         roots.sort_by(|a, b| a.x.total_cmp(&b.x));
         extrema.sort_by(|a, b| a.x.total_cmp(&b.x));
 
-        // 4. Y-intercept if 0 lies in [x_min, x_max]
+        // 4. Y-intercept if 0 lies in [x_min, x_max] (reuse exact grid hit if present)
         let y_intercept = if x_min <= 0.0 && 0.0 <= x_max {
-            let y0 = eval_at(self, 0.0);
+            let y0 = xs
+                .iter()
+                .zip(ys.iter())
+                .find(|&(&gx, _)| gx.abs() <= 1e-15)
+                .map_or_else(|| eval_at(self, 0.0), |(_, &gy)| gy);
             y0.is_finite().then(|| snap_f64_zero(y0))
         } else {
             None
         };
 
         // 5. Definite integral over [x_min, x_max] via bounded iterative Adaptive Simpson's Rule
-        let integral = {
-            let fa = eval_at(self, x_min);
-            let fb = eval_at(self, x_max);
+        // (skipped completely when `include_integral == false`; reuses grid endpoints `ys[0]` / `ys[scan_n - 1]`)
+        let integral = if include_integral {
+            let fa = ys[0];
+            let fb = ys[scan_n - 1];
             let mid0 = f64::midpoint(x_min, x_max);
-            let fm0 = eval_at(self, mid0);
+            let fm0 = if scan_n % 2 == 1 { ys[scan_n / 2] } else { eval_at(self, mid0) };
             if fa.is_finite() && fb.is_finite() && fm0.is_finite() {
                 let s0 = (x_max - x_min) * (fa + 4.0 * fm0 + fb) / 6.0;
                 let mut stack: Vec<SimpsonPanel> = Vec::with_capacity(32);
@@ -979,34 +1187,45 @@ impl Engine {
             } else {
                 None
             }
+        } else {
+            None
         };
 
-        // 6. Central-difference derivative samples (strictly finite points for valid JSON)
-        let h = (span_x * 1e-5).clamp(1e-8, 1e-4);
-        let mut deriv_samples = Vec::with_capacity(n_deriv);
-        for i in 0..n_deriv {
-            let x = x_min + span_x * (i as f64) / ((n_deriv - 1) as f64);
-            let fp = eval_at(self, x + h);
-            let fm = eval_at(self, x - h);
-            let dy = if fp.is_finite() && fm.is_finite() {
-                (fp - fm) / (2.0 * h)
-            } else {
-                let fc = eval_at(self, x);
-                if fc.is_finite() && fp.is_finite() {
-                    (fp - fc) / h
-                } else if fc.is_finite() && fm.is_finite() {
-                    (fc - fm) / h
+        // 6. Central-difference derivative samples (skipped completely when `include_deriv == false`)
+        let deriv_samples = if include_deriv {
+            let h = (span_x * 1e-5).clamp(1e-8, 1e-4);
+            let mut out = Vec::with_capacity(n_deriv);
+            for i in 0..n_deriv {
+                let x = x_min + span_x * (i as f64) / ((n_deriv - 1) as f64);
+                let fp = eval_at(self, x + h);
+                let fm = eval_at(self, x - h);
+                let dy = if fp.is_finite() && fm.is_finite() {
+                    (fp - fm) / (2.0 * h)
                 } else {
-                    f64::NAN
+                    let fc = ys
+                        .get(i)
+                        .copied()
+                        .filter(|_| n_deriv == scan_n)
+                        .unwrap_or_else(|| eval_at(self, x));
+                    if fc.is_finite() && fp.is_finite() {
+                        (fp - fc) / h
+                    } else if fc.is_finite() && fm.is_finite() {
+                        (fc - fm) / h
+                    } else {
+                        f64::NAN
+                    }
+                };
+                if dy.is_finite() {
+                    out.push(FnPoint {
+                        x: snap_f64_zero(x),
+                        y: snap_f64_zero(dy),
+                    });
                 }
-            };
-            if dy.is_finite() {
-                deriv_samples.push(FnPoint {
-                    x: snap_f64_zero(x),
-                    y: snap_f64_zero(dy),
-                });
             }
-        }
+            out
+        } else {
+            Vec::new()
+        };
 
         self.prec = saved_prec;
         self.read_only_preview = prev_ro;
@@ -1032,6 +1251,7 @@ impl Engine {
 
     pub fn user_bindings(&self) -> Vec<(String, Val)> {
         let mut pairs: Vec<(String, Val)> = self.envs[self.session_env]
+            .frame()
             .bindings
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
@@ -1042,7 +1262,7 @@ impl Engine {
 
     pub fn prelude_docs(&self) -> Vec<(String, String, DocCat)> {
         let mut out = Vec::new();
-        for (name, val) in &self.envs[self.prelude_env].bindings {
+        for (name, val) in &self.envs[self.prelude_env].frame().bindings {
             if let Val::Closure(cl) = val {
                 let raw_doc = cl.doc.as_deref().unwrap_or("");
                 let (cat, summary) = parse_doc_category(raw_doc);
@@ -1099,10 +1319,10 @@ impl Engine {
         for c in CODATA_TABLE {
             names.push(c.sym.to_string());
         }
-        for k in self.envs[self.prelude_env].bindings.keys() {
+        for k in self.envs[self.prelude_env].frame().bindings.keys() {
             names.push(k.clone());
         }
-        for k in self.envs[self.session_env].bindings.keys() {
+        for k in self.envs[self.session_env].frame().bindings.keys() {
             names.push(k.clone());
         }
         for m in ["pi", "tau", "e", "phi", "euler-gamma", "i", "inf", "nan", "ans"] {
@@ -1115,13 +1335,13 @@ impl Engine {
 
     fn alloc_env(&mut self, parent: usize) -> usize {
         let id = self.envs.len();
-        self.envs.push(EnvFrame { parent: Some(parent), bindings: HashMap::new() });
+        self.envs.push(EnvSlot::Owned(EnvFrame { parent: Some(parent), bindings: HashMap::new() }));
         id
     }
 
     fn lookup_env(&self, mut env_id: usize, name: &str) -> Option<Val> {
         for _ in 0..MAX_CALL_DEPTH {
-            let frame = self.envs.get(env_id)?;
+            let frame = self.envs.get(env_id)?.frame();
             if let Some(v) = frame.bindings.get(name) {
                 return Some(v.clone());
             }
@@ -1142,7 +1362,7 @@ impl Engine {
             if env_id == self.root_env || env_id == self.prelude_env {
                 break;
             }
-            let frame = self.envs.get(env_id)?;
+            let frame = self.envs.get(env_id)?.frame();
             if let Some(v) = frame.bindings.get(name) {
                 return Some(v.clone());
             }
@@ -1159,7 +1379,7 @@ impl Engine {
         if env_id < self.env_escape_mark && val_contains_closure_ge(&val, self.env_escape_mark) {
             self.env_escaped = true;
         }
-        self.envs[env_id].bindings.insert(name, val);
+        self.envs[env_id].frame_mut().bindings.insert(name, val);
     }
 
     fn set_existing_env(&mut self, mut env_id: usize, name: &str, val: Val) -> bool {
@@ -1167,11 +1387,11 @@ impl Engine {
             if env_id == self.root_env || env_id == self.prelude_env {
                 return false; // Never mutate immutable base frames!
             }
-            if self.envs[env_id].bindings.contains_key(name) {
+            if self.envs[env_id].frame().bindings.contains_key(name) {
                 self.bind_env_val(env_id, name.to_string(), val);
                 return true;
             }
-            if let Some(p) = self.envs[env_id].parent {
+            if let Some(p) = self.envs[env_id].frame().parent {
                 env_id = p;
             } else {
                 break;
@@ -1256,9 +1476,12 @@ impl Engine {
         if let Some(v) = self.lookup_env(env_id, name) {
             return Ok(v);
         }
-        // 1b. Dynamic current UTC calendar date (`today`)
+        // 1b. Dynamic current UTC calendar date (`today`) & block running sum (`subtotal`)
         if name == "today" {
             return Ok(Val::Date(crate::engine::value::current_utc_date_days()));
+        }
+        if name == "subtotal" {
+            return self.eval_block_subtotal(span);
         }
         // 2. Interactive history bindings (`ans`, `_`, `$1`..`$N`)
         if name == "ans" || name == "_" {
@@ -1477,7 +1700,7 @@ impl Engine {
                 let (params, rest_param) = parse_param_list(&rest[0])?;
                 let (doc, body) = extract_doc_and_body(&rest[1..]);
                 let cl = Closure { name: None, params, rest_param, body, env_id: env, doc };
-                Ok(Some(Control::Apply(Val::Closure(Rc::new(cl)))))
+                Ok(Some(Control::Apply(Val::Closure(Arc::new(cl)))))
             }
             "define" => {
                 if self.read_only_preview {
@@ -1496,7 +1719,7 @@ impl Engine {
                         };
                         let (params, rest_param) = parse_param_slice(&sig[1..], None, rest[0].span)?;
                         let (doc, body) = extract_doc_and_body(&rest[1..]);
-                        let cl = Val::Closure(Rc::new(Closure {
+                        let cl = Val::Closure(Arc::new(Closure {
                             name: Some(fname.clone()),
                             params,
                             rest_param,
@@ -1516,7 +1739,7 @@ impl Engine {
                         };
                         let (params, rest_param) = parse_param_slice(&sig[1..], Some(rname.clone()), rest[0].span)?;
                         let (doc, body) = extract_doc_and_body(&rest[1..]);
-                        let cl = Val::Closure(Rc::new(Closure {
+                        let cl = Val::Closure(Arc::new(Closure {
                             name: Some(fname.clone()),
                             params,
                             rest_param,
@@ -1540,7 +1763,7 @@ impl Engine {
                 };
                 let (params, rest_param) = parse_param_list(&rest[1])?;
                 let (doc, body) = extract_doc_and_body(&rest[2..]);
-                let cl = Val::Closure(Rc::new(Closure {
+                let cl = Val::Closure(Arc::new(Closure {
                     name: Some(fname.clone()),
                     params,
                     rest_param,
@@ -1594,7 +1817,7 @@ impl Engine {
                 let work_env = self.alloc_env(env);
                 if bindings.is_empty() {
                     if let Some(lname) = loop_name {
-                        let cl = Val::Closure(Rc::new(Closure {
+                        let cl = Val::Closure(Arc::new(Closure {
                             name: Some(lname.clone()),
                             params: Vec::new(),
                             rest_param: None,
@@ -1602,7 +1825,7 @@ impl Engine {
                             env_id: work_env,
                             doc: None,
                         }));
-                        self.envs[work_env].bindings.insert(lname, cl);
+                        self.envs[work_env].frame_mut().bindings.insert(lname, cl);
                     }
                     return Ok(Some(Self::eval_body_seq(body, work_env, stack)));
                 }
@@ -1621,7 +1844,7 @@ impl Engine {
                 });
                 Ok(Some(Control::Eval(first_val_expr, eval_env)))
             }
-            // Dedicated Unit, Inline Suffix, Duration, Calendar & Equation Solver Special Forms
+            // Dedicated Unit, Inline Suffix, Duration, Calendar, Table, Subtotal & Equation Solver Special Forms
             "today" => {
                 if !rest.is_empty() {
                     return Err(Diagnostic::arity(span, "today", "0", rest.len()));
@@ -1629,6 +1852,16 @@ impl Engine {
                 Ok(Some(Control::Apply(Val::Date(
                     crate::engine::value::current_utc_date_days(),
                 ))))
+            }
+            "subtotal" => {
+                if !rest.is_empty() {
+                    return Err(Diagnostic::arity(span, "subtotal", "0", rest.len()));
+                }
+                Ok(Some(Control::Apply(self.eval_block_subtotal(span)?)))
+            }
+            "table" => {
+                let tbl = self.eval_parametric_table(rest, env, span)?;
+                Ok(Some(Control::Apply(tbl)))
             }
             "__num-suffix" => {
                 if rest.len() != 2 {
@@ -1650,7 +1883,7 @@ impl Engine {
                 if unit_expr_has_bound_ident(self, env, unit_str) {
                     return Ok(Some(Control::Eval(rest[2].clone(), env)));
                 }
-                let pu = parse_unit_expr_with_custom(unit_str, &self.custom_units, self.prec, span)?;
+                let pu = parse_unit_expr_with_custom_and_fx(unit_str, &self.custom_units, &self.fx_rates, self.prec, span)?;
                 stack.push(Cont::UnitAttach { unit_expr: rest[1].clone(), span });
                 let _ = pu;
                 Ok(Some(Control::Eval(rest[0].clone(), env)))
@@ -1658,6 +1891,10 @@ impl Engine {
             "__duration" => {
                 let qty = self.eval_compound_duration(rest, span)?;
                 Ok(Some(Control::Apply(qty)))
+            }
+            "solve" if Self::is_system_solve_call(rest) => {
+                let res = self.eval_system_solve(rest, env, span)?;
+                Ok(Some(Control::Apply(res)))
             }
             "solve" if self.is_equation_solve_call(rest, env) => {
                 let res = self.eval_equation_solve(rest, env, span)?;
@@ -1742,7 +1979,7 @@ impl Engine {
                 let ExprKind::Sym(name) = &rest[0].kind else {
                     return Err(Diagnostic::syntax(rest[0].span, "'undef' expects a symbol"));
                 };
-                let removed = self.envs[self.session_env].bindings.remove(name).is_some();
+                let removed = self.envs[self.session_env].frame_mut().bindings.remove(name).is_some();
                 Ok(Some(Control::Apply(Val::Bool(removed))))
             }
             "reset!" => {
@@ -2010,7 +2247,7 @@ impl Engine {
                 span,
             } => {
                 if sequential {
-                    self.envs[work_env].bindings.insert(bindings[idx].0.clone(), val);
+                    self.envs[work_env].frame_mut().bindings.insert(bindings[idx].0.clone(), val);
                 } else {
                     vals.push(val);
                 }
@@ -2033,12 +2270,12 @@ impl Engine {
                 }
                 if !sequential {
                     for ((k, _), v) in bindings.iter().zip(vals) {
-                        self.envs[work_env].bindings.insert(k.clone(), v);
+                        self.envs[work_env].frame_mut().bindings.insert(k.clone(), v);
                     }
                 }
                 if let Some(lname) = loop_name {
                     let params: Vec<String> = bindings.iter().map(|(k, _)| k.clone()).collect();
-                    let cl = Val::Closure(Rc::new(Closure {
+                    let cl = Val::Closure(Arc::new(Closure {
                         name: Some(lname.clone()),
                         params,
                         rest_param: None,
@@ -2046,7 +2283,7 @@ impl Engine {
                         env_id: work_env,
                         doc: None,
                     }));
-                    self.envs[work_env].bindings.insert(lname, cl);
+                    self.envs[work_env].frame_mut().bindings.insert(lname, cl);
                 }
                 Ok(Self::eval_body_seq(body, work_env, stack))
             }
@@ -2285,11 +2522,11 @@ impl Engine {
                 }
                 let call_env = self.alloc_env(cl.env_id);
                 for (p, a) in cl.params.iter().zip(args.iter()) {
-                    self.envs[call_env].bindings.insert(p.clone(), a.clone());
+                    self.envs[call_env].frame_mut().bindings.insert(p.clone(), a.clone());
                 }
                 if let Some(rp) = &cl.rest_param {
                     let rest_vals = args[cl.params.len()..].to_vec();
-                    self.envs[call_env].bindings.insert(rp.clone(), Val::List(rest_vals));
+                    self.envs[call_env].frame_mut().bindings.insert(rp.clone(), Val::List(rest_vals));
                 }
                 Ok(Self::eval_body_seq(cl.body.clone(), call_env, stack))
             }
@@ -3213,7 +3450,7 @@ impl Engine {
     }
     fn parse_unit_from_ast(&self, expr: &Expr, span: Span) -> EvalResult<ParsedUnit> {
         let raw = unit_ast_to_str(expr, span)?;
-        parse_unit_expr_with_custom(&raw, &self.custom_units, self.prec, span)
+        parse_unit_expr_with_custom_and_fx(&raw, &self.custom_units, &self.fx_rates, self.prec, span)
     }
 }
 
@@ -3235,6 +3472,13 @@ fn val_contains_closure_ge(root: &Val, min_env: usize) -> bool {
             Val::Matrix(m) => {
                 for x in &m.data {
                     stack.push(x);
+                }
+            }
+            Val::Table(t) => {
+                for row in &t.rows {
+                    for x in row {
+                        stack.push(x);
+                    }
                 }
             }
             Val::Qty(q) => stack.push(&q.mag),
@@ -3357,7 +3601,7 @@ fn convert_quantity_to(val: &Val, target: &ParsedUnit, ctx: NumCtx, span: Span) 
     let mut mag = (*q.mag).clone();
 
     // Fuel economy (`mpg`, `km/L`: L^-2) <-> fuel consumption (`L/100km`: L^2) reciprocal conversion
-    let fuel_econ_dim = DimVec { e: [-2, 0, 0, 0, 0, 0, 0, 0] };
+    let fuel_econ_dim = DimVec { e: [-2, 0, 0, 0, 0, 0, 0, 0, 0] };
     let is_fuel_recip = (q.dim == fuel_econ_dim && target.tag == UnitTag::FuelConsumption)
         || (q.tag == UnitTag::FuelConsumption && target.dim == fuel_econ_dim);
     if is_fuel_recip {
@@ -3943,7 +4187,7 @@ impl Engine {
         }
         // 3. Built-in or custom session unit
         if val.is_number()
-            && let Ok(pu) = parse_unit_expr_with_custom(suffix, &self.custom_units, self.prec, span)
+            && let Ok(pu) = parse_unit_expr_with_custom_and_fx(suffix, &self.custom_units, &self.fx_rates, self.prec, span)
         {
             let mut qty = make_quantity_from_unit(val, &pu, self.prec);
             if suffix == "m"
@@ -4004,7 +4248,7 @@ impl Engine {
                 return Err(Diagnostic::syntax(pair[1].span, "Expected unit in duration literal"));
             };
             let v = crate::engine::value::parse_number_literal(num_s, self.prec, pair[0].span)?;
-            let pu = parse_unit_expr_with_custom(unit_s, &self.custom_units, self.prec, pair[1].span)?;
+            let pu = parse_unit_expr_with_custom_and_fx(unit_s, &self.custom_units, &self.fx_rates, self.prec, pair[1].span)?;
             let q = make_quantity_from_unit(v, &pu, self.prec);
             let Val::Qty(q_inner) = q else {
                 return Err(Diagnostic::dimension(pair[1].span, "Invalid duration unit"));
@@ -4015,7 +4259,7 @@ impl Engine {
         if sign < 0 {
             total_sec = neg_val(&total_sec, span)?;
         }
-        let disp_pu = parse_unit_expr_with_custom(last_unit, &self.custom_units, self.prec, span)?;
+        let disp_pu = parse_unit_expr_with_custom_and_fx(last_unit, &self.custom_units, &self.fx_rates, self.prec, span)?;
         Ok(Val::Qty(Quantity {
             mag: Box::new(total_sec),
             dim: DimVec::TIME,
@@ -4192,6 +4436,7 @@ impl Engine {
             Add(usize),
             Sub(usize),
             Mul(usize),
+            Par(usize),
             Div,
             Pow(i32),
         }
@@ -4257,6 +4502,12 @@ impl Engine {
                                         tasks.push(Task::Visit(a));
                                     }
                                 }
+                                "par" if !args.is_empty() => {
+                                    tasks.push(Task::Par(args.len()));
+                                    for a in args.iter().rev() {
+                                        tasks.push(Task::Visit(a));
+                                    }
+                                }
                                 "/" if args.len() == 2 => {
                                     tasks.push(Task::Div);
                                     tasks.push(Task::Visit(&args[1]));
@@ -4315,6 +4566,17 @@ impl Engine {
                     let mut acc = elems[0].clone();
                     for item in elems.iter().skip(1) {
                         acc = rat_poly_mul(&acc, item, ctx, span).ok()?;
+                    }
+                    stack.push(acc);
+                }
+                Task::Par(n) => {
+                    let start = stack.len().checked_sub(n)?;
+                    let elems: Vec<RatPoly> = stack.drain(start..).collect();
+                    let mut acc = elems[0].clone();
+                    for item in elems.iter().skip(1) {
+                        let prod = rat_poly_mul(&acc, item, ctx, span).ok()?;
+                        let sum = rat_poly_add(&acc, item, ctx, span).ok()?;
+                        acc = rat_poly_div(&prod, &sum, ctx, span).ok()?;
                     }
                     stack.push(acc);
                 }
@@ -4393,10 +4655,14 @@ impl Engine {
         let saved_prec = self.prec;
         self.prec = saved_prec.min(64);
         let mut fvals: Vec<f64> = Vec::with_capacity(grid.len());
+        self.envs[overlay_env]
+            .frame_mut()
+            .bindings
+            .insert(var.to_string(), Val::Float(Float::with_val(self.prec, 0.0)));
         for &x in &grid {
-            self.envs[overlay_env]
-                .bindings
-                .insert(var.to_string(), Val::Float(Float::with_val(self.prec, x)));
+            if let Some(binding) = self.envs[overlay_env].frame_mut().bindings.get_mut(var) {
+                *binding = Val::Float(Float::with_val(self.prec, x));
+            }
             let y = match self.eval_expr_with_budget(diff_expr.clone(), overlay_env, PREVIEW_EVAL_STEPS) {
                 Ok(v) => val_to_sample_f64(&v, self.prec),
                 Err(_) => f64::NAN,
@@ -4488,9 +4754,12 @@ impl Engine {
     }
 
     fn eval_residual_float(&mut self, expr: &Expr, var: &str, overlay_env: usize, x: &Float) -> Option<Float> {
-        self.envs[overlay_env]
-            .bindings
-            .insert(var.to_string(), Val::Float(x.clone()));
+        let bindings = &mut self.envs[overlay_env].frame_mut().bindings;
+        if let Some(slot) = bindings.get_mut(var) {
+            *slot = Val::Float(x.clone());
+        } else {
+            bindings.insert(var.to_string(), Val::Float(x.clone()));
+        }
         let res = match self.eval_expr_with_budget(expr.clone(), overlay_env, PREVIEW_EVAL_STEPS) {
             Ok(val) => match val {
                 Val::Qty(q) => quantity_display_magnitude(&q, self.prec).to_float(self.prec),
@@ -4641,6 +4910,902 @@ impl Engine {
         }
         None
     }
+
+    // -----------------------------------------------------------------------
+    // Block Subtotal (`subtotal`) Tracking
+    // -----------------------------------------------------------------------
+
+    fn record_block_result(&mut self, val: &Val) {
+        if val.is_number() || matches!(val, Val::Qty(_)) {
+            if self.block_results.len() >= 4096 {
+                self.block_results.remove(0);
+            }
+            self.block_results.push(val.clone());
+        }
+    }
+
+    fn eval_block_subtotal(&self, span: Span) -> EvalResult<Val> {
+        let Some(last) = self.block_results.last() else {
+            return Ok(Val::Int(Integer::from(0)));
+        };
+        let ctx = self.num_ctx();
+        if let Val::Qty(last_q) = last {
+            let target_dim = last_q.dim;
+            let mut acc: Option<Val> = None;
+            for v in &self.block_results {
+                if let Val::Qty(q) = v
+                    && q.dim == target_dim
+                {
+                    acc = Some(match acc {
+                        None => v.clone(),
+                        Some(cur) => add_vals(&cur, v, ctx, span)?,
+                    });
+                }
+            }
+            Ok(acc.unwrap_or_else(|| Val::Int(Integer::from(0))))
+        } else {
+            let mut acc: Option<Val> = None;
+            for v in &self.block_results {
+                if v.is_number() {
+                    acc = Some(match acc {
+                        None => v.clone(),
+                        Some(cur) => add_vals(&cur, v, ctx, span)?,
+                    });
+                }
+            }
+            Ok(acc.unwrap_or_else(|| Val::Int(Integer::from(0))))
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Simultaneous Systems of Equations (`solve([eq1, eq2, ...], [x, y, ...])`)
+    // -----------------------------------------------------------------------
+
+    fn is_system_solve_call(rest: &[Expr]) -> bool {
+        if rest.len() < 2 || rest.len() > 3 {
+            return false;
+        }
+        let ExprKind::EvalVec(eqs) = &rest[0].kind else {
+            return false;
+        };
+        let ExprKind::EvalVec(vars) = &rest[1].kind else {
+            return false;
+        };
+        if eqs.is_empty() || eqs.len() != vars.len() {
+            return false;
+        }
+        let all_var_syms = vars.iter().all(|v| match &v.kind {
+            ExprKind::Sym(_) => true,
+            ExprKind::Quote(inner) => matches!(inner.kind, ExprKind::Sym(_)),
+            _ => false,
+        });
+        if !all_var_syms {
+            return false;
+        }
+        let has_eq_sign = eqs.iter().any(|e| {
+            matches!(
+                &e.kind,
+                ExprKind::List(xs) if xs.len() == 3 && matches!(&xs[0].kind, ExprKind::Sym(s) if s == "=")
+            )
+        });
+        if has_eq_sign {
+            return true;
+        }
+        vars.iter().any(|v| {
+            let name = match &v.kind {
+                ExprKind::Sym(s) => s.as_str(),
+                ExprKind::Quote(inner) => match &inner.kind {
+                    ExprKind::Sym(s) => s.as_str(),
+                    _ => return false,
+                },
+                _ => return false,
+            };
+            eqs.iter().any(|eq| expr_mentions_sym(eq, name))
+        })
+    }
+
+    fn eval_system_solve(&mut self, rest: &[Expr], env: usize, span: Span) -> EvalResult<Val> {
+        const MAX_SYS_VARS: usize = 16;
+
+        let ExprKind::EvalVec(eq_exprs) = &rest[0].kind else {
+            return Err(Diagnostic::type_err(rest[0].span, "'solve' system expects a vector of equations"));
+        };
+        let ExprKind::EvalVec(var_exprs) = &rest[1].kind else {
+            return Err(Diagnostic::type_err(rest[1].span, "'solve' system expects a vector of variables"));
+        };
+        let n = eq_exprs.len();
+        if n == 0 || n != var_exprs.len() {
+            return Err(Diagnostic::shape(span, "'solve' system requires equal number of equations and variables"));
+        }
+        if n > MAX_SYS_VARS {
+            return Err(Diagnostic::overflow(
+                span,
+                format!("'solve' system supports at most {MAX_SYS_VARS} variables"),
+            ));
+        }
+
+        let mut vars: Vec<String> = Vec::with_capacity(n);
+        for ve in var_exprs {
+            let name = match &ve.kind {
+                ExprKind::Sym(s) => s.clone(),
+                ExprKind::Quote(inner) => match &inner.kind {
+                    ExprKind::Sym(s) => s.clone(),
+                    _ => return Err(Diagnostic::syntax(ve.span, "'solve' variable must be a symbol")),
+                },
+                _ => return Err(Diagnostic::syntax(ve.span, "'solve' variable must be a symbol")),
+            };
+            if vars.contains(&name) {
+                return Err(Diagnostic::syntax(ve.span, format!("Duplicate variable '{name}' in 'solve'")));
+            }
+            vars.push(name);
+        }
+
+        // Optional 3rd arg: initial guess vector `[x0, y0, ...]`
+        let custom_guess: Option<Vec<f64>> = if rest.len() == 3 {
+            let gv = self.eval_expr_with_budget(rest[2].clone(), env, PREVIEW_EVAL_STEPS)?;
+            let elems = match &gv {
+                Val::Vec(xs) | Val::List(xs) if xs.len() == n => xs,
+                _ => {
+                    return Err(Diagnostic::shape(
+                        rest[2].span,
+                        format!("'solve' initial guess must be a {n}-element vector"),
+                    ));
+                }
+            };
+            let mut g = Vec::with_capacity(n);
+            for el in elems {
+                let f = el
+                    .to_float(self.prec)
+                    .ok_or_else(|| Diagnostic::type_err(rest[2].span, "'solve' initial guess must be real"))?
+                    .to_f64();
+                if !f.is_finite() {
+                    return Err(Diagnostic::domain(rest[2].span, "'solve' initial guess must be finite"));
+                }
+                g.push(f);
+            }
+            Some(g)
+        } else {
+            None
+        };
+
+        // Build residual expressions `lhs - rhs`
+        let mut residuals: Vec<Expr> = Vec::with_capacity(n);
+        for eq in eq_exprs {
+            if let ExprKind::List(items) = &eq.kind
+                && items.len() == 3
+                && matches!(&items[0].kind, ExprKind::Sym(s) if s == "=")
+            {
+                residuals.push(Expr::new(
+                    ExprKind::List(vec![
+                        Expr::new(ExprKind::Sym("-".to_string()), eq.span),
+                        items[1].clone(),
+                        items[2].clone(),
+                    ]),
+                    eq.span,
+                ));
+            } else {
+                residuals.push(eq.clone());
+            }
+        }
+
+        // Phase 1: Exact affine-linear extraction -> exact rational `linalg::solve_vec(A, b)`
+        let mut linear_rows: Vec<(Vec<Val>, Val)> = Vec::with_capacity(n);
+        let mut all_linear = true;
+        for res_e in &residuals {
+            if let Some(af) = self.try_extract_affine_form(res_e, &vars, env, span) {
+                linear_rows.push(af);
+            } else {
+                all_linear = false;
+                break;
+            }
+        }
+        if all_linear {
+            let mut a_data = Vec::with_capacity(n * n);
+            let mut b_vec = Vec::with_capacity(n);
+            for (coeffs, constant) in linear_rows {
+                a_data.extend(coeffs);
+                b_vec.push(neg_val(&constant, span)?);
+            }
+            let a_mat = MatrixVal { rows: n, cols: n, data: a_data };
+            let sol = crate::engine::linalg::solve_vec(&a_mat, &b_vec, self.num_ctx(), span)?;
+            return Ok(Val::Vec(sol));
+        }
+
+        // Phase 2: Damped multi-D Newton-Raphson with finite-difference Jacobian
+        self.solve_nonlinear_system_newton(&residuals, &vars, env, custom_guess, span)
+    }
+
+    /// Iteratively extract `expr` as an affine linear form `sum_j c_j * vars[j] + constant` (zero recursion).
+    fn try_extract_affine_form(
+        &mut self,
+        root: &Expr,
+        vars: &[String],
+        env: usize,
+        span: Span,
+    ) -> Option<(Vec<Val>, Val)> {
+        enum Task<'a> {
+            Visit(&'a Expr),
+            Add(usize),
+            Sub(usize),
+            Mul(usize),
+            Div,
+            Pow(i32),
+        }
+
+        let n = vars.len();
+        let ctx = self.num_ctx();
+        let zero_coeffs = || vec![Val::Int(Integer::from(0)); n];
+        let is_const = |coeffs: &[Val]| coeffs.iter().all(poly_is_zero_coeff);
+
+        let mut tasks = vec![Task::Visit(root)];
+        let mut stack: Vec<(Vec<Val>, Val)> = Vec::new();
+        let mut steps = 0usize;
+
+        while let Some(task) = tasks.pop() {
+            steps += 1;
+            if steps > 2_048 {
+                return None;
+            }
+            match task {
+                Task::Visit(e) => {
+                    let mentions_any = vars.iter().any(|v| expr_mentions_sym(e, v));
+                    if !mentions_any {
+                        let val = self.eval_expr_with_budget(e.clone(), env, PREVIEW_EVAL_STEPS).ok()?;
+                        if !val.is_number() {
+                            return None;
+                        }
+                        stack.push((zero_coeffs(), val));
+                        continue;
+                    }
+                    match &e.kind {
+                        ExprKind::Sym(s) => {
+                            let idx = vars.iter().position(|v| v == s)?;
+                            let mut c = zero_coeffs();
+                            c[idx] = Val::Int(Integer::from(1));
+                            stack.push((c, Val::Int(Integer::from(0))));
+                        }
+                        ExprKind::List(items) if !items.is_empty() => {
+                            let ExprKind::Sym(op) = &items[0].kind else {
+                                return None;
+                            };
+                            let args = &items[1..];
+                            match op.as_str() {
+                                "__num-suffix" if args.len() == 2 => {
+                                    let ExprKind::Sym(s) = &args[1].kind else {
+                                        return None;
+                                    };
+                                    let idx = vars.iter().position(|v| v == s)?;
+                                    let coeff = self
+                                        .eval_expr_with_budget(args[0].clone(), env, PREVIEW_EVAL_STEPS)
+                                        .ok()?;
+                                    if !coeff.is_number() {
+                                        return None;
+                                    }
+                                    let mut c = zero_coeffs();
+                                    c[idx] = coeff;
+                                    stack.push((c, Val::Int(Integer::from(0))));
+                                }
+                                "__num-unit-or-math" if args.len() == 3 => {
+                                    tasks.push(Task::Visit(&args[2]));
+                                }
+                                "+" if !args.is_empty() => {
+                                    tasks.push(Task::Add(args.len()));
+                                    for a in args.iter().rev() {
+                                        tasks.push(Task::Visit(a));
+                                    }
+                                }
+                                "-" if !args.is_empty() => {
+                                    tasks.push(Task::Sub(args.len()));
+                                    for a in args.iter().rev() {
+                                        tasks.push(Task::Visit(a));
+                                    }
+                                }
+                                "*" if !args.is_empty() => {
+                                    tasks.push(Task::Mul(args.len()));
+                                    for a in args.iter().rev() {
+                                        tasks.push(Task::Visit(a));
+                                    }
+                                }
+                                "/" if args.len() == 2 => {
+                                    tasks.push(Task::Div);
+                                    tasks.push(Task::Visit(&args[1]));
+                                    tasks.push(Task::Visit(&args[0]));
+                                }
+                                "expt" | "^" | "pow" if args.len() == 2 => {
+                                    if vars.iter().any(|v| expr_mentions_sym(&args[1], v)) {
+                                        return None;
+                                    }
+                                    let ev = self
+                                        .eval_expr_with_budget(args[1].clone(), env, PREVIEW_EVAL_STEPS)
+                                        .ok()?;
+                                    let exp_i = ev.as_i64().and_then(|x| i32::try_from(x).ok())?;
+                                    if exp_i != 0 && exp_i != 1 {
+                                        return None;
+                                    }
+                                    tasks.push(Task::Pow(exp_i));
+                                    tasks.push(Task::Visit(&args[0]));
+                                }
+                                _ => return None,
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+                Task::Add(k) => {
+                    let start = stack.len().checked_sub(k)?;
+                    let elems: Vec<(Vec<Val>, Val)> = stack.drain(start..).collect();
+                    let mut c = zero_coeffs();
+                    let mut b = Val::Int(Integer::from(0));
+                    for (ec, eb) in elems {
+                        for j in 0..n {
+                            if !poly_is_zero_coeff(&ec[j]) {
+                                c[j] = add_vals(&c[j], &ec[j], ctx, span).ok()?;
+                            }
+                        }
+                        if !poly_is_zero_coeff(&eb) {
+                            b = add_vals(&b, &eb, ctx, span).ok()?;
+                        }
+                    }
+                    stack.push((c, b));
+                }
+                Task::Sub(k) => {
+                    let start = stack.len().checked_sub(k)?;
+                    let elems: Vec<(Vec<Val>, Val)> = stack.drain(start..).collect();
+                    if elems.len() == 1 {
+                        let (mut c, b) = elems.into_iter().next()?;
+                        for cj in &mut c {
+                            if !poly_is_zero_coeff(cj) {
+                                *cj = neg_val(cj, span).ok()?;
+                            }
+                        }
+                        let nb = neg_val(&b, span).ok()?;
+                        stack.push((c, nb));
+                    } else {
+                        let mut iter = elems.into_iter();
+                        let (mut c, mut b) = iter.next()?;
+                        for (ec, eb) in iter {
+                            for j in 0..n {
+                                if !poly_is_zero_coeff(&ec[j]) {
+                                    c[j] = sub_vals(&c[j], &ec[j], ctx, span).ok()?;
+                                }
+                            }
+                            if !poly_is_zero_coeff(&eb) {
+                                b = sub_vals(&b, &eb, ctx, span).ok()?;
+                            }
+                        }
+                        stack.push((c, b));
+                    }
+                }
+                Task::Mul(k) => {
+                    let start = stack.len().checked_sub(k)?;
+                    let elems: Vec<(Vec<Val>, Val)> = stack.drain(start..).collect();
+                    let mut iter = elems.into_iter();
+                    let (mut c, mut b) = iter.next()?;
+                    for (ec, eb) in iter {
+                        if is_const(&c) {
+                            let scale = b.clone();
+                            c = ec
+                                .into_iter()
+                                .map(|v| mul_vals(&scale, &v, ctx, span))
+                                .collect::<EvalResult<Vec<Val>>>()
+                                .ok()?;
+                            b = mul_vals(&scale, &eb, ctx, span).ok()?;
+                        } else if is_const(&ec) {
+                            let scale = eb;
+                            for cj in &mut c {
+                                *cj = mul_vals(cj, &scale, ctx, span).ok()?;
+                            }
+                            b = mul_vals(&b, &scale, ctx, span).ok()?;
+                        } else {
+                            // Product of two variable terms -> nonlinear!
+                            return None;
+                        }
+                    }
+                    stack.push((c, b));
+                }
+                Task::Div => {
+                    let (dc, db) = stack.pop()?;
+                    let (mut nc, nb) = stack.pop()?;
+                    if !is_const(&dc) || poly_is_zero_coeff(&db) {
+                        return None;
+                    }
+                    for cj in &mut nc {
+                        *cj = div_vals(cj, &db, ctx, span).ok()?;
+                    }
+                    let new_b = div_vals(&nb, &db, ctx, span).ok()?;
+                    stack.push((nc, new_b));
+                }
+                Task::Pow(exp_i) => {
+                    let (bc, bb) = stack.pop()?;
+                    if exp_i == 0 {
+                        stack.push((zero_coeffs(), Val::Int(Integer::from(1))));
+                    } else {
+                        stack.push((bc, bb));
+                    }
+                }
+            }
+        }
+        if stack.len() == 1 { stack.pop() } else { None }
+    }
+
+    fn solve_nonlinear_system_newton(
+        &mut self,
+        residuals: &[Expr],
+        vars: &[String],
+        env: usize,
+        custom_guess: Option<Vec<f64>>,
+        span: Span,
+    ) -> EvalResult<Val> {
+        const MAX_ITERS: usize = 60;
+        const MAX_LS_STEPS: usize = 12;
+
+        let n = vars.len();
+        let overlay_mark = self.envs.len();
+        let overlay_env = self.alloc_env(env);
+        let prev_ro = self.read_only_preview;
+        let saved_prec = self.prec;
+        self.read_only_preview = true;
+        self.prec = saved_prec.min(64);
+
+        // Pre-insert all variable keys once so evaluations update slots in-place without reallocating.
+        for v in vars {
+            self.envs[overlay_env]
+                .frame_mut()
+                .bindings
+                .insert(v.clone(), Val::Float(Float::with_val(self.prec, 0.0)));
+        }
+
+        let eval_f = |eng: &mut Self, x: &[f64]| -> Option<Vec<f64>> {
+            for (v, &xv) in vars.iter().zip(x.iter()) {
+                if !xv.is_finite() {
+                    return None;
+                }
+                if let Some(slot) = eng.envs[overlay_env].frame_mut().bindings.get_mut(v) {
+                    *slot = Val::Float(Float::with_val(eng.prec, xv));
+                }
+            }
+            let mut f = Vec::with_capacity(n);
+            for expr in residuals {
+                let val = eng
+                    .eval_expr_with_budget(expr.clone(), overlay_env, PREVIEW_EVAL_STEPS)
+                    .ok()?;
+                eng.envs.truncate(overlay_env + 1);
+                let y = val_to_sample_f64(&val, eng.prec);
+                if !y.is_finite() {
+                    return None;
+                }
+                f.push(y);
+            }
+            Some(f)
+        };
+
+        let mut seeds: Vec<Vec<f64>> = Vec::with_capacity(8);
+        if let Some(g) = custom_guess {
+            seeds.push(g);
+        } else {
+            seeds.push((0..n).map(|i| 2.0 - 0.5 * (i as f64)).collect());
+            seeds.push(vec![1.0; n]);
+            seeds.push((0..n).map(|i| if i % 2 == 0 { 1.0 } else { -1.0 }).collect());
+            seeds.push((0..n).map(|i| -1.0 - 0.5 * (i as f64)).collect());
+            seeds.push((0..n).map(|i| 0.5 + 0.25 * (i as f64)).collect());
+            seeds.push((0..n).map(|i| 5.0 - (i as f64)).collect());
+            seeds.push(vec![0.1; n]);
+        }
+
+        let mut solved_x: Option<Vec<f64>> = None;
+        for seed in seeds {
+            let mut x = seed;
+            let Some(mut fx) = eval_f(self, &x) else {
+                continue;
+            };
+            let mut norm_inf = fx.iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
+            let mut norm2 = fx.iter().map(|v| v * v).sum::<f64>().sqrt();
+            if norm_inf <= 1e-11 {
+                solved_x = Some(x);
+                break;
+            }
+            for _ in 0..MAX_ITERS {
+                // Central-difference Jacobian J (n x n)
+                let mut jac = vec![0.0_f64; n * n];
+                let mut jac_ok = true;
+                for j in 0..n {
+                    let h = 1e-7 * x[j].abs().max(1.0);
+                    let orig = x[j];
+                    x[j] = orig + h;
+                    let fp = eval_f(self, &x);
+                    x[j] = orig - h;
+                    let fm = eval_f(self, &x);
+                    x[j] = orig;
+                    if let (Some(vp), Some(vm)) = (fp, fm) {
+                        for i in 0..n {
+                            jac[i * n + j] = (vp[i] - vm[i]) / (2.0 * h);
+                        }
+                    } else {
+                        jac_ok = false;
+                        break;
+                    }
+                }
+                if !jac_ok {
+                    break;
+                }
+                let neg_f: Vec<f64> = fx.iter().map(|v| -v).collect();
+                let Some(delta) = solve_dense_f64(&jac, &neg_f, n) else {
+                    break;
+                };
+                // Damped backtracking line search
+                let mut alpha = 1.0_f64;
+                let mut accepted = false;
+                for _ in 0..MAX_LS_STEPS {
+                    let cand: Vec<f64> = x
+                        .iter()
+                        .zip(delta.iter())
+                        .map(|(&xi, &di)| xi + alpha * di)
+                        .collect();
+                    if let Some(fc) = eval_f(self, &cand) {
+                        let cand_norm2 = fc.iter().map(|v| v * v).sum::<f64>().sqrt();
+                        if cand_norm2 < norm2 || cand_norm2 <= 1e-12 {
+                            x = cand;
+                            fx = fc;
+                            norm2 = cand_norm2;
+                            norm_inf = fx.iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
+                            accepted = true;
+                            break;
+                        }
+                    }
+                    alpha *= 0.5;
+                }
+                if !accepted {
+                    break;
+                }
+                let step_norm = delta.iter().fold(0.0_f64, |acc, v| acc.max(v.abs())) * alpha;
+                if norm_inf <= 1e-11 || (step_norm <= 1e-13 && norm_inf <= 1e-8) {
+                    solved_x = Some(x);
+                    break;
+                }
+            }
+            if solved_x.is_some() {
+                break;
+            }
+        }
+
+        self.prec = saved_prec;
+        self.read_only_preview = prev_ro;
+        self.envs.truncate(overlay_mark);
+
+        let Some(sol) = solved_x else {
+            return Err(Diagnostic::convergence(
+                span,
+                "Nonlinear system solver did not converge (try providing an initial guess vector)",
+            ));
+        };
+        let vals = sol
+            .into_iter()
+            .map(|v| {
+                let clean = snap_f64_zero(v);
+                if (clean - clean.round()).abs() <= 1e-11 * clean.abs().max(1.0)
+                    && clean.abs() < 1e15
+                {
+                    Val::Float(Float::with_val(self.prec, clean.round()))
+                } else {
+                    Val::Float(Float::with_val(self.prec, clean))
+                }
+            })
+            .collect();
+        Ok(Val::Vec(vals))
+    }
+
+    // -----------------------------------------------------------------------
+    // Parametric Function Table (`table(f, start, end, step)` / `table([f, g], xs)`)
+    // -----------------------------------------------------------------------
+
+    fn eval_parametric_table(&mut self, rest: &[Expr], env: usize, span: Span) -> EvalResult<Val> {
+        const MAX_TABLE_ROWS: usize = 256;
+        const MAX_TABLE_COLS: usize = 8;
+
+        enum ColEval {
+            Callable(Val),
+            ExprInX(Expr),
+        }
+
+        if rest.len() < 2 || rest.len() > 4 {
+            return Err(Diagnostic::arity(
+                span,
+                "table",
+                "2 (f, xs) or 3-4 (f, start, end [, step])",
+                rest.len(),
+            ));
+        }
+
+        // 1. Collect function/expression specs (single or vector `[f, g, ...]`)
+        let fn_exprs: Vec<Expr> = match &rest[0].kind {
+            ExprKind::EvalVec(xs) => {
+                if xs.is_empty() || xs.len() > MAX_TABLE_COLS {
+                    return Err(Diagnostic::shape(
+                        rest[0].span,
+                        format!("'table' expects 1..={MAX_TABLE_COLS} functions"),
+                    ));
+                }
+                xs.clone()
+            }
+            _ => vec![rest[0].clone()],
+        };
+
+        // 2. Build x-value vector
+        let xs: Vec<Val> = if rest.len() == 2 {
+            let xv = self.eval_expr_with_budget(rest[1].clone(), env, PREVIEW_EVAL_STEPS)?;
+            match xv {
+                Val::Vec(items) | Val::List(items) => {
+                    if items.len() > MAX_TABLE_ROWS {
+                        return Err(Diagnostic::overflow(
+                            rest[1].span,
+                            format!("'table' exceeds maximum of {MAX_TABLE_ROWS} rows"),
+                        ));
+                    }
+                    items
+                }
+                _ => {
+                    return Err(Diagnostic::type_err(
+                        rest[1].span,
+                        "'table' 2nd argument must be a vector/list of x values (or pass start, end, step)",
+                    ));
+                }
+            }
+        } else {
+            let ctx = self.num_ctx();
+            let start = self.eval_expr_with_budget(rest[1].clone(), env, PREVIEW_EVAL_STEPS)?;
+            let end = self.eval_expr_with_budget(rest[2].clone(), env, PREVIEW_EVAL_STEPS)?;
+            let step = if rest.len() == 4 {
+                self.eval_expr_with_budget(rest[3].clone(), env, PREVIEW_EVAL_STEPS)?
+            } else {
+                let ord = start.cmp_real(&end, span)?;
+                if ord == Some(Ordering::Greater) {
+                    Val::Int(Integer::from(-1))
+                } else {
+                    Val::Int(Integer::from(1))
+                }
+            };
+            let step_ord = step.cmp_real(&Val::Int(Integer::from(0)), span)?;
+            if step_ord == Some(Ordering::Equal) {
+                return Err(Diagnostic::domain(span, "'table' step cannot be 0"));
+            }
+            let pos = step_ord == Some(Ordering::Greater);
+            let mut pts = Vec::new();
+            let mut cur = start;
+            let eps = Float::with_val(self.prec, 1e-12);
+            for _ in 0..MAX_TABLE_ROWS {
+                let stop = if let (Some(cf), Some(ef)) =
+                    (cur.to_float(self.prec), end.to_float(self.prec))
+                {
+                    let tol = Float::with_val(self.prec, &eps)
+                        * ef.clone().abs().max(&Float::with_val(self.prec, 1));
+                    if pos { cf > ef + tol } else { cf < ef - tol }
+                } else {
+                    let cmp = cur.cmp_real(&end, span)?;
+                    if pos {
+                        cmp == Some(Ordering::Greater)
+                    } else {
+                        cmp == Some(Ordering::Less)
+                    }
+                };
+                if stop {
+                    break;
+                }
+                pts.push(cur.clone());
+                cur = add_vals(&cur, &step, ctx, span)?;
+            }
+            pts
+        };
+
+        // 3. Classify each column as callable fn (`Val::Closure | Val::Builtin`) or symbolic expr in `x`
+        let mut headers = Vec::with_capacity(1 + fn_exprs.len());
+        headers.push("x".to_string());
+        let mut cols: Vec<ColEval> = Vec::with_capacity(fn_exprs.len());
+        for (idx, fe) in fn_exprs.iter().enumerate() {
+            let label = expr_header_label(fe, idx);
+            headers.push(label);
+            let mentions_x = expr_mentions_sym(fe, "x");
+            if !mentions_x
+                && let Ok(v) = self.eval_expr_with_budget(fe.clone(), env, PREVIEW_EVAL_STEPS)
+                && matches!(v, Val::Closure(_) | Val::Builtin(_))
+            {
+                cols.push(ColEval::Callable(v));
+                continue;
+            }
+            cols.push(ColEval::ExprInX(fe.clone()));
+        }
+
+        // 4. Evaluate all rows in a read-only overlay frame (reusing `"x"` binding slot)
+        let overlay_mark = self.envs.len();
+        let overlay_env = self.alloc_env(env);
+        let prev_ro = self.read_only_preview;
+        self.read_only_preview = true;
+        self.envs[overlay_env]
+            .frame_mut()
+            .bindings
+            .insert("x".to_string(), Val::Int(Integer::from(0)));
+
+        let mut rows: Vec<Vec<Val>> = Vec::with_capacity(xs.len());
+        for x_val in xs {
+            if let Some(slot) = self.envs[overlay_env].frame_mut().bindings.get_mut("x") {
+                *slot = x_val.clone();
+            }
+            let mut row = Vec::with_capacity(1 + cols.len());
+            row.push(x_val.clone());
+            for col in &cols {
+                let y = match col {
+                    ColEval::Callable(func) => {
+                        let call_expr = Expr::new(
+                            ExprKind::List(vec![
+                                Expr::new(ExprKind::Sym("__table_fn".to_string()), span),
+                                Expr::new(ExprKind::Sym("x".to_string()), span),
+                            ]),
+                            span,
+                        );
+                        self.envs[overlay_env]
+                            .frame_mut()
+                            .bindings
+                            .insert("__table_fn".to_string(), func.clone());
+                        let r = self
+                            .eval_expr_with_budget(call_expr, overlay_env, PREVIEW_EVAL_STEPS)
+                            .unwrap_or_else(|_| {
+                                Val::Float(Float::with_val(
+                                    self.prec,
+                                    crate::engine::big::float::Special::Nan,
+                                ))
+                            });
+                        self.envs.truncate(overlay_env + 1);
+                        r
+                    }
+                    ColEval::ExprInX(e) => {
+                        let r = self
+                            .eval_expr_with_budget(e.clone(), overlay_env, PREVIEW_EVAL_STEPS)
+                            .unwrap_or_else(|_| {
+                                Val::Float(Float::with_val(
+                                    self.prec,
+                                    crate::engine::big::float::Special::Nan,
+                                ))
+                            });
+                        self.envs.truncate(overlay_env + 1);
+                        r
+                    }
+                };
+                row.push(y);
+            }
+            rows.push(row);
+        }
+
+        self.read_only_preview = prev_ro;
+        self.envs.truncate(overlay_mark);
+
+        Ok(Val::Table(TableVal {
+            headers,
+            rows,
+            summary: None,
+            fixed_decimals: None,
+        }))
+    }
+}
+
+fn collect_section_divider_offsets(src: &str, tokens: &[Token]) -> Vec<usize> {
+    let mut offs = Vec::new();
+    for tok in tokens {
+        if matches!(tok.kind, TokKind::Comment | TokKind::CommentHeading) {
+            let end = tok.span.end().min(src.len());
+            let start = tok.span.off.min(end);
+            if let Some(slice) = src.get(start..end) {
+                let t = slice.trim_start();
+                if t.starts_with("; ---")
+                    || t.starts_with(";; ---")
+                    || t.starts_with("# ---")
+                    || t.starts_with("// ---")
+                    || t == ";---"
+                    || t.starts_with(";--- ")
+                {
+                    offs.push(start);
+                }
+            }
+        }
+    }
+    offs
+}
+
+fn is_subtotal_expr(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Sym(s) => s == "subtotal",
+        ExprKind::List(xs) if xs.len() == 1 => {
+            matches!(&xs[0].kind, ExprKind::Sym(s) if s == "subtotal")
+        }
+        _ => false,
+    }
+}
+
+fn expr_header_label(expr: &Expr, idx: usize) -> String {
+    match &expr.kind {
+        ExprKind::Sym(s) => format!("{s}(x)"),
+        ExprKind::List(xs) if !xs.is_empty() => {
+            if let ExprKind::Sym(op) = &xs[0].kind {
+                if matches!(op.as_str(), "fn" | "lambda" | "λ") {
+                    return format!("f{}(x)", idx + 1);
+                }
+                if xs.len() == 3 {
+                    let a = expr_compact_atom(&xs[1]);
+                    let b = expr_compact_atom(&xs[2]);
+                    if let (Some(sa), Some(sb)) = (a, b) {
+                        let sym = match op.as_str() {
+                            "expt" => "^",
+                            other => other,
+                        };
+                        return format!("{sa}{sym}{sb}");
+                    }
+                }
+                if xs.len() == 2
+                    && let Some(sa) = expr_compact_atom(&xs[1])
+                {
+                    return format!("{op}({sa})");
+                }
+            }
+            format!("f{}(x)", idx + 1)
+        }
+        _ => format!("f{}(x)", idx + 1),
+    }
+}
+
+fn expr_compact_atom(e: &Expr) -> Option<String> {
+    match &e.kind {
+        ExprKind::Sym(s) | ExprKind::Num(s) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+/// Small dense Gaussian elimination with partial pivoting for `n <= 16` nonlinear Newton steps.
+fn solve_dense_f64(a: &[f64], b: &[f64], n: usize) -> Option<Vec<f64>> {
+    let mut m = a.to_vec();
+    let mut rhs = b.to_vec();
+    for k in 0..n {
+        let mut piv = k;
+        let mut best = m[k * n + k].abs();
+        for i in (k + 1)..n {
+            let v = m[i * n + k].abs();
+            if v > best {
+                best = v;
+                piv = i;
+            }
+        }
+        if !best.is_finite() || best < 1e-15 {
+            return None;
+        }
+        if piv != k {
+            for j in k..n {
+                m.swap(k * n + j, piv * n + j);
+            }
+            rhs.swap(k, piv);
+        }
+        let diag = m[k * n + k];
+        for i in (k + 1)..n {
+            let factor = m[i * n + k] / diag;
+            m[i * n + k] = 0.0;
+            for j in (k + 1)..n {
+                m[i * n + j] -= factor * m[k * n + j];
+            }
+            rhs[i] -= factor * rhs[k];
+        }
+    }
+    let mut x = vec![0.0_f64; n];
+    for i in (0..n).rev() {
+        let mut sum = rhs[i];
+        for j in (i + 1)..n {
+            sum -= m[i * n + j] * x[j];
+        }
+        let diag = m[i * n + i];
+        if !diag.is_finite() || diag.abs() < 1e-15 {
+            return None;
+        }
+        x[i] = sum / diag;
+        if !x[i].is_finite() {
+            return None;
+        }
+    }
+    Some(x)
 }
 
 // Keep unused imports quiet while exposing helpers cleanly

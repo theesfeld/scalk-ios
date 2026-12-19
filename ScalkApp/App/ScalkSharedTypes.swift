@@ -10,14 +10,237 @@ public enum ScalkAppConstants: Sendable {
     public static let sharedKeychainSuffix = "com.theesfeld.scalk.shared"
     public static let sharedKeychainService = "com.theesfeld.scalk.widget.snapshot"
     public static let sharedKeychainAccount = "latest_snapshot_v1"
+    public static let personalLibraryKeychainAccount = "personal_library_v1"
+    public static let personalLibraryDefaultsKey = "scalk.personal.library.v1"
     public static let sharedSnapshotKey = "scalk.widget.snapshot.v1"
     public static let widgetKindQuick = "com.theesfeld.scalk.widget.quick"
     public static let widgetKindControl = "com.theesfeld.scalk.control.open"
+    public static let widgetKindControlCopy = "com.theesfeld.scalk.control.copy"
+    public static let widgetKindControlQuickCalc = "com.theesfeld.scalk.control.quickcalc"
     public static let openURL = URL(string: "scalk://open")!
     public static let handoffActivityType = "com.theesfeld.scalk.notebook"
     public static let islandUserDismissedKey = "scalk.island.userDismissedAt"
     public static let pinDynamicIslandPrefKey = "scalk.pref.pinDynamicIsland"
     public static let copyleftNotice = "🄯 COPYLEFT 2027 william@theesfeld.net"
+}
+
+/// User-selectable display-only thousands grouping separator for formatted numeric results.
+/// Never mutates clipboard copy payloads or expression evaluation input.
+public enum ScalkThousandsSeparator: String, CaseIterable, Identifiable, Codable, Sendable {
+    case off
+    case comma
+    case thinSpace
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .off: return "Off"
+        case .comma: return "1,000"
+        case .thinSpace: return "1\u{2009}000"
+        }
+    }
+
+    public var separatorString: String {
+        switch self {
+        case .off: return ""
+        case .comma: return ","
+        case .thinSpace: return "\u{2009}"
+        }
+    }
+}
+
+/// Display-only thousands grouping formatter for scalk calculation results.
+/// Groups integer parts >= 4 digits (`1,482,350.25` or thin space `1 482 350.25`) while
+/// preserving units (`1,482.35 kW`) and fractions (`1,024/3`), and strictly skipping
+/// radix literals (`0x`/`0b`/`0o`), scientific exponents (`e+`/`e-`), ISO dates
+/// (`2026-05-01`, `@2026-05-01`), and feet-inches construction notation (`5' 6 7/8"`).
+public enum ScalkNumberDisplayFormatter: Sendable {
+    public static func format(_ raw: String, style: ScalkThousandsSeparator) -> String {
+        guard style != .off, !raw.isEmpty else { return raw }
+        if raw.hasPrefix("#<") { return raw }
+
+        let sep = style.separatorString
+        let chars = Array(raw)
+        let count = chars.count
+
+        // Strictly skip feet-inches construction notation (e.g. `5' 6 7/8"`, `1200' 4"`)
+        if containsFeetInchesNotation(chars) {
+            return raw
+        }
+
+        var out = String()
+        out.reserveCapacity(raw.count + raw.count / 3)
+
+        var i = 0
+        while i < count {
+            let c = chars[i]
+
+            // 1. Skip ISO dates (`YYYY-MM-DD`, with or without leading `@`)
+            if isISODate(chars, at: i) {
+                appendSlice(chars, i..<(i + 10), to: &out)
+                i += 10
+                continue
+            }
+
+            // 2. Skip radix literals (`0x...`, `0b...`, `0o...`, case-insensitive)
+            if c == "0", i + 1 < count, isRadixPrefixChar(chars[i + 1]),
+               (i == 0 || !isIdentifierOrDigit(chars[i - 1])) {
+                out.append(chars[i])
+                out.append(chars[i + 1])
+                i += 2
+                while i < count && isHexOrRadixDigit(chars[i]) {
+                    out.append(chars[i])
+                    i += 1
+                }
+                continue
+            }
+
+            // 3. Process numeric spans
+            if isASCIIDigit(c) {
+                // Skip digits embedded in identifiers/units (`CO2`, `u1024`) or leading-dot fractions (`.12345`)
+                if i > 0 && (isIdentifierLetter(chars[i - 1]) || chars[i - 1] == ".") {
+                    while i < count && isASCIIDigit(chars[i]) {
+                        out.append(chars[i])
+                        i += 1
+                    }
+                    continue
+                }
+
+                let intStart = i
+                var j = i
+                while j < count && isASCIIDigit(chars[j]) {
+                    j += 1
+                }
+                let intEnd = j
+
+                // Already grouped with comma or thin space -> leave untouched
+                if j + 1 < count && (chars[j] == "," || chars[j] == "\u{2009}") && isASCIIDigit(chars[j + 1]) {
+                    while j < count && (isASCIIDigit(chars[j]) || chars[j] == "," || chars[j] == "\u{2009}" || chars[j] == ".") {
+                        j += 1
+                    }
+                    appendSlice(chars, intStart..<j, to: &out)
+                    i = j
+                    continue
+                }
+
+                // Scan optional decimal fractional part (never grouped)
+                if j + 1 < count && chars[j] == "." && isASCIIDigit(chars[j + 1]) {
+                    j += 1
+                    while j < count && isASCIIDigit(chars[j]) {
+                        j += 1
+                    }
+                }
+
+                // Strictly skip scientific/exponent notation (`e+`, `e-`, `E+`, `E-`, `e10`)
+                if let expEnd = exponentEndIndex(chars, at: j) {
+                    appendSlice(chars, intStart..<expEnd, to: &out)
+                    i = expEnd
+                    continue
+                }
+
+                let intLen = intEnd - intStart
+                if intLen >= 4 {
+                    appendGroupedDigits(chars, intStart..<intEnd, separator: sep, to: &out)
+                    if intEnd < j {
+                        appendSlice(chars, intEnd..<j, to: &out)
+                    }
+                } else {
+                    appendSlice(chars, intStart..<j, to: &out)
+                }
+                i = j
+                continue
+            }
+
+            out.append(c)
+            i += 1
+        }
+
+        return out
+    }
+
+    private static func isASCIIDigit(_ c: Character) -> Bool {
+        c.isASCII && c.isNumber
+    }
+
+    private static func isIdentifierLetter(_ c: Character) -> Bool {
+        (c.isASCII && c.isLetter) || c == "_"
+    }
+
+    private static func isIdentifierOrDigit(_ c: Character) -> Bool {
+        isIdentifierLetter(c) || isASCIIDigit(c)
+    }
+
+    private static func isRadixPrefixChar(_ c: Character) -> Bool {
+        c == "x" || c == "X" || c == "b" || c == "B" || c == "o" || c == "O"
+    }
+
+    private static func isHexOrRadixDigit(_ c: Character) -> Bool {
+        guard c.isASCII else { return false }
+        if c.isNumber || c == "_" { return true }
+        return ("a"..."f").contains(c) || ("A"..."F").contains(c)
+    }
+
+    private static func containsFeetInchesNotation(_ chars: [Character]) -> Bool {
+        guard chars.count >= 2 else { return false }
+        for idx in 1..<chars.count {
+            let ch = chars[idx]
+            if (ch == "'" || ch == "\"" || ch == "′" || ch == "″") && isASCIIDigit(chars[idx - 1]) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func isISODate(_ chars: [Character], at i: Int) -> Bool {
+        guard i + 10 <= chars.count else { return false }
+        if i > 0 && isASCIIDigit(chars[i - 1]) { return false }
+        if i + 10 < chars.count && isASCIIDigit(chars[i + 10]) { return false }
+        return isASCIIDigit(chars[i])
+            && isASCIIDigit(chars[i + 1])
+            && isASCIIDigit(chars[i + 2])
+            && isASCIIDigit(chars[i + 3])
+            && chars[i + 4] == "-"
+            && isASCIIDigit(chars[i + 5])
+            && isASCIIDigit(chars[i + 6])
+            && chars[i + 7] == "-"
+            && isASCIIDigit(chars[i + 8])
+            && isASCIIDigit(chars[i + 9])
+    }
+
+    private static func exponentEndIndex(_ chars: [Character], at j: Int) -> Int? {
+        guard j < chars.count && (chars[j] == "e" || chars[j] == "E") else { return nil }
+        var k = j + 1
+        if k < chars.count && (chars[k] == "+" || chars[k] == "-") {
+            k += 1
+        }
+        guard k < chars.count && isASCIIDigit(chars[k]) else { return nil }
+        while k < chars.count && isASCIIDigit(chars[k]) {
+            k += 1
+        }
+        return k
+    }
+
+    private static func appendSlice(_ chars: [Character], _ range: Range<Int>, to out: inout String) {
+        for idx in range {
+            out.append(chars[idx])
+        }
+    }
+
+    private static func appendGroupedDigits(
+        _ chars: [Character],
+        _ range: Range<Int>,
+        separator: String,
+        to out: inout String
+    ) {
+        let len = range.count
+        for offset in 0..<len {
+            if offset > 0 && (len - offset) % 3 == 0 {
+                out.append(contentsOf: separator)
+            }
+            out.append(chars[range.lowerBound + offset])
+        }
+    }
 }
 
 /// User-selectable lifecycle mode for the Dynamic Island & Lock Screen Live Activity.
@@ -217,11 +440,41 @@ public enum ScalkCompactResultFormatter: Sendable {
         return nil
     }
 
+    /// Splits a numeric or rational primary result into its leading value and optional trailing unit
+    /// (e.g. `"1,482.35 kW"` -> `("1,482.35", "kW")`, `"355/226 rad"` -> `("355/226", "rad")`).
+    /// Preserves symbolic expressions (`"2 + 3i"`), feet-inches (`5' 6 7/8"`), vectors, functions, and dates untouched.
+    public static func splitUnitSuffix(from primary: String) -> (value: String, unit: String?) {
+        let trimmed = primary
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.hasPrefix("#<"),
+              !trimmed.hasPrefix("["),
+              !trimmed.hasPrefix("@")
+        else {
+            return (trimmed, nil)
+        }
+        guard let spaceIdx = trimmed.firstIndex(of: " ") else {
+            return (trimmed, nil)
+        }
+        let head = String(trimmed[..<spaceIdx]).trimmingCharacters(in: .whitespaces)
+        let tail = String(trimmed[spaceIdx...]).trimmingCharacters(in: .whitespaces)
+        guard !head.isEmpty,
+              !tail.isEmpty,
+              isNumericOrRationalToken(head),
+              !isSymbolicTail(tail),
+              !(tail.first.map { $0.isASCII && $0.isNumber } ?? false)
+        else {
+            return (trimmed, nil)
+        }
+        return (head, tail)
+    }
+
     // MARK: - Formatting Helpers
 
     private static func splitValueAndUnit(_ text: String) -> (value: String, unit: String?) {
-        // Check for whitespace-separated unit (e.g. "0.508 m/s", "52752792631/15000000000 kW", "72 °F")
-        if let spaceIdx = text.firstIndex(where: { $0.isWhitespace }) {
+        // Check for regular ASCII space-separated unit (preserving thin-space thousands grouping `\u{2009}`).
+        if let spaceIdx = text.firstIndex(of: " ") {
             let head = String(text[..<spaceIdx]).trimmingCharacters(in: .whitespaces)
             let tail = String(text[spaceIdx...]).trimmingCharacters(in: .whitespaces)
             if !head.isEmpty, !tail.isEmpty, isNumericOrRationalToken(head) {
@@ -229,6 +482,16 @@ public enum ScalkCompactResultFormatter: Sendable {
             }
         }
         return (text, nil)
+    }
+
+    private static func isSymbolicTail(_ tail: String) -> Bool {
+        if tail.hasPrefix("+") || tail.hasPrefix("-") || tail.hasPrefix("−") || tail.hasPrefix("±") {
+            return true
+        }
+        if tail.contains("=") || tail.contains("(") || tail.contains("*") || tail.contains(",") {
+            return true
+        }
+        return false
     }
 
     private static func isNumericOrRationalToken(_ token: String) -> Bool {
@@ -244,13 +507,7 @@ public enum ScalkCompactResultFormatter: Sendable {
         if isNumericOrRationalToken(head) {
             // If there's a trailing unit, make sure it isn't an algebraic operator like "+ 2*x" or "+ 3i"
             guard let tail else { return false }
-            if tail.hasPrefix("+") || tail.hasPrefix("-") || tail.hasPrefix("−") || tail.hasPrefix("±") {
-                return true
-            }
-            if tail.contains("=") || tail.contains("(") || tail.contains("*") {
-                return true
-            }
-            return false
+            return isSymbolicTail(tail)
         }
         let lower = head.lowercased()
         if lower.hasPrefix("0x") || lower.hasPrefix("0o") || lower.hasPrefix("0b") {
@@ -263,6 +520,7 @@ public enum ScalkCompactResultFormatter: Sendable {
         let normalized = token
             .replacingOccurrences(of: "−", with: "-")
             .replacingOccurrences(of: ",", with: "")
+            .replacingOccurrences(of: "\u{2009}", with: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalized.isEmpty else { return nil }
         return Double(normalized)
@@ -271,6 +529,8 @@ public enum ScalkCompactResultFormatter: Sendable {
     private static func parseRationalDouble(_ token: String) -> Double? {
         let parts = token
             .replacingOccurrences(of: "−", with: "-")
+            .replacingOccurrences(of: ",", with: "")
+            .replacingOccurrences(of: "\u{2009}", with: "")
             .split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
         guard parts.count == 2,
               let num = Double(parts[0].trimmingCharacters(in: .whitespaces)),
@@ -410,7 +670,98 @@ public enum ScalkCompactResultFormatter: Sendable {
     }
 }
 
-/// Lightweight snapshot persisted to the shared App Group container for WidgetKit & Live Activities.
+/// Shared Keychain-backed store for the user's global personal library (constants, custom units,
+/// and helper functions) so ScalkApp, Widgets, Siri App Intents, and the Share Sheet Action Extension
+/// all evaluate against the same definitions without requiring App Group provisioning.
+public enum ScalkPersonalLibraryStore: Sendable {
+    private static var sharedAccessGroup: String? {
+        guard let prefix = Bundle.main.object(forInfoDictionaryKey: "AppIdentifierPrefix") as? String,
+              !prefix.isEmpty,
+              prefix != ".",
+              !prefix.contains("$(")
+        else {
+            return nil
+        }
+        return "\(prefix)\(ScalkAppConstants.sharedKeychainSuffix)"
+    }
+
+    public static func load() -> String {
+        if let group = sharedAccessGroup,
+           let data = readKeychain(accessGroup: group),
+           let decoded = String(data: data, encoding: .utf8) {
+            return decoded
+        }
+        if let data = readKeychain(accessGroup: nil),
+           let decoded = String(data: data, encoding: .utf8) {
+            return decoded
+        }
+        if let data = UserDefaults.standard.data(forKey: ScalkAppConstants.personalLibraryDefaultsKey),
+           let decoded = String(data: data, encoding: .utf8) {
+            return decoded
+        }
+        return ""
+    }
+
+    public static func save(_ text: String) {
+        let data = Data(text.utf8)
+        if let group = sharedAccessGroup {
+            let status = upsertKeychain(data, accessGroup: group)
+            if status == errSecSuccess {
+                return
+            }
+            if status != errSecMissingEntitlement {
+                UserDefaults.standard.set(data, forKey: ScalkAppConstants.personalLibraryDefaultsKey)
+                return
+            }
+        }
+        let fallbackStatus = upsertKeychain(data, accessGroup: nil)
+        if fallbackStatus != errSecSuccess {
+            UserDefaults.standard.set(data, forKey: ScalkAppConstants.personalLibraryDefaultsKey)
+        }
+    }
+
+    private static func upsertKeychain(_ data: Data, accessGroup: String?) -> OSStatus {
+        var query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: ScalkAppConstants.sharedKeychainService,
+            kSecAttrAccount as String: ScalkAppConstants.personalLibraryKeychainAccount,
+        ]
+        if let accessGroup {
+            query[kSecAttrAccessGroup as String] = accessGroup
+        }
+        var insert = query
+        insert[kSecValueData as String] = data
+        insert[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        let status = SecItemAdd(insert as CFDictionary, nil)
+        if status == errSecDuplicateItem {
+            let attrs: [String: Any] = [
+                kSecValueData as String: data,
+                kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+            ]
+            return SecItemUpdate(query as CFDictionary, attrs as CFDictionary)
+        }
+        return status
+    }
+
+    private static func readKeychain(accessGroup: String?) -> Data? {
+        var query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: ScalkAppConstants.sharedKeychainService,
+            kSecAttrAccount as String: ScalkAppConstants.personalLibraryKeychainAccount,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        if let accessGroup {
+            query[kSecAttrAccessGroup as String] = accessGroup
+        }
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess else { return nil }
+        return result as? Data
+    }
+}
+
+/// Lightweight snapshot persisted to the shared Keychain container for WidgetKit, Action Extension & Live Activities.
 public struct ScalkWidgetSnapshot: Codable, Hashable, Sendable {
     public var expression: String
     public var primaryResult: String
@@ -423,6 +774,26 @@ public struct ScalkWidgetSnapshot: Codable, Hashable, Sendable {
     public var exactMode: Bool
     public var isError: Bool
     public var updatedAt: Date
+    public var thousandsSeparator: ScalkThousandsSeparator
+    public var angleDeg: Bool
+    public var unitTokHex: String
+
+    enum CodingKeys: String, CodingKey {
+        case expression
+        case primaryResult
+        case secondaryPreview
+        case notebookName
+        case themeBgHex
+        case themeFgHex
+        case outputAccentHex
+        case isDark
+        case exactMode
+        case isError
+        case updatedAt
+        case thousandsSeparator
+        case angleDeg
+        case unitTokHex
+    }
 
     public init(
         expression: String,
@@ -435,7 +806,10 @@ public struct ScalkWidgetSnapshot: Codable, Hashable, Sendable {
         isDark: Bool = true,
         exactMode: Bool = true,
         isError: Bool = false,
-        updatedAt: Date = Date()
+        updatedAt: Date = Date(),
+        thousandsSeparator: ScalkThousandsSeparator = .off,
+        angleDeg: Bool = false,
+        unitTokHex: String = "#7DCFFF"
     ) {
         self.expression = expression
         self.primaryResult = primaryResult
@@ -448,6 +822,27 @@ public struct ScalkWidgetSnapshot: Codable, Hashable, Sendable {
         self.exactMode = exactMode
         self.isError = isError
         self.updatedAt = updatedAt
+        self.thousandsSeparator = thousandsSeparator
+        self.angleDeg = angleDeg
+        self.unitTokHex = unitTokHex
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.expression = try container.decode(String.self, forKey: .expression)
+        self.primaryResult = try container.decode(String.self, forKey: .primaryResult)
+        self.secondaryPreview = try container.decodeIfPresent(String.self, forKey: .secondaryPreview)
+        self.notebookName = try container.decodeIfPresent(String.self, forKey: .notebookName) ?? "Scratchpad"
+        self.themeBgHex = try container.decodeIfPresent(String.self, forKey: .themeBgHex) ?? "#16161E"
+        self.themeFgHex = try container.decodeIfPresent(String.self, forKey: .themeFgHex) ?? "#C0CAF5"
+        self.outputAccentHex = try container.decodeIfPresent(String.self, forKey: .outputAccentHex) ?? "#A6E3A1"
+        self.isDark = try container.decodeIfPresent(Bool.self, forKey: .isDark) ?? true
+        self.exactMode = try container.decodeIfPresent(Bool.self, forKey: .exactMode) ?? true
+        self.isError = try container.decodeIfPresent(Bool.self, forKey: .isError) ?? false
+        self.updatedAt = try container.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
+        self.thousandsSeparator = try container.decodeIfPresent(ScalkThousandsSeparator.self, forKey: .thousandsSeparator) ?? .off
+        self.angleDeg = try container.decodeIfPresent(Bool.self, forKey: .angleDeg) ?? false
+        self.unitTokHex = try container.decodeIfPresent(String.self, forKey: .unitTokHex) ?? "#7DCFFF"
     }
 
     public static let placeholder = ScalkWidgetSnapshot(
@@ -570,6 +965,29 @@ public struct ScalkActivityAttributes: ActivityAttributes {
         public var isError: Bool
         public var isAutoSession: Bool
         public var updatedAt: Date
+        public var thousandsSeparator: ScalkThousandsSeparator
+        public var unitTokHex: String
+
+        enum CodingKeys: String, CodingKey {
+            case expression
+            case primaryResult
+            case secondaryPreview
+            case compactText
+            case alternateCopyLabel
+            case alternateCopyValue
+            case history
+            case selectedIndex
+            case copiedFeedbackLabel
+            case copiedFeedbackUntil
+            case accentHex
+            case bgHex
+            case fgHex
+            case isError
+            case isAutoSession
+            case updatedAt
+            case thousandsSeparator
+            case unitTokHex
+        }
 
         public init(
             expression: String,
@@ -587,7 +1005,9 @@ public struct ScalkActivityAttributes: ActivityAttributes {
             fgHex: String = "#C0CAF5",
             isError: Bool = false,
             isAutoSession: Bool = false,
-            updatedAt: Date = Date()
+            updatedAt: Date = Date(),
+            thousandsSeparator: ScalkThousandsSeparator = .off,
+            unitTokHex: String = "#7DCFFF"
         ) {
             let resolvedCompact = compactText ?? ScalkCompactResultFormatter.compactText(
                 primary: primaryResult,
@@ -644,6 +1064,51 @@ public struct ScalkActivityAttributes: ActivityAttributes {
             self.isError = isError
             self.isAutoSession = isAutoSession
             self.updatedAt = updatedAt
+            self.thousandsSeparator = thousandsSeparator
+            self.unitTokHex = unitTokHex
+        }
+
+        public init(from decoder: any Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            let expression = try container.decode(String.self, forKey: .expression)
+            let primaryResult = try container.decode(String.self, forKey: .primaryResult)
+            let secondaryPreview = try container.decodeIfPresent(String.self, forKey: .secondaryPreview)
+            let compactText = try container.decodeIfPresent(String.self, forKey: .compactText)
+            let alternateCopyLabel = try container.decodeIfPresent(String.self, forKey: .alternateCopyLabel)
+            let alternateCopyValue = try container.decodeIfPresent(String.self, forKey: .alternateCopyValue)
+            let history = try container.decodeIfPresent([ScalkIslandAnswerItem].self, forKey: .history) ?? []
+            let selectedIndex = try container.decodeIfPresent(Int.self, forKey: .selectedIndex)
+            let copiedFeedbackLabel = try container.decodeIfPresent(String.self, forKey: .copiedFeedbackLabel)
+            let copiedFeedbackUntil = try container.decodeIfPresent(Date.self, forKey: .copiedFeedbackUntil)
+            let accentHex = try container.decodeIfPresent(String.self, forKey: .accentHex) ?? "#A6E3A1"
+            let bgHex = try container.decodeIfPresent(String.self, forKey: .bgHex) ?? "#16161E"
+            let fgHex = try container.decodeIfPresent(String.self, forKey: .fgHex) ?? "#C0CAF5"
+            let isError = try container.decodeIfPresent(Bool.self, forKey: .isError) ?? false
+            let isAutoSession = try container.decodeIfPresent(Bool.self, forKey: .isAutoSession) ?? false
+            let updatedAt = try container.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
+            let thousandsSeparator = try container.decodeIfPresent(ScalkThousandsSeparator.self, forKey: .thousandsSeparator) ?? .off
+            let unitTokHex = try container.decodeIfPresent(String.self, forKey: .unitTokHex) ?? "#7DCFFF"
+
+            self.init(
+                expression: expression,
+                primaryResult: primaryResult,
+                secondaryPreview: secondaryPreview,
+                compactText: compactText,
+                alternateCopyLabel: alternateCopyLabel,
+                alternateCopyValue: alternateCopyValue,
+                history: history,
+                selectedIndex: selectedIndex,
+                copiedFeedbackLabel: copiedFeedbackLabel,
+                copiedFeedbackUntil: copiedFeedbackUntil,
+                accentHex: accentHex,
+                bgHex: bgHex,
+                fgHex: fgHex,
+                isError: isError,
+                isAutoSession: isAutoSession,
+                updatedAt: updatedAt,
+                thousandsSeparator: thousandsSeparator,
+                unitTokHex: unitTokHex
+            )
         }
 
         public var hasHistoryNavigation: Bool {
@@ -698,6 +1163,23 @@ public struct ScalkActivityAttributes: ActivityAttributes {
 
     public init(notebookName: String = "Scratchpad") {
         self.notebookName = notebookName
+    }
+}
+
+public extension Font {
+    /// Bundled `Intel One Mono` monospace font with tabular digits for widgets,
+    /// Live Activities, and the Action Extension.
+    static func scalkWidgetMono(size: CGFloat, weight: Font.Weight = .regular) -> Font {
+        let postScriptName: String
+        switch weight {
+        case .bold, .heavy, .black:
+            postScriptName = "IntelOneMono-Bold"
+        case .medium, .semibold:
+            postScriptName = "IntelOneMono-Medium"
+        default:
+            postScriptName = "IntelOneMono-Regular"
+        }
+        return Font.custom(postScriptName, size: size).monospacedDigit()
     }
 }
 

@@ -21,6 +21,8 @@ public struct AppearanceSheet: View {
     @State private var syncErrorMessage: String?
     @State private var syncFeedback: SyncFeedback = .idle
     @State private var syncFeedbackTask: Task<Void, Never>?
+    @State private var fxRefreshState: FXRefreshState = .idle
+    @State private var fxRefreshTask: Task<Void, Never>?
 
     private enum FocusField: Hashable {
         case customHex
@@ -30,6 +32,13 @@ public struct AppearanceSheet: View {
     private enum SyncFeedback: Equatable {
         case idle
         case synced
+        case failed
+    }
+
+    private enum FXRefreshState: Equatable {
+        case idle
+        case refreshing
+        case updated
         case failed
     }
 
@@ -85,10 +94,13 @@ public struct AppearanceSheet: View {
                 VStack(alignment: .leading, spacing: 22) {
                     livePreviewCard
                     themesSection
+                    surfaceAndGlassSection
+                    appIconSection
                     outputColorSection
                     typographySection
                     resultPreviewsSection
                     engineAndHapticsSection
+                    currencyFXSection
                     longPressMacrosSection
                     iCloudSyncSection
                     aboutCopyleftFooter
@@ -151,8 +163,10 @@ public struct AppearanceSheet: View {
         }
         .onDisappear {
             syncFeedbackTask?.cancel()
+            fxRefreshTask?.cancel()
         }
         .animation(.easeInOut(duration: 0.22), value: preferences.theme)
+        .animation(.easeInOut(duration: 0.22), value: preferences.pureBlackOLED)
         .animation(.easeInOut(duration: 0.22), value: preferences.outputAccent)
         .animation(.easeInOut(duration: 0.22), value: preferences.customOutputHex)
     }
@@ -236,6 +250,29 @@ public struct AppearanceSheet: View {
                     .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .trailing)))
                 }
             }
+
+            Divider().overlay(palette.borderSubtle.opacity(0.65))
+
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(
+                    ScalkSyntaxHighlighter.highlight(
+                        "* 1250 1185.8802",
+                        palette: palette,
+                        fontChoice: preferences.fontChoice,
+                        fontSize: previewFontSize
+                    )
+                )
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                Spacer(minLength: 8)
+                Text("; => \(ScalkNumberDisplayFormatter.format("1482350.25", style: preferences.thousandsSeparator))")
+                    .scalkMonoFont(preferences.fontChoice, size: previewFontSize, weight: .bold, relativeTo: .body)
+                    .monospacedDigit()
+                    .contentTransition(.numericText())
+                    .foregroundStyle(palette.ok)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
         }
         .padding(14)
         .background(
@@ -247,6 +284,7 @@ public struct AppearanceSheet: View {
                 .strokeBorder(palette.borderSubtle, lineWidth: 1)
         )
         .animation(.easeInOut(duration: 0.16), value: previewChipSignature)
+        .animation(.easeInOut(duration: 0.16), value: preferences.thousandsSeparator)
     }
 
     private func previewChip(_ text: String, size: CGFloat, accent: Bool) -> some View {
@@ -326,6 +364,182 @@ public struct AppearanceSheet: View {
                     .buttonStyle(SettingsTapButtonStyle())
                 }
             }
+        }
+    }
+
+    // MARK: - Surface & Liquid Glass Finish (Pure-Black OLED + Clear / Frosted / Matte)
+
+    private var surfaceAndGlassSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            sectionHeader("SURFACE & LIQUID GLASS")
+
+            VStack(spacing: 0) {
+                Toggle(isOn: $preferences.pureBlackOLED) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Pure-Black OLED Mode")
+                            .font(.subheadline)
+                            .foregroundStyle(palette.fgPrimary)
+                        Text(
+                            palette.isDark
+                                ? (palette.isHighContrast
+                                    ? "High Contrast already uses a true #000000 canvas"
+                                    : "True #000000 canvas keeping Liquid Glass & syntax colors")
+                                : "Drops dark themes to true #000000 when Dark Mode is active"
+                        )
+                        .font(.caption2)
+                        .foregroundStyle(palette.fgMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .tint(palette.accent)
+                .frame(minHeight: 44)
+                .padding(.vertical, 8)
+                .onChange(of: preferences.pureBlackOLED) { _, _ in
+                    haptics.selectionChanged()
+                    store.syncWidgetAndLiveActivity(preferences: preferences, palette: palette)
+                }
+
+                Divider().overlay(palette.borderSubtle)
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 10) {
+                        Text("Glass Finish")
+                            .font(.subheadline)
+                            .foregroundStyle(palette.fgPrimary)
+                        Spacer()
+                        Picker("Liquid Glass Finish", selection: $preferences.glassFinish) {
+                            ForEach(ScalkGlassFinish.allCases) { finish in
+                                Text(finish.displayName).tag(finish)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .frame(maxWidth: 224)
+                    }
+
+                    Text(preferences.glassFinish.summaryText)
+                        .font(.caption2)
+                        .foregroundStyle(palette.fgMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.vertical, 10)
+                .onChange(of: preferences.glassFinish) { _, _ in
+                    haptics.selectionChanged()
+                }
+            }
+            .padding(.horizontal, 14)
+            .background(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(palette.bgSurface.opacity(0.6))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(palette.borderSubtle, lineWidth: 1)
+            )
+        }
+    }
+
+    // MARK: - App Icon (9 Theme-Matched Icons + Auto-Match Toggle)
+
+    private var appIconSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            sectionHeader("APP ICON")
+
+            VStack(spacing: 12) {
+                if AppIconManager.supportsAlternateIcons {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 12) {
+                            ForEach(ScalkAppIconID.allCases) { icon in
+                                let isSelected = preferences.appIcon == icon
+                                Button {
+                                    haptics.selectionChanged()
+                                    preferences.matchIconToTheme = false
+                                    preferences.appIcon = icon
+                                    AppIconManager.apply(icon)
+                                } label: {
+                                    VStack(spacing: 5) {
+                                        ZStack {
+                                            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                                .fill(Color(scalkHex: icon.previewBgHex))
+                                                .frame(width: 48, height: 48)
+                                                .overlay(
+                                                    RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                                        .strokeBorder(
+                                                            Color(scalkHex: icon.previewAccentHex).opacity(0.55),
+                                                            lineWidth: 1
+                                                        )
+                                                )
+                                            Text("λ")
+                                                .font(.system(size: 22, weight: .bold, design: .monospaced))
+                                                .foregroundStyle(Color(scalkHex: icon.previewAccentHex))
+                                        }
+                                        .padding(3)
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                                .strokeBorder(
+                                                    isSelected ? palette.accent : Color.clear,
+                                                    lineWidth: 2.2
+                                                )
+                                        )
+
+                                        Text(icon.displayName)
+                                            .font(.caption2.weight(isSelected ? .semibold : .regular))
+                                            .foregroundStyle(isSelected ? palette.fgPrimary : palette.fgMuted)
+                                            .lineLimit(1)
+                                    }
+                                    .frame(minWidth: 58)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(SettingsTapButtonStyle())
+                                .accessibilityLabel("\(icon.displayName) app icon")
+                                .accessibilityAddTraits(isSelected ? .isSelected : [])
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+
+                    Divider().overlay(palette.borderSubtle)
+
+                    Toggle(isOn: $preferences.matchIconToTheme) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Match App Icon to Theme")
+                                .font(.subheadline)
+                                .foregroundStyle(palette.fgPrimary)
+                            Text("Automatically switch the Home Screen icon when your theme changes")
+                                .font(.caption2)
+                                .foregroundStyle(palette.fgMuted)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .tint(palette.accent)
+                    .frame(minHeight: 44)
+                    .onChange(of: preferences.matchIconToTheme) { _, enabled in
+                        haptics.selectionChanged()
+                        if enabled {
+                            preferences.appIcon = ScalkAppIconID.matching(theme: preferences.theme)
+                        }
+                    }
+                } else {
+                    HStack(spacing: 10) {
+                        Image(systemName: "app.dashed")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(palette.fgMuted)
+                        Text("Alternate app icons aren't supported on this device.")
+                            .font(.caption)
+                            .foregroundStyle(palette.fgMuted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .padding(14)
+            .background(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(palette.bgSurface.opacity(0.6))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(palette.borderSubtle, lineWidth: 1)
+            )
         }
     }
 
@@ -640,6 +854,21 @@ public struct AppearanceSheet: View {
 
                 Divider().overlay(palette.borderSubtle)
 
+                HStack {
+                    Text("Thousands Grouping")
+                    Spacer()
+                    Picker("Thousands Grouping", selection: $preferences.thousandsSeparator) {
+                        Text("Off").tag(ScalkThousandsSeparator.off)
+                        Text("1,000").tag(ScalkThousandsSeparator.comma)
+                        Text("1 000").tag(ScalkThousandsSeparator.thinSpace)
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(maxWidth: 210)
+                }
+                .padding(.vertical, 10)
+
+                Divider().overlay(palette.borderSubtle)
+
                 Stepper(
                     "Display Digits: \(preferences.displayDigits)",
                     value: $preferences.displayDigits,
@@ -665,6 +894,28 @@ public struct AppearanceSheet: View {
                 Toggle("Tactile Key Haptics", isOn: $preferences.hapticsEnabled)
                     .tint(palette.accent)
                     .padding(.vertical, 10)
+
+                Divider().overlay(palette.borderSubtle)
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("Key Click Sounds")
+                        Spacer()
+                        Picker("Key Click Sounds", selection: $preferences.keySoundMode) {
+                            Text("Off").tag(ScalkKeySoundMode.off)
+                            Text("Glass").tag(ScalkKeySoundMode.glass)
+                            Text("Mechanical").tag(ScalkKeySoundMode.mechanical)
+                        }
+                        .pickerStyle(.segmented)
+                        .frame(maxWidth: 224)
+                    }
+
+                    Text(preferences.keySoundMode.summaryText)
+                        .font(.caption2)
+                        .foregroundStyle(palette.fgMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.vertical, 10)
 
                 Divider().overlay(palette.borderSubtle)
 
@@ -699,10 +950,161 @@ public struct AppearanceSheet: View {
             .onChange(of: preferences.angleDeg) { _, _ in store.applyPreferences(preferences) }
             .onChange(of: preferences.formatMode) { _, _ in store.applyPreferences(preferences) }
             .onChange(of: preferences.displayDigits) { _, _ in store.applyPreferences(preferences) }
+            .onChange(of: preferences.thousandsSeparator) { _, _ in
+                haptics.selectionChanged()
+                store.syncWidgetAndLiveActivity(preferences: preferences, palette: palette)
+            }
+            .onChange(of: preferences.keySoundMode) { _, newMode in
+                if newMode != .off {
+                    haptics.digitTap()
+                }
+            }
             .onChange(of: preferences.dynamicIslandMode) { _, _ in
                 haptics.selectionChanged()
                 store.handleDynamicIslandModeChanged(preferences: preferences, palette: palette)
             }
+        }
+    }
+
+    // MARK: - Live Currency FX Rates (Opt-In)
+
+    private var currencyFXSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            sectionHeader("CURRENCY EXCHANGE RATES")
+
+            VStack(alignment: .leading, spacing: 12) {
+                Toggle(isOn: $preferences.liveFXEnabled) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Live Currency FX Rates (Opt-In)")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(palette.fgPrimary)
+                        Text("Off by default — when enabled, fetches anonymous ECB rates from frankfurter.app with zero tracking")
+                            .font(.caption2)
+                            .foregroundStyle(palette.fgMuted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .tint(palette.accent)
+                .frame(minHeight: 44)
+                .onChange(of: preferences.liveFXEnabled) { _, enabled in
+                    haptics.selectionChanged()
+                    if enabled {
+                        triggerFXRefresh(onlyIfStale: preferences.fxRatesUpdatedAt != nil)
+                    } else {
+                        fxRefreshTask?.cancel()
+                        fxRefreshState = .idle
+                        store.applyCachedFXRates(preferences: preferences)
+                    }
+                }
+
+                Divider().overlay(palette.borderSubtle)
+
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        if preferences.liveFXEnabled, let updatedAt = preferences.fxRatesUpdatedAt {
+                            HStack(spacing: 0) {
+                                Text("ECB rates · Updated ")
+                                Text(updatedAt, style: .relative)
+                                Text(" ago")
+                            }
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(palette.ok)
+                        } else if preferences.liveFXEnabled {
+                            Text("ECB rates enabled · Not fetched yet")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(palette.fgMuted)
+                        } else {
+                            Text("Using bundled offline reference rates")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(palette.fgMuted)
+                        }
+                    }
+
+                    Spacer(minLength: 6)
+
+                    Button {
+                        triggerFXRefresh(onlyIfStale: false)
+                    } label: {
+                        let isFailed = fxRefreshState == .failed
+                        let isUpdated = fxRefreshState == .updated
+                        let tint = isFailed ? palette.err : (isUpdated ? palette.ok : palette.accent)
+                        let labelText: String = switch fxRefreshState {
+                        case .idle: "Refresh Rates"
+                        case .refreshing: "Refreshing…"
+                        case .updated: "Updated"
+                        case .failed: "Failed"
+                        }
+                        HStack(spacing: 6) {
+                            if fxRefreshState == .refreshing {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .tint(tint)
+                            } else {
+                                Image(
+                                    systemName: isFailed
+                                        ? "exclamationmark.triangle.fill"
+                                        : (isUpdated ? "checkmark.circle.fill" : "arrow.clockwise")
+                                )
+                                .font(.caption.weight(.semibold))
+                            }
+                            Text(labelText)
+                                .font(.caption.weight(.semibold))
+                        }
+                        .foregroundStyle(preferences.liveFXEnabled ? tint : palette.fgMuted)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 36)
+                        .background(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(preferences.liveFXEnabled ? tint.opacity(0.15) : palette.bgActiveLine.opacity(0.5))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(
+                                    preferences.liveFXEnabled ? tint.opacity(0.38) : palette.borderSubtle,
+                                    lineWidth: 1
+                                )
+                        )
+                        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                    .buttonStyle(SettingsTapButtonStyle())
+                    .disabled(!preferences.liveFXEnabled || fxRefreshState == .refreshing)
+                }
+            }
+            .padding(14)
+            .background(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(palette.bgSurface.opacity(0.6))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(palette.borderSubtle, lineWidth: 1)
+            )
+        }
+    }
+
+    private func triggerFXRefresh(onlyIfStale: Bool) {
+        guard preferences.liveFXEnabled else { return }
+        fxRefreshTask?.cancel()
+        fxRefreshState = .refreshing
+        fxRefreshTask = Task { @MainActor in
+            let ok: Bool
+            if onlyIfStale {
+                await CurrencyFXService.refreshIfStale(preferences: preferences, store: store)
+                ok = preferences.fxRatesUpdatedAt != nil
+            } else {
+                ok = await CurrencyFXService.refreshNow(preferences: preferences, store: store)
+            }
+            guard !Task.isCancelled else { return }
+            if ok {
+                haptics.evalSuccess()
+                fxRefreshState = .updated
+            } else {
+                haptics.evalError()
+                fxRefreshState = .failed
+            }
+            try? await Task.sleep(for: .milliseconds(1800))
+            guard !Task.isCancelled else { return }
+            fxRefreshState = .idle
         }
     }
 
@@ -989,6 +1391,9 @@ public struct AppearanceSheet: View {
                 withAnimation(.easeInOut(duration: 0.22)) {
                     preferences.resetAppearanceToDefaults()
                     customHexDraft = ""
+                    if AppIconManager.supportsAlternateIcons {
+                        AppIconManager.apply(preferences.appIcon)
+                    }
                 }
             } label: {
                 Text("Reset Appearance Defaults")

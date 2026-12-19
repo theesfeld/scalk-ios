@@ -949,9 +949,6 @@ pub const PRELUDE_SRC: &str = r#"
 (defun xl (f l) "[eng] Inductive reactance 2*pi*f*L" (* 2 pi f l))
 (defun zc (f c) "[eng] Capacitive complex impedance -i / (2*pi*f*C)" (/ -1i (* 2 pi f c)))
 (defun zl (f l) "[eng] Inductive complex impedance +i * 2*pi*f*L" (* 1i 2 pi f l))
-(defun par (&rest zs)
-  "[eng] Parallel combination 1 / sum(1/z_i) (short-circuit 0-safe)"
-  (if (any? (fn (z) (= z 0)) zs) 0 (/ 1 (apply + (map (fn (z) (/ 1 z)) zs)))))
 
 (defun vdiv (a b &rest rest)
   "[eng] Voltage divider: (vdiv Vin R1 R2) or 2-arg ratio (vdiv R1 R2)"

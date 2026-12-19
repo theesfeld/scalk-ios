@@ -83,7 +83,21 @@ pub struct UnitDef {
 
 #[allow(clippy::too_many_arguments)]
 const fn d(l: i8, m: i8, t: i8, i: i8, th: i8, n: i8, j: i8, b: i8) -> DimVec {
-    DimVec { e: [l, m, t, i, th, n, j, b] }
+    DimVec { e: [l, m, t, i, th, n, j, b, 0] }
+}
+
+const fn u_curr(sym: &'static str, name: &'static str, scale: UnitScale) -> UnitDef {
+    UnitDef {
+        sym,
+        pretty: sym,
+        name,
+        dim: DimVec::CURRENCY,
+        scale,
+        tag: UnitTag::None,
+        offset: None,
+        prefixable: false,
+        binary_prefixable: false,
+    }
 }
 
 const fn u_si(
@@ -361,6 +375,37 @@ pub const UNIT_TABLE: &[UnitDef] = &[
     u_si("pct", "%", "percent", DimVec::ZERO, UnitScale::Rat(1, 100, 0), false),
     u_si("ppm", "ppm", "parts per million", DimVec::ZERO, UnitScale::Rat(1, 1, -6), false),
     u_si("ppb", "ppb", "parts per billion", DimVec::ZERO, UnitScale::Rat(1, 1, -9), false),
+    // Offline-First Currencies (30 ISO 4217 codes; USD canonical base = 1.0, live-overridable via FFI)
+    u_curr("USD", "US dollar", UnitScale::Rat(1, 1, 0)),
+    u_curr("EUR", "euro", UnitScale::Rat(100, 92, 0)),
+    u_curr("GBP", "British pound", UnitScale::Rat(100, 79, 0)),
+    u_curr("JPY", "Japanese yen", UnitScale::Rat(1, 150, 0)),
+    u_curr("CAD", "Canadian dollar", UnitScale::Rat(100, 136, 0)),
+    u_curr("CHF", "Swiss franc", UnitScale::Rat(100, 88, 0)),
+    u_curr("AUD", "Australian dollar", UnitScale::Rat(100, 153, 0)),
+    u_curr("NZD", "New Zealand dollar", UnitScale::Rat(100, 166, 0)),
+    u_curr("CNY", "Chinese yuan", UnitScale::Rat(100, 724, 0)),
+    u_curr("HKD", "Hong Kong dollar", UnitScale::Rat(100, 782, 0)),
+    u_curr("SGD", "Singapore dollar", UnitScale::Rat(100, 134, 0)),
+    u_curr("SEK", "Swedish krona", UnitScale::Rat(100, 1050, 0)),
+    u_curr("NOK", "Norwegian krone", UnitScale::Rat(100, 1075, 0)),
+    u_curr("DKK", "Danish krone", UnitScale::Rat(100, 687, 0)),
+    u_curr("MXN", "Mexican peso", UnitScale::Rat(100, 1720, 0)),
+    u_curr("BRL", "Brazilian real", UnitScale::Rat(100, 515, 0)),
+    u_curr("INR", "Indian rupee", UnitScale::Rat(100, 8350, 0)),
+    u_curr("KRW", "South Korean won", UnitScale::Rat(1, 1360, 0)),
+    u_curr("PLN", "Polish zloty", UnitScale::Rat(100, 398, 0)),
+    u_curr("CZK", "Czech koruna", UnitScale::Rat(100, 2320, 0)),
+    u_curr("ZAR", "South African rand", UnitScale::Rat(100, 1850, 0)),
+    u_curr("TRY", "Turkish lira", UnitScale::Rat(100, 3250, 0)),
+    u_curr("ILS", "Israeli new shekel", UnitScale::Rat(100, 370, 0)),
+    u_curr("AED", "UAE dirham", UnitScale::Rat(10_000, 36_725, 0)),
+    u_curr("SAR", "Saudi riyal", UnitScale::Rat(100, 375, 0)),
+    u_curr("THB", "Thai baht", UnitScale::Rat(100, 3620, 0)),
+    u_curr("TWD", "New Taiwan dollar", UnitScale::Rat(100, 3210, 0)),
+    u_curr("PHP", "Philippine peso", UnitScale::Rat(100, 5750, 0)),
+    u_curr("IDR", "Indonesian rupiah", UnitScale::Rat(1, 16_000, 0)),
+    u_curr("MYR", "Malaysian ringgit", UnitScale::Rat(100, 470, 0)),
 ];
 
 /// Parsed unit factor (either exact rational or irrational MPFR factor for `pc`/`rad`-`deg`).
@@ -538,9 +583,10 @@ fn unit_table_map() -> &'static HashMap<&'static str, &'static UnitDef> {
 }
 
 /// Look up a single unit token (custom session units, then O(1) exact table match, then prefix splitting).
-fn lookup_atom_unit_inner<S: std::hash::BuildHasher>(
+fn lookup_atom_unit_inner<S: std::hash::BuildHasher, S2: std::hash::BuildHasher>(
     tok: &str,
     custom: Option<&HashMap<String, ParsedUnit, S>>,
+    fx_rates: Option<&HashMap<String, f64, S2>>,
     prec: u32,
     span: Span,
     allow_alias: bool,
@@ -566,9 +612,9 @@ fn lookup_atom_unit_inner<S: std::hash::BuildHasher>(
 
     let table = unit_table_map();
 
-    // 1. O(1) Exact lookup first (`min` = minute, `pc` = parsec, `Pa` = pascal, `kg` = kilogram, `Nm` = N·m, `L/100km`)
+    // 1. O(1) Exact lookup first (`min` = minute, `pc` = parsec, `Pa` = pascal, `kg` = kilogram, `Nm` = N·m, `L/100km`, currencies)
     if let Some(u) = table.get(tok) {
-        return Ok(unit_def_to_parsed(u, None, prec));
+        return Ok(unit_def_to_parsed(u, None, fx_rates, prec));
     }
 
     // 2. Prefix + base lookup in O(1) per matching prefix (2-char prefixes like `da`, `Ki`..`Ei`, then 1-char)
@@ -581,7 +627,7 @@ fn lookup_atom_unit_inner<S: std::hash::BuildHasher>(
             if let Some(u) = table.get(base_key) {
                 let ok = if pref.pow2 > 0 { u.binary_prefixable } else { u.prefixable };
                 if ok {
-                    return Ok(unit_def_to_parsed(u, Some(pref), prec));
+                    return Ok(unit_def_to_parsed(u, Some(pref), fx_rates, prec));
                 }
             }
         }
@@ -589,7 +635,7 @@ fn lookup_atom_unit_inner<S: std::hash::BuildHasher>(
 
     // 3. Friendly compound aliases & case-insensitive English unit names / plurals
     if allow_alias && let Some(canon) = lookup_alias_expr(tok) {
-        let mut parsed = parse_unit_expr_inner(canon, custom, prec, span, false)?;
+        let mut parsed = parse_unit_expr_inner(canon, custom, fx_rates, prec, span, false)?;
         // Keep clean display label (use canonical pretty label for English words, or user shorthand for e.g. `sqft`/`psf`)
         if is_compact_shorthand_alias(tok) {
             parsed.ascii_label = tok.to_string();
@@ -813,11 +859,66 @@ fn lookup_alias_expr(tok: &str) -> Option<&'static str> {
         "gauss" => Some("G"),
         "maxwell" | "maxwells" => Some("Mx"),
         "mach" => Some("mach"),
+        // Case-insensitive ISO currency codes
+        "usd" | "dollar" | "dollars" => Some("USD"),
+        "eur" | "euro" | "euros" => Some("EUR"),
+        "gbp" => Some("GBP"),
+        "jpy" | "yen" => Some("JPY"),
+        "cad" => Some("CAD"),
+        "chf" => Some("CHF"),
+        "aud" => Some("AUD"),
+        "nzd" => Some("NZD"),
+        "cny" => Some("CNY"),
+        "hkd" => Some("HKD"),
+        "sgd" => Some("SGD"),
+        "sek" => Some("SEK"),
+        "nok" => Some("NOK"),
+        "dkk" => Some("DKK"),
+        "mxn" => Some("MXN"),
+        "brl" => Some("BRL"),
+        "inr" => Some("INR"),
+        "krw" => Some("KRW"),
+        "pln" => Some("PLN"),
+        "czk" => Some("CZK"),
+        "zar" => Some("ZAR"),
+        "try" => Some("TRY"),
+        "ils" => Some("ILS"),
+        "aed" => Some("AED"),
+        "sar" => Some("SAR"),
+        "thb" => Some("THB"),
+        "twd" => Some("TWD"),
+        "php" => Some("PHP"),
+        "idr" => Some("IDR"),
+        "myr" => Some("MYR"),
         _ => None,
     }
 }
 
-fn unit_def_to_parsed(u: &UnitDef, pref: Option<&PrefixDef>, prec: u32) -> ParsedUnit {
+fn unit_def_to_parsed<S2: std::hash::BuildHasher>(
+    u: &UnitDef,
+    pref: Option<&PrefixDef>,
+    fx_rates: Option<&HashMap<String, f64, S2>>,
+    prec: u32,
+) -> ParsedUnit {
+    // Check per-engine live FX rate override for currencies (`rates[code]` = units per 1 USD,
+    // so canonical USD value of 1 unit is `1 / rate`).
+    if u.dim == DimVec::CURRENCY
+        && pref.is_none()
+        && let Some(&rate_per_usd) = fx_rates.and_then(|m| m.get(u.sym))
+        && rate_per_usd.is_finite()
+        && rate_per_usd > 0.0
+    {
+        let scale = ScaleVal::Inexact(Float::with_val(prec, 1) / Float::with_val(prec, rate_per_usd));
+        return ParsedUnit {
+            dim: u.dim,
+            scale,
+            tag: u.tag,
+            offset: None,
+            ascii_label: u.sym.to_string(),
+            pretty_label: u.pretty.to_string(),
+        };
+    }
+
     let base_scale = match u.scale {
         UnitScale::Rat(n, den, p10) => {
             let mut r = Rational::from((n, den));
@@ -883,22 +984,44 @@ enum UTok {
 /// Iterative bounded unit expression parser supporting `m/s^2`, `kg*m^2/s^2`, `J/(mol*K)`, `m^-2`,
 /// shorthands (`fpm`, `cfm`, `gpm`, `sqft`, `inH2O`), and English phrases (`"feet per minute"`).
 pub fn parse_unit_expr(raw: &str, prec: u32, span: Span) -> EvalResult<ParsedUnit> {
-    parse_unit_expr_inner::<std::collections::hash_map::RandomState>(raw, None, prec, span, true)
+    parse_unit_expr_inner::<std::collections::hash_map::RandomState, std::collections::hash_map::RandomState>(
+        raw, None, None, prec, span, true,
+    )
 }
 
-/// Unit expression parser that also resolves session-defined custom units from `(defunit ...)`.
+/// Unit expression parser that also resolves session-defined custom units from `(defunit ...)`
+/// and optional per-engine live FX currency rate overrides.
 pub fn parse_unit_expr_with_custom<S: std::hash::BuildHasher>(
     raw: &str,
     custom: &HashMap<String, ParsedUnit, S>,
     prec: u32,
     span: Span,
 ) -> EvalResult<ParsedUnit> {
-    parse_unit_expr_inner(raw, Some(custom), prec, span, true)
+    parse_unit_expr_inner::<S, std::collections::hash_map::RandomState>(
+        raw,
+        Some(custom),
+        None,
+        prec,
+        span,
+        true,
+    )
 }
 
-fn parse_unit_expr_inner<S: std::hash::BuildHasher>(
+pub fn parse_unit_expr_with_custom_and_fx<S: std::hash::BuildHasher, S2: std::hash::BuildHasher>(
+    raw: &str,
+    custom: &HashMap<String, ParsedUnit, S>,
+    fx_rates: &HashMap<String, f64, S2>,
+    prec: u32,
+    span: Span,
+) -> EvalResult<ParsedUnit> {
+    let fx_opt = if fx_rates.is_empty() { None } else { Some(fx_rates) };
+    parse_unit_expr_inner(raw, Some(custom), fx_opt, prec, span, true)
+}
+
+fn parse_unit_expr_inner<S: std::hash::BuildHasher, S2: std::hash::BuildHasher>(
     raw: &str,
     custom: Option<&HashMap<String, ParsedUnit, S>>,
+    fx_rates: Option<&HashMap<String, f64, S2>>,
     prec: u32,
     span: Span,
     allow_alias: bool,
@@ -915,13 +1038,13 @@ fn parse_unit_expr_inner<S: std::hash::BuildHasher>(
         return Ok(cu.clone());
     }
     if let Some(u) = unit_table_map().get(norm.as_str()) {
-        return Ok(unit_def_to_parsed(u, None, prec));
+        return Ok(unit_def_to_parsed(u, None, fx_rates, prec));
     }
     if allow_alias
         && norm.eq_ignore_ascii_case("l/100km")
         && let Some(u) = unit_table_map().get("L/100km")
     {
-        return Ok(unit_def_to_parsed(u, None, prec));
+        return Ok(unit_def_to_parsed(u, None, fx_rates, prec));
     }
 
     // Tokenize unit expression
@@ -977,7 +1100,7 @@ fn parse_unit_expr_inner<S: std::hash::BuildHasher>(
     if toks.len() == 1
         && let UTok::Atom(a) = &toks[0]
     {
-        return lookup_atom_unit_inner(a, custom, prec, span, allow_alias);
+        return lookup_atom_unit_inner(a, custom, fx_rates, prec, span, allow_alias);
     }
 
     // Iterative shunting-yard over `*`, `/`, `^`, `(`, `)` with bounded paren depth
@@ -989,7 +1112,7 @@ fn parse_unit_expr_inner<S: std::hash::BuildHasher>(
     while idx < toks.len() {
         match &toks[idx] {
             UTok::Atom(a) => {
-                let mut u = lookup_atom_unit_inner(a, custom, prec, span, allow_alias)?;
+                let mut u = lookup_atom_unit_inner(a, custom, fx_rates, prec, span, allow_alias)?;
                 if idx + 2 < toks.len() && matches!(toks[idx + 1], UTok::Caret) {
                     if let UTok::Int(exp) = toks[idx + 2] {
                         u = pow_parsed_unit(&u, exp, prec, span)?;
@@ -1205,6 +1328,9 @@ pub fn is_si_eng_scalable(disp_ascii: &str, dim: DimVec, tag: UnitTag) -> bool {
     if !matches!(tag, UnitTag::None | UnitTag::AngleRad | UnitTag::InlineMeterOrMin) {
         return false;
     }
+    if dim == DimVec::CURRENCY || dim.e[8] != 0 {
+        return false;
+    }
     if dim.is_zero() && tag != UnitTag::AngleRad {
         return false;
     }
@@ -1255,6 +1381,7 @@ pub fn coherent_si_symbol(dim: DimVec, pretty: bool) -> String {
             && u.sym != "Bq"
             && u.sym != "Sv"
             && u.sym != "lm"
+            && u.sym != "USD"
         {
             return if pretty { u.pretty.to_string() } else { u.sym.to_string() };
         }

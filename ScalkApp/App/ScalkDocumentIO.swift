@@ -17,22 +17,88 @@ public extension UTType {
 
 // MARK: - Notebook & Export Models
 
+public struct ScalkSnapshotLine: Identifiable, Codable, Hashable, Sendable {
+    public var id: Int
+    public var expression: String
+    public var primaryResult: String
+    public var numericValue: Double?
+
+    public init(
+        id: Int,
+        expression: String,
+        primaryResult: String,
+        numericValue: Double? = nil
+    ) {
+        self.id = id
+        self.expression = expression
+        self.primaryResult = primaryResult
+        self.numericValue = numericValue
+    }
+}
+
+public struct ScalkNotebookSnapshot: Identifiable, Codable, Hashable, Sendable {
+    public var id: UUID
+    public var name: String
+    public var bufferText: String
+    public var createdAt: Date
+    public var lines: [ScalkSnapshotLine]
+
+    public init(
+        id: UUID = UUID(),
+        name: String,
+        bufferText: String,
+        createdAt: Date = Date(),
+        lines: [ScalkSnapshotLine] = []
+    ) {
+        self.id = id
+        self.name = name
+        self.bufferText = bufferText
+        self.createdAt = createdAt
+        self.lines = lines
+    }
+}
+
 public struct ScalkNotebook: Identifiable, Codable, Sendable, Hashable {
     public let id: UUID
     public var title: String
     public var bufferText: String
     public var updatedAt: Date
+    public var isPinned: Bool = false
+    public var snapshots: [ScalkNotebookSnapshot] = []
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case title
+        case bufferText
+        case updatedAt
+        case isPinned
+        case snapshots
+    }
 
     public init(
         id: UUID = UUID(),
         title: String = "Scratchpad",
         bufferText: String = "",
-        updatedAt: Date = Date()
+        updatedAt: Date = Date(),
+        isPinned: Bool = false,
+        snapshots: [ScalkNotebookSnapshot] = []
     ) {
         self.id = id
         self.title = title
         self.bufferText = bufferText
         self.updatedAt = updatedAt
+        self.isPinned = isPinned
+        self.snapshots = snapshots
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(UUID.self, forKey: .id)
+        self.title = try c.decode(String.self, forKey: .title)
+        self.bufferText = try c.decodeIfPresent(String.self, forKey: .bufferText) ?? ""
+        self.updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
+        self.isPinned = try c.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
+        self.snapshots = try c.decodeIfPresent([ScalkNotebookSnapshot].self, forKey: .snapshots) ?? []
     }
 
     public var sanitizedFileName: String {
@@ -157,6 +223,43 @@ private struct NotebookIndexRecord: Codable, Sendable, Equatable {
     let title: String
     let fileName: String
     let updatedAt: Date
+    let isPinned: Bool
+    let snapshots: [ScalkNotebookSnapshot]
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case title
+        case fileName
+        case updatedAt
+        case isPinned
+        case snapshots
+    }
+
+    init(
+        id: UUID,
+        title: String,
+        fileName: String,
+        updatedAt: Date,
+        isPinned: Bool = false,
+        snapshots: [ScalkNotebookSnapshot] = []
+    ) {
+        self.id = id
+        self.title = title
+        self.fileName = fileName
+        self.updatedAt = updatedAt
+        self.isPinned = isPinned
+        self.snapshots = snapshots
+    }
+
+    init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(UUID.self, forKey: .id)
+        self.title = try c.decode(String.self, forKey: .title)
+        self.fileName = try c.decode(String.self, forKey: .fileName)
+        self.updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
+        self.isPinned = try c.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
+        self.snapshots = try c.decodeIfPresent([ScalkNotebookSnapshot].self, forKey: .snapshots) ?? []
+    }
 }
 
 private struct SavedNotebookSnapshot: Sendable, Equatable {
@@ -191,11 +294,6 @@ public final class ScalkDocumentIO: @unchecked Sendable {
         if let baseDirectory {
             self.rootDirectoryURL = baseDirectory
             self.defaults = defaults
-        } else if let ubiquity = FileManager.default.url(forUbiquityContainerIdentifier: nil) {
-            self.rootDirectoryURL = ubiquity
-                .appendingPathComponent("Documents", isDirectory: true)
-                .appendingPathComponent("Notebooks", isDirectory: true)
-            self.defaults = defaults ?? .standard
         } else {
             let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
                 ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
@@ -232,6 +330,7 @@ public final class ScalkDocumentIO: @unchecked Sendable {
     }
 
     public func loadNotebooks() -> [ScalkNotebook] {
+        flushPendingSaves()
         ensureDirectoryExists()
         let fm = FileManager.default
         let decoder = JSONDecoder()
@@ -253,7 +352,9 @@ public final class ScalkDocumentIO: @unchecked Sendable {
                     id: rec.id,
                     title: rec.title,
                     bufferText: text,
-                    updatedAt: rec.updatedAt
+                    updatedAt: rec.updatedAt,
+                    isPinned: rec.isPinned,
+                    snapshots: rec.snapshots
                 )
                 loaded.append(nb)
                 knownFiles.insert(rec.fileName)
@@ -304,7 +405,12 @@ public final class ScalkDocumentIO: @unchecked Sendable {
         lastSavedIndexData = indexData
         lock.unlock()
 
-        return loaded.sorted { $0.updatedAt > $1.updatedAt }
+        return loaded.sorted { lhs, rhs in
+            if lhs.isPinned != rhs.isPinned {
+                return lhs.isPinned
+            }
+            return lhs.updatedAt > rhs.updatedAt
+        }
     }
 
     /// Schedules a debounced, dirty-only save on a background utility queue.
@@ -419,7 +525,9 @@ public final class ScalkDocumentIO: @unchecked Sendable {
                     id: nb.id,
                     title: nb.title,
                     fileName: fileName,
-                    updatedAt: nb.updatedAt
+                    updatedAt: nb.updatedAt,
+                    isPinned: nb.isPinned,
+                    snapshots: nb.snapshots
                 )
             )
         }
@@ -639,7 +747,12 @@ public final class ScalkDocumentIO: @unchecked Sendable {
             merged.append(nb)
         }
 
-        let sorted = merged.sorted { $0.updatedAt > $1.updatedAt }
+        let sorted = merged.sorted { lhs, rhs in
+            if lhs.isPinned != rhs.isPinned {
+                return lhs.isPinned
+            }
+            return lhs.updatedAt > rhs.updatedAt
+        }
         saveNotebooks(sorted)
         return sorted
     }

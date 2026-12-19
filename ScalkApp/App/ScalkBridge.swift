@@ -427,9 +427,11 @@ public struct ScalkFnAnalysis: Codable, Hashable, Sendable {
 
 /// Lock-protected, `Sendable` wrapper over the pure-Rust `scalk-core` C ABI (`ScalkCore.xcframework`).
 public final class ScalkBridge: @unchecked Sendable {
+    private static let personalLibrarySentinel = "; --- __scalk_personal_library_end__"
+
     private let lock = NSLock()
-    private let decoder = JSONDecoder()
     private var engine: OpaquePointer?
+    private var personalLibrarySource: String = ""
 
     public init() {
         self.engine = scalk_engine_new()
@@ -450,6 +452,19 @@ public final class ScalkBridge: @unchecked Sendable {
         defer { lock.unlock() }
         guard let engine else { return }
         scalk_engine_reset(engine)
+        applyPersonalLibraryLocked(engine: engine)
+    }
+
+    /// Configures global personal library definitions (constants, custom units, helper functions)
+    /// that are evaluated silently whenever the engine resets or evaluates a notebook buffer.
+    public func setPersonalLibrary(_ source: String) {
+        let normalized = source
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        lock.lock()
+        personalLibrarySource = normalized
+        lock.unlock()
     }
 
     public func configure(
@@ -467,8 +482,30 @@ public final class ScalkBridge: @unchecked Sendable {
         scalk_engine_configure(engine, exactMode, degMode, digits, fmt, prettyUnits)
     }
 
+    /// Updates per-engine currency exchange rates relative to `USD = 1.0` from a JSON object
+    /// such as `{"EUR":0.92,"GBP":0.79}`. Returns `true` when applied cleanly by `scalk-core`.
+    @discardableResult
+    public func setFXRatesJSON(_ json: String) -> Bool {
+        let trimmed = json.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        lock.lock()
+        defer { lock.unlock() }
+        guard let engine else { return false }
+        return trimmed.withCString { cJson in
+            scalk_set_fx_rates_json(engine, cJson)
+        }
+    }
+
+    /// Resets per-engine currency exchange rates back to bundled offline reference rates.
+    public func resetFXRates() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let engine else { return }
+        scalk_reset_fx_rates(engine)
+    }
+
     public func eval(_ expr: String) -> ScalkEvalResult {
-        let jsonString: String?
+        let jsonData: Data?
         let engineMissing: Bool
         do {
             lock.lock()
@@ -476,24 +513,22 @@ public final class ScalkBridge: @unchecked Sendable {
             if let engine {
                 engineMissing = false
                 if let raw = expr.withCString({ scalk_eval_json(engine, $0) }) {
-                    jsonString = Self.consumeCString(raw)
+                    jsonData = Self.consumeJSONData(raw)
                 } else {
-                    jsonString = nil
+                    jsonData = nil
                 }
             } else {
                 engineMissing = true
-                jsonString = nil
+                jsonData = nil
             }
         }
         if engineMissing {
             return .failure("Engine unavailable", kind: "eval")
         }
-        guard let jsonString else {
+        guard let jsonData else {
             return .failure("Null response from scalk core", kind: "eval")
         }
-        guard let data = jsonString.data(using: .utf8),
-              let decoded = try? decoder.decode(ScalkEvalResult.self, from: data)
-        else {
+        guard let decoded = try? JSONDecoder().decode(ScalkEvalResult.self, from: jsonData) else {
             return .failure("Malformed JSON response from scalk core", kind: "io")
         }
         return decoded
@@ -505,7 +540,7 @@ public final class ScalkBridge: @unchecked Sendable {
         guard !trimmed.isEmpty else {
             return .failure("Empty expression", kind: "syntax")
         }
-        let jsonString: String?
+        let jsonData: Data?
         let engineMissing: Bool
         do {
             lock.lock()
@@ -513,66 +548,126 @@ public final class ScalkBridge: @unchecked Sendable {
             if let engine {
                 engineMissing = false
                 if let raw = trimmed.withCString({ scalk_eval_preview_json(engine, $0) }) {
-                    jsonString = Self.consumeCString(raw)
+                    jsonData = Self.consumeJSONData(raw)
                 } else {
-                    jsonString = nil
+                    jsonData = nil
                 }
             } else {
                 engineMissing = true
-                jsonString = nil
+                jsonData = nil
             }
         }
         if engineMissing {
             return .failure("Engine unavailable", kind: "eval")
         }
-        guard let jsonString else {
+        guard let jsonData else {
             return .failure("Null response from scalk core", kind: "eval")
         }
-        guard let data = jsonString.data(using: .utf8),
-              let decoded = try? decoder.decode(ScalkEvalResult.self, from: data)
-        else {
+        guard let decoded = try? JSONDecoder().decode(ScalkEvalResult.self, from: jsonData) else {
             return .failure("Malformed JSON response from scalk core", kind: "io")
         }
         return decoded
     }
 
     public func evalBuffer(_ buffer: String) -> ScalkBufferEvalResponse {
-        let jsonString: String?
+        let jsonData: Data?
+        let prefixLineCount: Int
         do {
             lock.lock()
             defer { lock.unlock() }
-            if let engine,
-               let raw = buffer.withCString({ scalk_eval_buffer_json(engine, $0) }) {
-                jsonString = Self.consumeCString(raw)
+            if let engine {
+                if personalLibrarySource.isEmpty {
+                    prefixLineCount = 0
+                    if let raw = buffer.withCString({ scalk_eval_buffer_json(engine, $0) }) {
+                        jsonData = Self.consumeJSONData(raw)
+                    } else {
+                        jsonData = nil
+                    }
+                } else {
+                    let prefix = "\(personalLibrarySource)\n\(Self.personalLibrarySentinel)\n"
+                    prefixLineCount = prefix.reduce(into: 0) { count, ch in
+                        if ch == "\n" { count += 1 }
+                    }
+                    let combined = prefix + buffer
+                    if let raw = combined.withCString({ scalk_eval_buffer_json(engine, $0) }) {
+                        jsonData = Self.consumeJSONData(raw)
+                    } else {
+                        jsonData = nil
+                    }
+                }
             } else {
-                jsonString = nil
+                prefixLineCount = 0
+                jsonData = nil
             }
         }
-        guard let jsonString,
-              let data = jsonString.data(using: .utf8),
-              let decoded = try? decoder.decode(ScalkBufferEvalResponse.self, from: data)
+        guard let jsonData,
+              let decoded = try? JSONDecoder().decode(ScalkBufferEvalResponse.self, from: jsonData)
         else {
             return ScalkBufferEvalResponse(ok: false, entries: [], ans: nil)
         }
-        return decoded
+
+        guard prefixLineCount > 0 else {
+            return decoded
+        }
+
+        // If the personal library itself failed to lex/parse, evaluate the user's buffer standalone
+        // so a typo in My Library never breaks an active notebook.
+        if !decoded.ok,
+           let firstErr = decoded.entries.first(where: { !$0.isComment && $0.result?.ok == false }),
+           firstErr.line <= prefixLineCount {
+            let fallbackData: Data?
+            do {
+                lock.lock()
+                defer { lock.unlock() }
+                if let engine,
+                   let raw = buffer.withCString({ scalk_eval_buffer_json(engine, $0) }) {
+                    fallbackData = Self.consumeJSONData(raw)
+                } else {
+                    fallbackData = nil
+                }
+            }
+            if let fallbackData,
+               let fallbackDecoded = try? JSONDecoder().decode(ScalkBufferEvalResponse.self, from: fallbackData) {
+                return fallbackDecoded
+            }
+        }
+
+        let filteredEntries: [ScalkBufferEntry] = decoded.entries.compactMap { entry in
+            guard entry.line > prefixLineCount else { return nil }
+            return ScalkBufferEntry(
+                line: entry.line - prefixLineCount,
+                source: entry.source,
+                isComment: entry.isComment,
+                result: entry.result
+            )
+        }
+        let bufferAns = filteredEntries.reversed().compactMap(\.result).first(where: { $0.ok })
+        return ScalkBufferEvalResponse(ok: decoded.ok, entries: filteredEntries, ans: bufferAns)
+    }
+
+    private func applyPersonalLibraryLocked(engine: OpaquePointer) {
+        guard !personalLibrarySource.isEmpty else { return }
+        let preamble = "\(personalLibrarySource)\n\(Self.personalLibrarySentinel)\n"
+        if let raw = preamble.withCString({ scalk_eval_buffer_json(engine, $0) }) {
+            scalk_string_free(raw)
+        }
     }
 
     /// Lists user-defined functions and variables currently bound in the session environment.
     public func userBindings() -> [ScalkUserBinding] {
-        let jsonString: String?
+        let jsonData: Data?
         do {
             lock.lock()
             defer { lock.unlock() }
             if let engine,
                let raw = scalk_list_user_bindings_json(engine) {
-                jsonString = Self.consumeCString(raw)
+                jsonData = Self.consumeJSONData(raw)
             } else {
-                jsonString = nil
+                jsonData = nil
             }
         }
-        guard let jsonString,
-              let data = jsonString.data(using: .utf8),
-              let decoded = try? decoder.decode([ScalkUserBinding].self, from: data)
+        guard let jsonData,
+              let decoded = try? JSONDecoder().decode([ScalkUserBinding].self, from: jsonData)
         else {
             return []
         }
@@ -668,14 +763,16 @@ public final class ScalkBridge: @unchecked Sendable {
         return points
     }
 
-    /// Analyzes a 1-variable expression or user function over `[xMin, xMax]` via `scalk_analyze_fn_json`,
-    /// returning real roots, local extrema, y-intercept, definite integral, and derivative curve samples.
+    /// Analyzes a 1-variable expression or user function over `[xMin, xMax]` via `scalk_analyze_fn_opts_json`,
+    /// returning real roots, local extrema, y-intercept, and (when opted in) definite integral and derivative curve samples.
     public func analyzeFunction(
         expr: String,
         variable: String = "x",
         xMin: Double,
         xMax: Double,
-        count: Int = 120
+        count: Int = 120,
+        includeIntegral: Bool = true,
+        includeDeriv: Bool = true
     ) -> ScalkFnAnalysis {
         let trimmed = expr.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
@@ -686,35 +783,36 @@ public final class ScalkBridge: @unchecked Sendable {
             return .empty
         }
         let clampedCount = min(max(count, 2), 512)
-        let jsonString: String?
+        let jsonData: Data?
         do {
             lock.lock()
             defer { lock.unlock() }
             if let engine {
                 let raw = trimmed.withCString { cExpr in
                     variable.withCString { cVar in
-                        scalk_analyze_fn_json(
+                        scalk_analyze_fn_opts_json(
                             engine,
                             cExpr,
                             cVar,
                             xMin,
                             xMax,
-                            size_t(clampedCount)
+                            size_t(clampedCount),
+                            includeIntegral,
+                            includeDeriv
                         )
                     }
                 }
                 if let raw {
-                    jsonString = Self.consumeCString(raw)
+                    jsonData = Self.consumeJSONData(raw)
                 } else {
-                    jsonString = nil
+                    jsonData = nil
                 }
             } else {
-                jsonString = nil
+                jsonData = nil
             }
         }
-        guard let jsonString,
-              let data = jsonString.data(using: .utf8),
-              let decoded = try? JSONDecoder().decode(ScalkFnAnalysis.self, from: data)
+        guard let jsonData,
+              let decoded = try? JSONDecoder().decode(ScalkFnAnalysis.self, from: jsonData)
         else {
             return .empty
         }
@@ -754,19 +852,18 @@ public final class ScalkBridge: @unchecked Sendable {
     }
 
     public func catalog() -> ScalkCatalog {
-        let jsonString: String?
+        let jsonData: Data?
         do {
             lock.lock()
             defer { lock.unlock() }
             if let engine, let raw = scalk_catalog_json(engine) {
-                jsonString = Self.consumeCString(raw)
+                jsonData = Self.consumeJSONData(raw)
             } else {
-                jsonString = nil
+                jsonData = nil
             }
         }
-        guard let jsonString,
-              let data = jsonString.data(using: .utf8),
-              let decoded = try? decoder.decode(ScalkCatalog.self, from: data)
+        guard let jsonData,
+              let decoded = try? JSONDecoder().decode(ScalkCatalog.self, from: jsonData)
         else {
             return .empty
         }
@@ -822,10 +919,20 @@ public final class ScalkBridge: @unchecked Sendable {
         variable: String = "x",
         xMin: Double,
         xMax: Double,
-        count: Int = 120
+        count: Int = 120,
+        includeIntegral: Bool = true,
+        includeDeriv: Bool = true
     ) async -> ScalkFnAnalysis {
         await Task.detached(priority: .userInitiated) { [self] in
-            self.analyzeFunction(expr: expr, variable: variable, xMin: xMin, xMax: xMax, count: count)
+            self.analyzeFunction(
+                expr: expr,
+                variable: variable,
+                xMin: xMin,
+                xMax: xMax,
+                count: count,
+                includeIntegral: includeIntegral,
+                includeDeriv: includeDeriv
+            )
         }.value
     }
 
@@ -849,19 +956,24 @@ public final class ScalkBridge: @unchecked Sendable {
                 replacement: ""
             )
         }
-        let jsonString = Self.consumeCString(raw)
-        if let data = jsonString.data(using: .utf8),
-           let decoded = try? JSONDecoder().decode(ScalkToggleCommentResult.self, from: data) {
+        let jsonData = Self.consumeJSONData(raw)
+        if let decoded = try? JSONDecoder().decode(ScalkToggleCommentResult.self, from: jsonData) {
             return decoded
         }
+        let fallbackText = String(decoding: jsonData, as: UTF8.self)
         return ScalkToggleCommentResult(
-            text: jsonString,
+            text: fallbackText,
             cursorByte: clampedEnd,
             commented: true,
             replaceStart: clampedStart,
             replaceEnd: clampedEnd,
-            replacement: jsonString
+            replacement: fallbackText
         )
+    }
+
+    private static func consumeJSONData(_ ptr: UnsafeMutablePointer<CChar>) -> Data {
+        defer { scalk_string_free(ptr) }
+        return Data(bytes: ptr, count: Int(strlen(ptr)))
     }
 
     private static func consumeCString(_ ptr: UnsafeMutablePointer<CChar>) -> String {

@@ -1099,4 +1099,770 @@ struct ScalkBridgeTests {
         reloaded.resetAllToDefaults()
         #expect(reloaded.recentUnitPairs == AppPreferences.defaultRecentUnitPairs)
     }
+
+    // MARK: - v1.2.0 / Rust v4 Display Formatter, Math Frontier, Currency, Subtotal & Undo/Redo Tests
+
+    @Test("v4 display: ScalkNumberDisplayFormatter groups >= 4-digit integers and strictly skips radix, exponents, dates, and feet-inches")
+    func v4NumberDisplayFormatterAndSnapshotCompat() throws {
+        // Off returns verbatim
+        #expect(ScalkNumberDisplayFormatter.format("1482350.25", style: .off) == "1482350.25")
+
+        // Comma & thin-space grouping on integers, decimals, units, and fractions
+        #expect(ScalkNumberDisplayFormatter.format("1482350.25", style: .comma) == "1,482,350.25")
+        #expect(ScalkNumberDisplayFormatter.format("1482350.25", style: .thinSpace) == "1\u{2009}482\u{2009}350.25")
+        #expect(ScalkNumberDisplayFormatter.format("1482.35 kW", style: .comma) == "1,482.35 kW")
+        #expect(ScalkNumberDisplayFormatter.format("1482.35 kW", style: .thinSpace) == "1\u{2009}482.35 kW")
+        #expect(ScalkNumberDisplayFormatter.format("1024/3", style: .comma) == "1,024/3")
+        #expect(ScalkNumberDisplayFormatter.format("-10000.12345", style: .comma) == "-10,000.12345")
+        #expect(ScalkNumberDisplayFormatter.format("999.9999", style: .comma) == "999.9999")
+        #expect(ScalkNumberDisplayFormatter.format("≈ 12345.6789", style: .comma) == "≈ 12,345.6789")
+
+        // Strictly skip radix literals (0x / 0b / 0o)
+        #expect(ScalkNumberDisplayFormatter.format("0x1234ABCD", style: .comma) == "0x1234ABCD")
+        #expect(ScalkNumberDisplayFormatter.format("0b10101100", style: .comma) == "0b10101100")
+        #expect(ScalkNumberDisplayFormatter.format("0o77777", style: .thinSpace) == "0o77777")
+
+        // Strictly skip scientific exponents (e+ / e-)
+        #expect(ScalkNumberDisplayFormatter.format("12345e+6", style: .comma) == "12345e+6")
+        #expect(ScalkNumberDisplayFormatter.format("1.2345e-8", style: .comma) == "1.2345e-8")
+        #expect(ScalkNumberDisplayFormatter.format("10000E-3", style: .thinSpace) == "10000E-3")
+
+        // Strictly skip ISO dates (2026-05-01 and @2026-05-01)
+        #expect(ScalkNumberDisplayFormatter.format("2026-05-01", style: .comma) == "2026-05-01")
+        #expect(ScalkNumberDisplayFormatter.format("@2026-05-01", style: .comma) == "@2026-05-01")
+        #expect(ScalkNumberDisplayFormatter.format("2026-05-01", style: .thinSpace) == "2026-05-01")
+
+        // Strictly skip feet-inches construction notation
+        #expect(ScalkNumberDisplayFormatter.format("5' 6 7/8\"", style: .comma) == "5' 6 7/8\"")
+        #expect(ScalkNumberDisplayFormatter.format("1200' 6 7/8\"", style: .comma) == "1200' 6 7/8\"")
+
+        // Backward-compatible decoding of v1.1.1 snapshots/content states missing `thousandsSeparator`
+        let legacySnapshotJSON = """
+        {
+            "expression": "* 5 6",
+            "primaryResult": "30",
+            "notebookName": "Scratchpad",
+            "themeBgHex": "#16161E",
+            "themeFgHex": "#C0CAF5",
+            "outputAccentHex": "#A6E3A1",
+            "isDark": true,
+            "exactMode": true,
+            "isError": false,
+            "updatedAt": 0
+        }
+        """
+        let decodedLegacySnap = try JSONDecoder().decode(
+            ScalkWidgetSnapshot.self,
+            from: Data(legacySnapshotJSON.utf8)
+        )
+        #expect(decodedLegacySnap.thousandsSeparator == .off)
+
+        let legacyIslandJSON = """
+        {
+            "expression": "* 5 6",
+            "primaryResult": "30",
+            "compactText": "30",
+            "history": [],
+            "selectedIndex": 0,
+            "accentHex": "#A6E3A1",
+            "bgHex": "#16161E",
+            "fgHex": "#C0CAF5",
+            "isError": false,
+            "isAutoSession": false,
+            "updatedAt": 0
+        }
+        """
+        let decodedLegacyIsland = try JSONDecoder().decode(
+            ScalkActivityAttributes.ContentState.self,
+            from: Data(legacyIslandJSON.utf8)
+        )
+        #expect(decodedLegacyIsland.thousandsSeparator == .off)
+    }
+
+    @Test("v4 math: natural percentage and relative tolerance arithmetic preserve modulo")
+    func v4PercentageAndTolerance() {
+        let bridge = ScalkBridge()
+
+        let addPct = bridge.eval("200 + 15%")
+        #expect(addPct.ok)
+        #expect(addPct.primary == "230")
+
+        let subPct = bridge.eval("200 - 20%")
+        #expect(subPct.ok)
+        #expect(subPct.primary == "160")
+
+        let pctOf = bridge.eval("15% of 80")
+        #expect(pctOf.ok)
+        #expect(pctOf.primary == "12")
+
+        let standalonePct = bridge.eval("15%")
+        #expect(standalonePct.ok)
+        #expect(standalonePct.primary == "0.15")
+
+        let modulo = bridge.eval("10 % 3")
+        #expect(modulo.ok)
+        #expect(modulo.primary == "1")
+
+        let tolAscii = bridge.eval("4.7kOhm +- 5%")
+        #expect(tolAscii.ok)
+        #expect(tolAscii.primary == "4.7 ± 0.235 kΩ")
+        #expect(tolAscii.secondary == "±5%")
+
+        let tolUnicode = bridge.eval("4.7kOhm ± 5%")
+        #expect(tolUnicode.ok)
+        #expect(tolUnicode.primary == "4.7 ± 0.235 kΩ")
+        #expect(tolUnicode.secondary == "±5%")
+
+        let pctChange = bridge.eval("pct-change(120, 150)")
+        #expect(pctChange.ok)
+        #expect(pctChange.primary == "25%")
+
+        let pctDiff = bridge.eval("pct-diff(100, 150)")
+        #expect(pctDiff.ok)
+        #expect(pctDiff.primary == "40%")
+    }
+
+    @Test("v4 math: simultaneous linear and nonlinear equation systems")
+    func v4SimultaneousSystems() {
+        let bridge = ScalkBridge()
+
+        let linear2x2 = bridge.eval("solve([x + y = 10, 2*x - y = 5], [x, y])")
+        #expect(linear2x2.ok)
+        #expect(linear2x2.primary == "[5 5]")
+
+        let rational2x2 = bridge.eval("solve([3*x + 2*y = 5, x - y = 1], [x, y])")
+        #expect(rational2x2.ok)
+        #expect(rational2x2.primary == "[7/5 2/5]")
+
+        let nonlinear2x2 = bridge.eval("solve([x^2 + y^2 = 25, x - y = 1], [x, y])")
+        #expect(nonlinear2x2.ok)
+        #expect(nonlinear2x2.primary == "[4.0 3.0]" || nonlinear2x2.primary == "[-3.0 -4.0]")
+    }
+
+    @Test("v4 math: programmer bitwise infix operators and fixed-width casts")
+    func v4BitwiseInfixAndFixedWidthCasts() {
+        let bridge = ScalkBridge()
+
+        let andRes = bridge.eval("0xFF & 0x0F")
+        #expect(andRes.ok)
+        #expect(andRes.primary == "15")
+
+        let shlRes = bridge.eval("1 << 4")
+        #expect(shlRes.ok)
+        #expect(shlRes.primary == "16")
+
+        let shrRes = bridge.eval("32 >> 2")
+        #expect(shrRes.ok)
+        #expect(shrRes.primary == "8")
+
+        let orRes = bridge.eval("0xF0 | 0x0F")
+        #expect(orRes.ok)
+        #expect(orRes.primary == "255")
+
+        let xorRes = bridge.eval("0xFF xor 0x0F")
+        #expect(xorRes.ok)
+        #expect(xorRes.primary == "240")
+
+        let notRes = bridge.eval("~0")
+        #expect(notRes.ok)
+        #expect(notRes.primary == "-1")
+
+        let u8Wrap = bridge.eval("u8(256)")
+        #expect(u8Wrap.ok)
+        #expect(u8Wrap.primary == "0")
+
+        let i8Sign = bridge.eval("i8(255)")
+        #expect(i8Sign.ok)
+        #expect(i8Sign.primary == "-1")
+
+        let bswap16 = bridge.eval("bswap(0x1234, 16)")
+        #expect(bswap16.ok)
+        #expect(bswap16.primary == "13330")
+
+        let popcntRes = bridge.eval("popcnt(0xFF)")
+        #expect(popcntRes.ok)
+        #expect(popcntRes.primary == "8")
+
+        let clzRes = bridge.eval("clz(1, 8)")
+        #expect(clzRes.ok)
+        #expect(clzRes.primary == "7")
+    }
+
+    @Test("v4 math: feet-inches construction math and mixed fractions")
+    func v4FeetInchesAndMixedFractions() {
+        let bridge = ScalkBridge()
+
+        let feetSum = bridge.eval("3' 7 3/8\" + 1' 11 1/2\"")
+        #expect(feetSum.ok)
+        #expect(feetSum.primary == "535/96 ft")
+        #expect(feetSum.tertiary == "5' 6 7/8\"")
+
+        let mixedUnit = bridge.eval("2 1/2 cup * 1.5")
+        #expect(mixedUnit.ok)
+        #expect(mixedUnit.primary == "3.75 cup")
+
+        let improper = bridge.eval("2 1/2")
+        #expect(improper.ok)
+        #expect(improper.primary == "5/2")
+        #expect(improper.tertiary == "2 1/2")
+
+        let tapeSnap = bridge.eval("66.875 in")
+        #expect(tapeSnap.ok)
+        #expect(tapeSnap.secondary == "5' 6 7/8\"")
+    }
+
+    @Test("v4 math: parallel operator ||, psychrometrics dew-point, and parametric table(...)")
+    func v4ParallelPsychrometricsAndTable() {
+        let bridge = ScalkBridge()
+
+        let parScalar = bridge.eval("10k || 10k")
+        #expect(parScalar.ok)
+        #expect(parScalar.primary == "5000")
+
+        let parOhm = bridge.eval("100Ohm || 100Ohm")
+        #expect(parOhm.ok)
+        #expect(parOhm.primary == "50 Ω")
+
+        let parSolve = bridge.eval("solve(10k || R = 3.3k, R)")
+        #expect(parSolve.ok)
+        #expect(parSolve.primary.contains("4925.37") || parSolve.primary == "330000/67")
+
+        let dewF = bridge.eval("dew-point(75 degF, 55)")
+        #expect(dewF.ok)
+        #expect(dewF.primary.hasPrefix("57.7"))
+        #expect(dewF.primary.contains("°F"))
+
+        let dewC = bridge.eval("dew-point(25, 50)")
+        #expect(dewC.ok)
+        #expect(dewC.primary.hasPrefix("13.8"))
+
+        let tbl = bridge.eval("table(x^2, 0, 5, 1)")
+        #expect(tbl.ok)
+        #expect(tbl.typeName == "table")
+        #expect(tbl.primary.contains("x^2"))
+        #expect(tbl.primary.contains("25"))
+
+        let multiTbl = bridge.eval("table([sin, cos], [0, 1])")
+        #expect(multiTbl.ok)
+        #expect(multiTbl.typeName == "table")
+        #expect(multiTbl.primary.contains("sin(x)"))
+        #expect(multiTbl.primary.contains("cos(x)"))
+    }
+
+    @Test("v4 currency: offline ISO conversions and live FX override via scalk_set_fx_rates_json")
+    func v4CurrencyAndLiveFXOverride() {
+        let bridge = ScalkBridge()
+
+        let offline = bridge.eval("cv 100 USD EUR")
+        #expect(offline.ok)
+        #expect(offline.primary == "92 EUR")
+
+        let mixedCurrency = bridge.eval("149.99 EUR + 20 USD")
+        #expect(mixedCurrency.ok)
+        #expect(mixedCurrency.primary.hasPrefix("168.39"))
+        #expect(mixedCurrency.primary.contains("EUR"))
+
+        // Override EUR rate at runtime via FFI
+        #expect(bridge.setFXRatesJSON(#"{"EUR": 0.80, "JPY": 100.0}"#))
+        let liveEur = bridge.eval("cv 100 USD EUR")
+        #expect(liveEur.ok)
+        #expect(liveEur.primary == "80.0 EUR" || liveEur.primary == "80 EUR")
+
+        // FX overrides survive reset()
+        bridge.reset()
+        let eurAfterReset = bridge.eval("cv 100 USD EUR")
+        #expect(eurAfterReset.ok)
+        #expect(eurAfterReset.primary == "80.0 EUR" || eurAfterReset.primary == "80 EUR")
+
+        // Frankfurter nested `{"rates": {...}}` JSON is also accepted
+        #expect(bridge.setFXRatesJSON(#"{"base":"USD","rates":{"GBP":0.5}}"#))
+        let liveGbp = bridge.eval("cv 100 USD GBP")
+        #expect(liveGbp.ok)
+        #expect(liveGbp.primary == "50.0 GBP" || liveGbp.primary == "50 GBP")
+
+        // Malformed / empty JSON rejected safely
+        #expect(!bridge.setFXRatesJSON("not valid json"))
+        #expect(!bridge.setFXRatesJSON("{}"))
+    }
+
+    @Test("v4 subtotal: buffer section dividers and ScalkSessionStore.evaluateBlockSubtotal")
+    @MainActor
+    func v4BlockSubtotalAndDividers() {
+        let bridge = ScalkBridge()
+        let buf = """
+        100
+        250
+        subtotal
+        ; --- Currency Block
+        50 USD
+        25 USD
+        subtotal
+        """
+        let resp = bridge.evalBuffer(buf)
+        #expect(resp.ok)
+        let subtotalPrimaries = resp.entries
+            .filter { $0.source == "subtotal" }
+            .compactMap { $0.result?.primary }
+        #expect(subtotalPrimaries == ["350", "75 USD"])
+
+        // End-to-end ScalkSessionStore section divider + block subtotal workflow
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("scalk-subtotal-tests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let io = ScalkDocumentIO(baseDirectory: tempDir)
+        let store = ScalkSessionStore(bridge: ScalkBridge(), documentIO: io)
+
+        store.evaluateExpression("120")
+        store.evaluateExpression("80")
+        let firstSub = store.evaluateBlockSubtotal()
+        #expect(firstSub.ok)
+        #expect(firstSub.primary == "200")
+
+        store.insertSectionDivider(title: "Parts")
+        store.evaluateExpression("45")
+        store.evaluateExpression("55")
+        let secondSub = store.evaluateBlockSubtotal()
+        #expect(secondSub.ok)
+        #expect(secondSub.primary == "100")
+    }
+
+    @Test("v4 store: 50-step per-notebook Undo/Redo ring buffer and scrub coalescing")
+    @MainActor
+    func v4FiftyStepUndoRedoRingBuffer() {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("scalk-50undo-tests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let io = ScalkDocumentIO(baseDirectory: tempDir)
+        let store = ScalkSessionStore(bridge: ScalkBridge(), documentIO: io)
+
+        #expect(!store.canUndo)
+        #expect(!store.canRedo)
+
+        // Push 55 evaluations; ring buffer must retain up to 50 steps cleanly
+        for i in 1...55 {
+            store.evaluateExpression("\(i)")
+        }
+        #expect(store.entries.count == 55)
+        #expect(store.canUndo)
+        #expect(!store.canRedo)
+
+        // Undo 3 times and verify Redo restores exact order
+        store.undo()
+        #expect(store.entries.count == 54)
+        #expect(store.lastResult?.primary == "54")
+        #expect(store.canRedo)
+
+        store.undo()
+        store.undo()
+        #expect(store.entries.count == 52)
+        #expect(store.lastResult?.primary == "52")
+
+        store.redo()
+        #expect(store.entries.count == 53)
+        #expect(store.lastResult?.primary == "53")
+
+        // Drain the remaining undo stack to confirm cap <= 50 steps
+        var undoCount = 0
+        while store.canUndo && undoCount < 60 {
+            store.undo()
+            undoCount += 1
+        }
+        #expect(undoCount <= 50)
+        #expect(undoCount >= 48)
+        #expect(!store.canUndo)
+        #expect(store.canRedo)
+    }
+
+    @Test("v4 FFI: opt-in scalk_analyze_fn_opts_json skips integral and derivative when disabled")
+    func v4OptInPlotAnalysisFFI() {
+        let bridge = ScalkBridge()
+
+        let bare = bridge.analyzeFunction(
+            expr: "x^2 - 4",
+            variable: "x",
+            xMin: -5.0,
+            xMax: 5.0,
+            count: 60,
+            includeIntegral: false,
+            includeDeriv: false
+        )
+        #expect(bare.ok)
+        #expect(bare.roots.count == 2)
+        #expect(bare.extrema.count == 1)
+        #expect(abs((bare.yIntercept ?? 0.0) + 4.0) < 1e-6)
+        #expect(bare.integral == nil)
+        #expect(bare.derivSamples.isEmpty)
+
+        let integralOnly = bridge.analyzeFunction(
+            expr: "x^2 - 4",
+            variable: "x",
+            xMin: -5.0,
+            xMax: 5.0,
+            count: 60,
+            includeIntegral: true,
+            includeDeriv: false
+        )
+        #expect(integralOnly.ok)
+        #expect(abs((integralOnly.integral ?? 0.0) - (130.0 / 3.0)) < 1e-4)
+        #expect(integralOnly.derivSamples.isEmpty)
+
+        let derivOnly = bridge.analyzeFunction(
+            expr: "x^2 - 4",
+            variable: "x",
+            xMin: -5.0,
+            xMax: 5.0,
+            count: 60,
+            includeIntegral: false,
+            includeDeriv: true
+        )
+        #expect(derivOnly.ok)
+        #expect(derivOnly.integral == nil)
+        #expect(derivOnly.derivSamples.count == 60)
+    }
+
+    // MARK: - v1.2.0 Round-2: Finance Schedules, FX Reset, OLED, Glass, Personal Library, Diff & Pins
+
+    @Test("v5 finance: amort computes schedule with and without extra payment and invest computes compound growth")
+    func v5AmortAndInvestSchedules() {
+        let bridge = ScalkBridge()
+
+        // Base 30-year mortgage amortization without extra payment
+        let baseAmort = bridge.eval("amort(300000, 6.5%, 360)")
+        #expect(baseAmort.ok)
+        #expect(baseAmort.typeName == "table")
+        let amortHeader = baseAmort.primary.split(separator: "\n").first.map(String.init) ?? ""
+        #expect(amortHeader.contains("Mo"))
+        #expect(amortHeader.contains("Payment"))
+        #expect(amortHeader.contains("Principal"))
+        #expect(amortHeader.contains("Interest"))
+        #expect(amortHeader.contains("Balance"))
+        #expect(baseAmort.secondary?.contains("Pmt: 1896.20") == true)
+        #expect(baseAmort.secondary?.contains("Int:") == true)
+        #expect(baseAmort.secondary?.contains("Saved:") == false)
+        #expect(baseAmort.copyAscii.hasPrefix("Mo,Payment,Principal,Interest,Balance"))
+
+        // Same loan with $300/mo extra principal saves interest and pays off earlier
+        let extraAmort = bridge.eval("amort(300000, 0.065, 360, 300)")
+        #expect(extraAmort.ok)
+        #expect(extraAmort.typeName == "table")
+        #expect(extraAmort.secondary?.contains("Pmt: 1896.20") == true)
+        #expect(extraAmort.secondary?.contains("Saved:") == true)
+        #expect(extraAmort.secondary?.contains("mo)") == true)
+        let baseRows = baseAmort.primary.split(separator: "\n").count
+        let extraRows = extraAmort.primary.split(separator: "\n").count
+        #expect(extraRows < baseRows)
+
+        // Investment compound growth schedule
+        let growth = bridge.eval("invest(10000, 500, 7%, 10)")
+        #expect(growth.ok)
+        #expect(growth.typeName == "table")
+        let investHeader = growth.primary.split(separator: "\n").first.map(String.init) ?? ""
+        #expect(investHeader.contains("Yr"))
+        #expect(investHeader.contains("Contributed"))
+        #expect(investHeader.contains("Growth"))
+        #expect(investHeader.contains("Balance"))
+        #expect(growth.secondary?.contains("Final:") == true)
+        #expect(growth.secondary?.contains("Gain: +") == true)
+        #expect(growth.copyAscii.hasPrefix("Yr,Contributed,Growth,Balance"))
+
+        // Zero-rate investment growth edge case
+        let zeroRate = bridge.eval("invest(1000, 100, 0%, 2)")
+        #expect(zeroRate.ok)
+        #expect(zeroRate.typeName == "table")
+        #expect(zeroRate.secondary == "Final: 3400.00 · Gain: +0.00")
+    }
+
+    @Test("v5 currency: bridge.resetFXRates() and liveFXEnabled=false restore bundled offline rates immediately")
+    @MainActor
+    func v5ResetFXRatesAndLiveFXToggleOff() {
+        let bridge = ScalkBridge()
+        let baseline = bridge.eval("cv 100 USD EUR")
+        #expect(baseline.ok)
+        #expect(baseline.primary == "92 EUR")
+
+        #expect(bridge.setFXRatesJSON(#"{"EUR": 0.50}"#))
+        let overridden = bridge.eval("cv 100 USD EUR")
+        #expect(overridden.ok)
+        #expect(overridden.primary == "50 EUR" || overridden.primary == "50.0 EUR")
+
+        bridge.resetFXRates()
+        let restored = bridge.eval("cv 100 USD EUR")
+        #expect(restored.ok)
+        #expect(restored.primary == "92 EUR")
+
+        // Verify ScalkSessionStore.applyCachedFXRates honors liveFXEnabled = false
+        let suiteName = "com.theesfeld.scalk.tests.fxreset.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("scalk-fxreset-tests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let prefs = AppPreferences(defaults: defaults)
+        prefs.fxRatesJSON = #"{"EUR": 0.50}"#
+        prefs.liveFXEnabled = true
+
+        let store = ScalkSessionStore(bridge: ScalkBridge(), documentIO: ScalkDocumentIO(baseDirectory: tempDir))
+        store.applyCachedFXRates(preferences: prefs)
+        let liveEval = store.evaluateExpression("cv 100 USD EUR")
+        #expect(liveEval.ok)
+        #expect(liveEval.primary == "50 EUR" || liveEval.primary == "50.0 EUR")
+
+        prefs.liveFXEnabled = false
+        store.applyCachedFXRates(preferences: prefs)
+        let offlineEval = store.evaluateExpression("cv 100 USD EUR")
+        #expect(offlineEval.ok)
+        #expect(offlineEval.primary == "92 EUR")
+    }
+
+    @Test("v5 appearance: pureBlackOLED overrides dark canvas to #000000 and ScalkGlassFinish persists cleanly")
+    @MainActor
+    func v5PureBlackOLEDAndGlassFinishPersistence() {
+        let oledPalette = ScalkPalette.resolve(
+            theme: .noctalia,
+            colorScheme: .dark,
+            contrast: .standard,
+            outputAccent: .themeDefault,
+            customOutputHex: nil,
+            pureBlackOLED: true
+        )
+        #expect(oledPalette.isDark)
+        #expect(oledPalette.bgCanvasHex == "#000000")
+        #expect(oledPalette.bgChromeHex == "#000000")
+        #expect(oledPalette.bgSurfaceHex == "#0C0D12")
+        #expect(oledPalette.meetsWCAGAA)
+
+        let standardDark = ScalkPalette.resolve(
+            theme: .noctalia,
+            colorScheme: .dark,
+            contrast: .standard,
+            outputAccent: .themeDefault,
+            customOutputHex: nil,
+            pureBlackOLED: false
+        )
+        #expect(standardDark.bgCanvasHex != "#000000")
+
+        // Light themes ignore pureBlackOLED
+        let lightPalette = ScalkPalette.resolve(
+            theme: .daylight,
+            colorScheme: .light,
+            contrast: .standard,
+            outputAccent: .themeDefault,
+            customOutputHex: nil,
+            pureBlackOLED: true
+        )
+        #expect(!lightPalette.isDark)
+        #expect(lightPalette.bgCanvasHex != "#000000")
+
+        // Persistence round-trip for ScalkGlassFinish and pureBlackOLED
+        let suiteName = "com.theesfeld.scalk.tests.glass.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let prefs = AppPreferences(defaults: defaults)
+        #expect(prefs.pureBlackOLED == false)
+        #expect(prefs.glassFinish == .frosted)
+
+        prefs.pureBlackOLED = true
+        prefs.glassFinish = .clear
+        let reloadedClear = AppPreferences(defaults: defaults)
+        #expect(reloadedClear.pureBlackOLED == true)
+        #expect(reloadedClear.glassFinish == .clear)
+
+        reloadedClear.glassFinish = .matte
+        let reloadedMatte = AppPreferences(defaults: defaults)
+        #expect(reloadedMatte.glassFinish == .matte)
+
+        reloadedMatte.resetAllToDefaults()
+        #expect(reloadedMatte.pureBlackOLED == false)
+        #expect(reloadedMatte.glassFinish == .frosted)
+    }
+
+    @Test("v5 personal library: ScalkPersonalLibraryStore round-trips and store.applyPersonalLibrary injects global definitions")
+    @MainActor
+    func v5PersonalLibraryStoreAndSessionIntegration() {
+        let original = ScalkPersonalLibraryStore.load()
+        defer { ScalkPersonalLibraryStore.save(original) }
+
+        let librarySource = """
+        tax_rate = 0.0825
+        dbl(n) = n * 2
+        """
+        ScalkPersonalLibraryStore.save(librarySource)
+        #expect(ScalkPersonalLibraryStore.load() == librarySource)
+
+        let suiteName = "com.theesfeld.scalk.tests.personallib.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("scalk-personallib-tests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let prefs = AppPreferences(defaults: defaults)
+        let store = ScalkSessionStore(bridge: ScalkBridge(), documentIO: ScalkDocumentIO(baseDirectory: tempDir))
+        store.applyPersonalLibrary(librarySource, preferences: prefs)
+        #expect(prefs.personalLibraryText == librarySource)
+
+        let fnEval = store.evaluateExpression("dbl(21)")
+        #expect(fnEval.ok)
+        #expect(fnEval.primary == "42")
+
+        let varEval = store.evaluateExpression("100 * tax_rate")
+        #expect(varEval.ok)
+        #expect(abs((Double(varEval.primary) ?? 0) - 8.25) < 1e-6)
+
+        // Personal library survives resetAllToDefaults() just like custom templates
+        prefs.resetAllToDefaults()
+        #expect(prefs.personalLibraryText == librarySource)
+    }
+
+    @Test("v5 snapshots & diff: saveScenarioSnapshot, diffSnapshots delta/percent math, restore, and delete")
+    @MainActor
+    func v5ScenarioSnapshotsAndDiffMath() {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("scalk-diff-tests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let io = ScalkDocumentIO(baseDirectory: tempDir)
+        let store = ScalkSessionStore(bridge: ScalkBridge(), documentIO: io)
+
+        store.evaluateExpression("100")
+        store.evaluateExpression("200")
+        let snapA = store.saveScenarioSnapshot(name: "Option A")
+        #expect(snapA.name == "Option A")
+        #expect(snapA.lines.count == 2)
+        #expect(store.activeNotebook.snapshots.count == 1)
+
+        // Switch tape to Option B values and save Snapshot B
+        store.clearTapeWithUndo()
+        store.evaluateExpression("125")
+        store.evaluateExpression("180")
+        let snapB = store.saveScenarioSnapshot(name: "Option B")
+        #expect(store.activeNotebook.snapshots.count == 2)
+
+        let diff = store.diffSnapshots(lhs: snapA, rhs: snapB)
+        #expect(diff.count == 2)
+        #expect(diff[0].changed)
+        #expect(diff[0].lhsResult == "100")
+        #expect(diff[0].rhsResult == "125")
+        #expect(diff[0].deltaText == "+25")
+        #expect(diff[0].percentDeltaText == "+25%")
+
+        #expect(diff[1].changed)
+        #expect(diff[1].lhsResult == "200")
+        #expect(diff[1].rhsResult == "180")
+        #expect(diff[1].deltaText == "-20")
+        #expect(diff[1].percentDeltaText == "-10%")
+
+        // Diff against live tape (rhs == nil) matches snapB
+        let liveDiff = store.diffSnapshots(lhs: snapA, rhs: nil)
+        #expect(liveDiff == diff)
+
+        // Restore Option A and delete Option B
+        store.restoreScenarioSnapshot(id: snapA.id)
+        #expect(store.lastResult?.primary == "200")
+
+        store.deleteScenarioSnapshot(id: snapB.id)
+        #expect(store.activeNotebook.snapshots.count == 1)
+    }
+
+    @Test("v5 notebooks & subtotal: togglePinNotebook persists pinned-first order and evaluateBlockSubtotal auto-commits pending input")
+    @MainActor
+    func v5TogglePinNotebookAndAutoCommitSubtotal() {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("scalk-pin-sub-tests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let io = ScalkDocumentIO(baseDirectory: tempDir)
+        let store = ScalkSessionStore(bridge: ScalkBridge(), documentIO: io)
+
+        store.createNotebook(title: "Project B")
+        let projectBID = store.activeNotebookID
+        #expect(store.notebooks.count == 2)
+
+        // Pin Project B -> rises to first slot and persists across DocumentIO reload
+        store.togglePinNotebook(projectBID)
+        #expect(store.notebooks.first?.id == projectBID)
+        #expect(store.notebooks.first?.isPinned == true)
+
+        let reloaded = io.loadNotebooks()
+        #expect(reloaded.first?.id == projectBID)
+        #expect(reloaded.first?.isPinned == true)
+
+        // Unpin clears pinned flag
+        store.togglePinNotebook(projectBID)
+        #expect(store.notebooks.first(where: { $0.id == projectBID })?.isPinned == false)
+
+        // evaluateBlockSubtotal() auto-commits uncommitted inputText before summing block
+        store.evaluateExpression("120")
+        store.evaluateExpression("80")
+        store.inputText = "50"
+        let sub = store.evaluateBlockSubtotal()
+        #expect(sub.ok)
+        #expect(sub.primary == "250")
+        #expect(store.inputText.isEmpty)
+        #expect(store.entries.contains(where: { $0.expression == "50" }))
+        #expect(store.entries.last?.expression == "subtotal")
+    }
+
+    @Test("v5 widgets & intents: splitUnitSuffix and QuickTransformResultIntent expression builder")
+    func v5WidgetUnitSplitAndQuickTransformExpressions() {
+        let splitUnit = ScalkCompactResultFormatter.splitUnitSuffix(from: "1,482.35 kW")
+        #expect(splitUnit.value == "1,482.35")
+        #expect(splitUnit.unit == "kW")
+
+        let splitPlain = ScalkCompactResultFormatter.splitUnitSuffix(from: "355/226")
+        #expect(splitPlain.value == "355/226")
+        #expect(splitPlain.unit == nil)
+
+        let splitSym = ScalkCompactResultFormatter.splitUnitSuffix(from: "2 + 3i")
+        #expect(splitSym.value == "2 + 3i")
+        #expect(splitSym.unit == nil)
+
+        // Validate QuickTransformResultIntent expression builder against live Rust engine
+        let bridge = ScalkBridge()
+        if let pct = QuickTransformResultIntent.buildExpression(primaryResult: "200", transform: "+15%") {
+            let res = bridge.eval(pct.evalExpr)
+            #expect(res.ok)
+            #expect(res.primary == "230")
+        } else {
+            Issue.record("Expected +15% transform expression")
+        }
+
+        if let div = QuickTransformResultIntent.buildExpression(primaryResult: "100 USD", transform: "/2") {
+            let res = bridge.eval(div.evalExpr)
+            #expect(res.ok)
+            #expect(res.primary == "50 USD")
+        } else {
+            Issue.record("Expected /2 transform expression")
+        }
+
+        if let temp = QuickTransformResultIntent.buildExpression(primaryResult: "68", transform: "degF->degC") {
+            let res = bridge.eval(temp.evalExpr)
+            #expect(res.ok)
+            #expect(res.primary == "20 °C")
+        } else {
+            Issue.record("Expected degF->degC transform expression")
+        }
+
+        if let fx = QuickTransformResultIntent.buildExpression(primaryResult: "100", transform: "USD->EUR") {
+            let res = bridge.eval(fx.evalExpr)
+            #expect(res.ok)
+            #expect(res.primary == "92 EUR")
+        } else {
+            Issue.record("Expected USD->EUR transform expression")
+        }
+
+        if let mm = QuickTransformResultIntent.buildExpression(primaryResult: "10", transform: "in->mm") {
+            let res = bridge.eval(mm.evalExpr)
+            #expect(res.ok)
+            #expect(res.primary == "254 mm")
+        } else {
+            Issue.record("Expected in->mm transform expression")
+        }
+    }
 }

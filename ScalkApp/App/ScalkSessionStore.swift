@@ -18,6 +18,9 @@ public struct TapeEntry: Identifiable, Sendable, Hashable {
     public var result: ScalkEvalResult?
     public var timestamp: Date
     public var sourceLine: Int?
+    public var cachedSmartFixLabel: String?
+    public var cachedSmartFixReplacement: String?
+    public var cachedDataPlotEligible: Bool
 
     public init(
         id: UUID = UUID(),
@@ -25,7 +28,10 @@ public struct TapeEntry: Identifiable, Sendable, Hashable {
         isComment: Bool = false,
         result: ScalkEvalResult? = nil,
         timestamp: Date = Date(),
-        sourceLine: Int? = nil
+        sourceLine: Int? = nil,
+        cachedSmartFixLabel: String? = nil,
+        cachedSmartFixReplacement: String? = nil,
+        cachedDataPlotEligible: Bool = false
     ) {
         self.id = id
         self.expression = expression
@@ -33,6 +39,37 @@ public struct TapeEntry: Identifiable, Sendable, Hashable {
         self.result = result
         self.timestamp = timestamp
         self.sourceLine = sourceLine
+        self.cachedSmartFixLabel = cachedSmartFixLabel
+        self.cachedSmartFixReplacement = cachedSmartFixReplacement
+        self.cachedDataPlotEligible = cachedDataPlotEligible
+    }
+}
+
+public struct ScalkSnapshotDiffRow: Identifiable, Hashable, Sendable {
+    public var id: Int
+    public var expression: String
+    public var lhsResult: String
+    public var rhsResult: String
+    public var deltaText: String?
+    public var percentDeltaText: String?
+    public var changed: Bool
+
+    public init(
+        id: Int,
+        expression: String,
+        lhsResult: String,
+        rhsResult: String,
+        deltaText: String? = nil,
+        percentDeltaText: String? = nil,
+        changed: Bool
+    ) {
+        self.id = id
+        self.expression = expression
+        self.lhsResult = lhsResult
+        self.rhsResult = rhsResult
+        self.deltaText = deltaText
+        self.percentDeltaText = percentDeltaText
+        self.changed = changed
     }
 }
 
@@ -51,6 +88,26 @@ private struct TapeUndoSnapshot: Sendable {
     let label: String
 }
 
+private struct NotebookUndoHistory: Sendable {
+    var undoStack: [TapeUndoSnapshot] = []
+    var redoStack: [TapeUndoSnapshot] = []
+}
+
+private struct SmartFixCatalogIndex: Sendable {
+    let exactValid: Set<String>
+    let lowerToCanonical: [String: String]
+    let uniqueFuzzy: [String]
+}
+
+private struct SmartFixCacheItem: Sendable {
+    let expression: String
+    let error: String
+    let catalogRevision: Int
+    let bindingsRevision: Int
+    let label: String?
+    let fixed: String?
+}
+
 // MARK: - Observable Session Store
 
 /// Main-actor session store coordinating the Rust math engine, scratchpad tape, live previews,
@@ -60,6 +117,7 @@ private struct TapeUndoSnapshot: Sendable {
 @MainActor
 public final class ScalkSessionStore {
     public static let undoAutoDismissDuration: Duration = .milliseconds(4500)
+    public static let maxUndoDepth: Int = 50
 
     @ObservationIgnored private let bridge: ScalkBridge
     @ObservationIgnored private let documentIO: ScalkDocumentIO
@@ -69,20 +127,39 @@ public final class ScalkSessionStore {
     @ObservationIgnored private var widgetSyncTask: Task<Void, Never>?
     @ObservationIgnored private var previewTask: Task<Void, Never>?
     @ObservationIgnored private var catalogLoadTask: Task<Void, Never>?
+    @ObservationIgnored private var hardwareKeyEchoTask: Task<Void, Never>?
     @ObservationIgnored private var lastPreferences: AppPreferences?
     @ObservationIgnored private var lastPalette: ScalkPalette?
     @ObservationIgnored private var lastAppliedEngineConfig: AppliedEngineConfig?
+    @ObservationIgnored private var lastAppliedFXRatesJSON: String?
+    @ObservationIgnored private var activePersonalLibrary: String = ""
     @ObservationIgnored private var hasEvaluatedCurrentBuffer = false
     @ObservationIgnored private var hasFreshValidEvalInSession = false
     @ObservationIgnored private var userDismissedIslandInSession = false
     @ObservationIgnored private var lastObservedExternalDismissTimestamp: Double = 0
-    @ObservationIgnored private var undoSnapshot: TapeUndoSnapshot?
+    @ObservationIgnored private var quickUndoBannerSnapshot: TapeUndoSnapshot?
+    @ObservationIgnored private var historyByNotebook: [UUID: NotebookUndoHistory] = [:]
+    @ObservationIgnored private var isScrubSessionActive = false
+    @ObservationIgnored private var scrubStartSnapshot: TapeUndoSnapshot?
+    @ObservationIgnored private var scrubHasRecordedUndo = false
+    @ObservationIgnored private var catalogRevision: Int = 0
+    @ObservationIgnored private var bindingsRevision: Int = 0
+    @ObservationIgnored private var cachedCatalogIndex: SmartFixCatalogIndex?
+    @ObservationIgnored private var cachedCatalogIndexRevision: Int = -1
+    @ObservationIgnored private var smartFixCache: [UUID: SmartFixCacheItem] = [:]
 
     public private(set) var notebooks: [ScalkNotebook]
     public private(set) var activeNotebookID: UUID
     public private(set) var entries: [TapeEntry] = []
+    /// Tracks whether `inputText` is non-empty, mutating ONLY when empty <-> non-empty flips
+    /// so keypad utility controls (`AC`/`⌫`) avoid re-rendering on every typed digit.
+    public private(set) var hasInput: Bool = false
     public var inputText: String = "" {
         didSet {
+            let nextHasInput = !inputText.isEmpty
+            if hasInput != nextHasInput {
+                hasInput = nextHasInput
+            }
             guard !isUpdatingInputTextInternally else { return }
             let endOffset = inputText.count
             if cursorOffset != endOffset {
@@ -110,12 +187,30 @@ public final class ScalkSessionStore {
     public var invalidEvalShakeCount: Int = 0
     public private(set) var lastResult: ScalkEvalResult?
     public private(set) var lastError: String?
-    public private(set) var catalog: ScalkCatalog = .empty
-    public private(set) var userBindings: [ScalkUserBinding] = []
+    public private(set) var catalog: ScalkCatalog = .empty {
+        didSet {
+            catalogRevision += 1
+            cachedCatalogIndex = nil
+            smartFixCache.removeAll(keepingCapacity: true)
+        }
+    }
+    public private(set) var userBindings: [ScalkUserBinding] = [] {
+        didSet {
+            if userBindings != oldValue {
+                bindingsRevision += 1
+                smartFixCache.removeAll(keepingCapacity: true)
+            }
+        }
+    }
     public var previewResult: ScalkEvalResult? = nil
+    public private(set) var canUndo: Bool = false
+    public private(set) var canRedo: Bool = false
+    public private(set) var undoActionName: String? = nil
+    public private(set) var redoActionName: String? = nil
     public private(set) var canUndoClear: Bool = false
     public private(set) var lastUndoLabel: String? = nil
     public private(set) var statusMessage: String?
+    public private(set) var echoedHardwareKey: String? = nil
     public private(set) var linkedSyncFolderName: String?
     public private(set) var lastSyncDate: Date?
 
@@ -156,6 +251,13 @@ public final class ScalkSessionStore {
         )
 
         if let preferences {
+            let initialLib = preferences.personalLibraryText
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .replacingOccurrences(of: "\r", with: "\n")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            self.activePersonalLibrary = initialLib
+            bridge.setPersonalLibrary(initialLib)
+
             let cfg = AppliedEngineConfig(
                 exactMode: preferences.exactMode,
                 angleDeg: preferences.angleDeg,
@@ -170,6 +272,7 @@ public final class ScalkSessionStore {
                 prettyUnits: true
             )
             self.lastAppliedEngineConfig = cfg
+            _ = applyCachedFXRates(preferences: preferences)
         }
 
         let loaded = documentIO.loadNotebooks()
@@ -191,6 +294,10 @@ public final class ScalkSessionStore {
         if !self.bufferText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             self.evaluateBuffer(markFreshSessionEval: false)
         } else {
+            if !self.activePersonalLibrary.isEmpty {
+                self.bridge.reset()
+                self.refreshUserBindings()
+            }
             self.hasEvaluatedCurrentBuffer = true
         }
 
@@ -424,70 +531,238 @@ public final class ScalkSessionStore {
         if bufferText.isEmpty && entries.isEmpty && inputText.isEmpty {
             return
         }
-        let snapshot = TapeUndoSnapshot(
+        let undoCheckpoint = makeUndoSnapshot(label: "Clear Tape")
+        let bannerSnapshot = TapeUndoSnapshot(
             notebookID: activeNotebookID,
             bufferText: bufferText,
             inputText: inputText,
             entries: entries,
             label: "Tape cleared"
         )
+        pushUndoSnapshot(undoCheckpoint)
 
         inputText = ""
         clearPreview()
         entries = []
+        smartFixCache.removeAll(keepingCapacity: true)
         lastResult = nil
         lastError = nil
         userBindings = []
-        bridge.reset()
+        resetBridgePreservingFX()
         setBufferTextInternal("")
         hasEvaluatedCurrentBuffer = true
         hasFreshValidEvalInSession = false
         liveActivity.stopAll()
         lastPreferences?.pinDynamicIsland = false
-        persistActiveNotebook()
-        armUndoBanner(snapshot: snapshot)
+        schedulePersistActiveNotebook()
+        armUndoBanner(snapshot: bannerSnapshot)
         syncWidgetIfConfigured()
     }
 
+    /// Undoes the most recent tape mutation for the active notebook from the 50-step ring buffer.
+    public func undo() {
+        performUndo(statusOverride: nil)
+    }
+
+    /// Redoes the most recently undone mutation for the active notebook from the 50-step ring buffer.
+    public func redo() {
+        guard var history = historyByNotebook[activeNotebookID],
+              let next = history.redoStack.popLast()
+        else {
+            return
+        }
+
+        let currentForUndo = makeUndoSnapshot(label: next.label)
+        history.undoStack.append(currentForUndo)
+        if history.undoStack.count > Self.maxUndoDepth {
+            history.undoStack.removeFirst(history.undoStack.count - Self.maxUndoDepth)
+        }
+        historyByNotebook[activeNotebookID] = history
+
+        dismissUndo()
+        restoreSnapshot(next)
+        schedulePersistActiveNotebook()
+        syncUndoRedoPublishedState()
+        showStatus("Redid \(next.label)")
+    }
+
     public func undoLastClear() {
-        guard let snapshot = undoSnapshot,
-              snapshot.notebookID == activeNotebookID
+        guard let bannerSnapshot = quickUndoBannerSnapshot,
+              bannerSnapshot.notebookID == activeNotebookID
         else {
             dismissUndo()
             return
         }
 
-        dismissUndo()
-
-        entries = snapshot.entries
-        inputText = snapshot.inputText
-        setBufferTextInternal(snapshot.bufferText)
-
-        if snapshot.bufferText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            entries = []
-            lastResult = nil
-            lastError = nil
-            userBindings = []
-            bridge.reset()
-            hasEvaluatedCurrentBuffer = true
-            syncWidgetIfConfigured()
-        } else {
-            evaluateBuffer()
+        if let history = historyByNotebook[activeNotebookID], !history.undoStack.isEmpty {
+            performUndo(statusOverride: "Restored")
+            return
         }
-        persistActiveNotebook()
+
+        dismissUndo()
+        restoreSnapshot(bannerSnapshot)
+        schedulePersistActiveNotebook()
+        syncUndoRedoPublishedState()
         showStatus("Restored")
     }
 
+    /// Dismisses the ephemeral 4.5s destructive-action Undo toast without discarding the 50-step Undo/Redo ring buffer.
     public func dismissUndo() {
         undoDismissTask?.cancel()
         undoDismissTask = nil
-        undoSnapshot = nil
+        quickUndoBannerSnapshot = nil
         if canUndoClear {
             canUndoClear = false
         }
         if lastUndoLabel != nil {
             lastUndoLabel = nil
         }
+    }
+
+    /// Begins a live drag-to-scrub session, capturing a single coalesced Undo checkpoint and
+    /// deferring `userBindings` and Widget/Live Activity sync until `endScrubSession()`.
+    public func beginScrubSession() {
+        guard !isScrubSessionActive else { return }
+        isScrubSessionActive = true
+        scrubHasRecordedUndo = false
+        scrubStartSnapshot = makeUndoSnapshot(label: "Scrub Value")
+    }
+
+    /// Ends a live drag-to-scrub session and flushes deferred bindings, widget/island sync, and persistence.
+    public func endScrubSession() {
+        guard isScrubSessionActive else { return }
+        isScrubSessionActive = false
+        let didMutate = scrubHasRecordedUndo
+        scrubStartSnapshot = nil
+        scrubHasRecordedUndo = false
+
+        refreshUserBindings()
+        syncWidgetIfConfigured()
+        if didMutate {
+            schedulePersistActiveNotebook()
+        }
+    }
+
+    /// Applies cached live ECB FX rates from `preferences.fxRatesJSON` into the Rust core engine
+    /// when `preferences.liveFXEnabled` is `true`, or resets to bundled offline reference rates when `false`.
+    @discardableResult
+    public func applyCachedFXRates(preferences: AppPreferences) -> Bool {
+        lastPreferences = preferences
+        guard preferences.liveFXEnabled else {
+            let hadAppliedLiveFX = (lastAppliedFXRatesJSON != nil)
+            bridge.resetFXRates()
+            lastAppliedFXRatesJSON = nil
+            if hadAppliedLiveFX,
+               hasEvaluatedCurrentBuffer,
+               !bufferText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                evaluateBuffer(markFreshSessionEval: false)
+            }
+            return false
+        }
+
+        let json = preferences.fxRatesJSON.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !json.isEmpty else {
+            if lastAppliedFXRatesJSON != nil {
+                bridge.resetFXRates()
+                lastAppliedFXRatesJSON = nil
+            }
+            return false
+        }
+        guard json != lastAppliedFXRatesJSON else { return true }
+        let applied = bridge.setFXRatesJSON(json)
+        if applied {
+            lastAppliedFXRatesJSON = json
+            if hasEvaluatedCurrentBuffer,
+               !bufferText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                evaluateBuffer(markFreshSessionEval: false)
+            }
+        }
+        return applied
+    }
+
+    /// Saves the user's global personal library (constants, custom units, helper functions) to preferences
+    /// and the shared Keychain store for Widgets, Siri, and Share Sheet, then reloads the active notebook cleanly.
+    public func applyPersonalLibrary(_ source: String, preferences: AppPreferences) {
+        lastPreferences = preferences
+        let normalized = source
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let didChange = (normalized != activePersonalLibrary)
+        activePersonalLibrary = normalized
+        if preferences.personalLibraryText != normalized {
+            preferences.personalLibraryText = normalized
+        }
+        ScalkPersonalLibraryStore.save(normalized)
+        bridge.setPersonalLibrary(normalized)
+
+        guard didChange || !hasEvaluatedCurrentBuffer || !normalized.isEmpty else {
+            return
+        }
+
+        resetBridgePreservingFX()
+        if bufferText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            refreshUserBindings()
+            hasEvaluatedCurrentBuffer = true
+        } else {
+            evaluateBuffer(markFreshSessionEval: false)
+        }
+        syncWidgetIfConfigured()
+    }
+
+    /// Briefly illuminates the matching on-screen keypad keycap for 140ms when typing on a hardware keyboard.
+    public func triggerHardwareKeyEcho(_ key: String) {
+        guard !key.isEmpty else { return }
+        echoedHardwareKey = key
+        hardwareKeyEchoTask?.cancel()
+        hardwareKeyEchoTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(140))
+            guard !Task.isCancelled else { return }
+            if self?.echoedHardwareKey == key {
+                self?.echoedHardwareKey = nil
+            }
+        }
+    }
+
+    /// Inserts a clean `; --- <title>` section divider comment onto the tape (also starting a new
+    /// running `subtotal` block).
+    public func insertSectionDivider(title: String = "Section") {
+        dismissUndo()
+        let cleaned = title
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedTitle = cleaned.isEmpty ? "Section" : cleaned
+        let dividerLine = "; --- \(resolvedTitle)"
+
+        recordUndoCheckpoint(label: "Section Divider")
+
+        let entry = makeTapeEntry(
+            expression: dividerLine,
+            isComment: true,
+            result: nil,
+            sourceLine: nextBufferLineNumber()
+        )
+        entries.append(entry)
+        appendToBuffer(dividerLine)
+        hasEvaluatedCurrentBuffer = true
+        schedulePersistActiveNotebook()
+    }
+
+    /// Evaluates the running block `subtotal` since the most recent `; ---` section divider via Rust core.
+    /// If uncommitted input is present in the `λ` bar, commits it onto the tape first before totaling.
+    @discardableResult
+    public func evaluateBlockSubtotal() -> ScalkEvalResult {
+        let pending = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !pending.isEmpty {
+            let committed = evaluateCurrentInput()
+            if let committed, !committed.ok {
+                return committed
+            }
+        }
+        return evaluateBufferAwareExpression("subtotal", undoLabel: "Block Subtotal")
     }
 
     // MARK: - Live Preview & Plot Sampling
@@ -558,20 +833,24 @@ public final class ScalkSessionStore {
     }
 
     /// Analyzes a 1-argument function or expression across `[xMin, xMax]` (roots, extrema, y-intercept,
-    /// definite integral, and derivative curve samples) for smart inline plotting.
+    /// and opt-in definite integral / derivative curve samples) for smart inline plotting.
     public func analyzeFunction(
         expr: String,
         variable: String = "x",
         xMin: Double,
         xMax: Double,
-        count: Int = 120
+        count: Int = 120,
+        includeIntegral: Bool = true,
+        includeDeriv: Bool = true
     ) -> ScalkFnAnalysis {
         bridge.analyzeFunction(
             expr: expr,
             variable: variable,
             xMin: xMin,
             xMax: xMax,
-            count: count
+            count: count,
+            includeIntegral: includeIntegral,
+            includeDeriv: includeDeriv
         )
     }
 
@@ -581,14 +860,18 @@ public final class ScalkSessionStore {
         variable: String = "x",
         xMin: Double,
         xMax: Double,
-        count: Int = 120
+        count: Int = 120,
+        includeIntegral: Bool = true,
+        includeDeriv: Bool = true
     ) async -> ScalkFnAnalysis {
         await bridge.analyzeFunctionAsync(
             expr: expr,
             variable: variable,
             xMin: xMin,
             xMax: xMax,
-            count: count
+            count: count,
+            includeIntegral: includeIntegral,
+            includeDeriv: includeDeriv
         )
     }
 
@@ -740,6 +1023,35 @@ public final class ScalkSessionStore {
         return nil
     }
 
+    /// Returns a cached 1-tap smart-fix suggestion for a failing tape entry without rebuilding
+    /// catalog lookup tables or re-running Levenshtein matching on every SwiftUI body evaluation.
+    public func cachedSmartFix(for entry: TapeEntry) -> (label: String, fixed: String)? {
+        guard !entry.isComment, let res = entry.result, !res.ok else { return nil }
+        let err = res.error ?? ""
+
+        if let cached = smartFixCache[entry.id],
+           cached.expression == entry.expression,
+           cached.error == err,
+           cached.catalogRevision == catalogRevision,
+           cached.bindingsRevision == bindingsRevision {
+            if let label = cached.label, let fixed = cached.fixed {
+                return (label: label, fixed: fixed)
+            }
+            return nil
+        }
+
+        let computed = smartFixSuggestion(for: entry.expression, error: err)
+        smartFixCache[entry.id] = SmartFixCacheItem(
+            expression: entry.expression,
+            error: err,
+            catalogRevision: catalogRevision,
+            bindingsRevision: bindingsRevision,
+            label: computed?.label,
+            fixed: computed?.fixed
+        )
+        return computed
+    }
+
     /// Computes a single conservative, 1-tap repair suggestion for a failing expression:
     /// unclosed `(`/`[`, stray `$`/commas/Unicode ops, trailing operators, or unit/function casing & typos.
     public func smartFixSuggestion(for expression: String, error: String) -> (label: String, fixed: String)? {
@@ -834,20 +1146,18 @@ public final class ScalkSessionStore {
         guard !trimmed.isEmpty else {
             return .failure("Empty expression", kind: "syntax")
         }
-        dismissUndo()
 
-        let nextLineNumber: Int
-        if bufferText.isEmpty {
-            nextLineNumber = 1
-        } else if bufferText.hasSuffix("\n") {
-            nextLineNumber = bufferText.components(separatedBy: "\n").count
-        } else {
-            nextLineNumber = bufferText.components(separatedBy: "\n").count + 1
+        if trimmed.lowercased() == "subtotal" {
+            return evaluateBufferAwareExpression(trimmed, undoLabel: "Block Subtotal")
         }
 
+        dismissUndo()
+
+        let nextLineNumber = nextBufferLineNumber()
         let comment = Self.isCommentLine(trimmed)
         if comment {
-            let entry = TapeEntry(
+            recordUndoCheckpoint(label: trimmed.hasPrefix("; ---") ? "Section Divider" : "Add Note")
+            let entry = makeTapeEntry(
                 expression: trimmed,
                 isComment: true,
                 result: nil,
@@ -855,7 +1165,7 @@ public final class ScalkSessionStore {
             )
             entries.append(entry)
             appendToBuffer(trimmed)
-            persistActiveNotebook()
+            schedulePersistActiveNotebook()
             return ScalkEvalResult(ok: true, primary: trimmed, typeName: "comment")
         }
 
@@ -868,14 +1178,24 @@ public final class ScalkSessionStore {
            !entries[lastIdx].isComment,
            entries[lastIdx].expression == trimmed,
            entries[lastIdx].result?.ok == false {
-            entries[lastIdx].result = result
-            entries[lastIdx].timestamp = Date()
+            let existingID = entries[lastIdx].id
+            let updated = makeTapeEntry(
+                id: existingID,
+                expression: trimmed,
+                isComment: false,
+                result: result,
+                timestamp: Date(),
+                sourceLine: entries[lastIdx].sourceLine
+            )
+            entries[lastIdx] = updated
             lastError = result.error ?? "Evaluation error"
             syncWidgetIfConfigured()
             return result
         }
 
-        let entry = TapeEntry(
+        recordUndoCheckpoint(label: "Evaluate")
+
+        let entry = makeTapeEntry(
             expression: trimmed,
             isComment: false,
             result: result,
@@ -885,7 +1205,7 @@ public final class ScalkSessionStore {
         appendToBuffer(trimmed)
         hasEvaluatedCurrentBuffer = true
         refreshUserBindings()
-        persistActiveNotebook()
+        schedulePersistActiveNotebook()
 
         if result.ok {
             lastResult = result
@@ -915,7 +1235,7 @@ public final class ScalkSessionStore {
                 stableID = UUID()
                 preservedTimestamp = Date()
             }
-            return TapeEntry(
+            return makeTapeEntry(
                 id: stableID,
                 expression: item.source,
                 isComment: item.isComment,
@@ -926,7 +1246,9 @@ public final class ScalkSessionStore {
         }
         entries = mapped
         hasEvaluatedCurrentBuffer = true
-        refreshUserBindings()
+        if !isScrubSessionActive {
+            refreshUserBindings()
+        }
 
         if let ans = response.ans, ans.ok {
             lastResult = ans
@@ -944,7 +1266,9 @@ public final class ScalkSessionStore {
             }
         }
 
-        syncWidgetIfConfigured()
+        if !isScrubSessionActive {
+            syncWidgetIfConfigured()
+        }
     }
 
     /// Updates a single tape entry's expression in-place, recalculates the full tape reactively,
@@ -958,24 +1282,43 @@ public final class ScalkSessionStore {
         guard !cleaned.isEmpty, cleaned != entries[idx].expression else { return }
 
         dismissUndo()
+        if isScrubSessionActive {
+            if !scrubHasRecordedUndo {
+                if let snap = scrubStartSnapshot {
+                    pushUndoSnapshot(snap)
+                } else {
+                    recordUndoCheckpoint(label: "Scrub Value")
+                }
+                scrubHasRecordedUndo = true
+            }
+        } else {
+            recordUndoCheckpoint(label: "Edit Entry")
+        }
+
+        smartFixCache.removeValue(forKey: id)
         let updatedBuffer = replaceBufferLines(forEntryAt: idx, with: cleaned)
         entries[idx].expression = cleaned
         setBufferTextInternal(updatedBuffer)
         evaluateBuffer()
-        schedulePersistActiveNotebook()
+        if !isScrubSessionActive {
+            schedulePersistActiveNotebook()
+        }
     }
 
     /// Deletes a single tape entry with auto-dismissing Undo support, preserving IDs of remaining entries.
     public func deleteEntry(id: UUID) {
         guard let idx = entries.firstIndex(where: { $0.id == id }) else { return }
 
-        let snapshot = TapeUndoSnapshot(
+        let undoCheckpoint = makeUndoSnapshot(label: "Delete Entry")
+        let bannerSnapshot = TapeUndoSnapshot(
             notebookID: activeNotebookID,
             bufferText: bufferText,
             inputText: inputText,
             entries: entries,
             label: "Entry deleted"
         )
+        pushUndoSnapshot(undoCheckpoint)
+        smartFixCache.removeValue(forKey: id)
 
         let updatedBuffer = replaceBufferLines(forEntryAt: idx, with: nil)
         entries.remove(at: idx)
@@ -983,18 +1326,19 @@ public final class ScalkSessionStore {
         if updatedBuffer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             setBufferTextInternal("")
             entries = []
+            smartFixCache.removeAll(keepingCapacity: true)
             lastResult = nil
             lastError = nil
             userBindings = []
-            bridge.reset()
+            resetBridgePreservingFX()
             hasEvaluatedCurrentBuffer = true
             syncWidgetIfConfigured()
         } else {
             setBufferTextInternal(updatedBuffer)
             evaluateBuffer()
         }
-        persistActiveNotebook()
-        armUndoBanner(snapshot: snapshot)
+        schedulePersistActiveNotebook()
+        armUndoBanner(snapshot: bannerSnapshot)
     }
 
     public func toggleCommentInBuffer(selection: NSRange? = nil) {
@@ -1015,8 +1359,11 @@ public final class ScalkSessionStore {
             selStart: startByte,
             selEnd: endByte
         )
+        if toggled.text != source {
+            recordUndoCheckpoint(label: "Toggle Comment")
+        }
         setBufferTextInternal(toggled.text)
-        persistActiveNotebook()
+        schedulePersistActiveNotebook()
     }
 
     /// Applies engine preferences without triggering redundant launch evaluations or disk writes.
@@ -1059,16 +1406,179 @@ public final class ScalkSessionStore {
             resolvedTitle = "Notebook \(notebooks.count + 1)"
         }
         let nb = ScalkNotebook(title: resolvedTitle, bufferText: "", updatedAt: Date())
-        notebooks.insert(nb, at: 0)
+        let insertIndex = notebooks.firstIndex(where: { !$0.isPinned }) ?? notebooks.endIndex
+        notebooks.insert(nb, at: insertIndex)
         selectNotebook(nb.id)
         documentIO.saveNotebooks(notebooks)
         showStatus("Created \(resolvedTitle)")
+    }
+
+    /// Toggles pinned status on a notebook, surfacing pinned notebooks cleanly at the top.
+    public func togglePinNotebook(_ id: UUID) {
+        guard let idx = notebooks.firstIndex(where: { $0.id == id }) else { return }
+        notebooks[idx].isPinned.toggle()
+        let pinned = notebooks[idx].isPinned
+        let title = notebooks[idx].title
+        sortNotebooksPinnedFirst()
+        documentIO.saveNotebooks(notebooks)
+        showStatus(pinned ? "Pinned \(title)" : "Unpinned \(title)")
+    }
+
+    // MARK: - Scenario Snapshots & Diff
+
+    /// Captures a named scenario snapshot of the active notebook's buffer and evaluated tape results.
+    @discardableResult
+    public func saveScenarioSnapshot(name: String) -> ScalkNotebookSnapshot {
+        let cleanedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let existingCount = activeNotebook.snapshots.count
+        let resolvedName = cleanedName.isEmpty ? "Scenario \(existingCount + 1)" : cleanedName
+
+        let snapshot = ScalkNotebookSnapshot(
+            name: resolvedName,
+            bufferText: bufferText,
+            createdAt: Date(),
+            lines: snapshotLinesFromCurrentEntries()
+        )
+        if let idx = notebooks.firstIndex(where: { $0.id == activeNotebookID }) {
+            notebooks[idx].snapshots.insert(snapshot, at: 0)
+            documentIO.saveNotebooks(notebooks)
+        }
+        showStatus("Saved \(resolvedName)")
+        return snapshot
+    }
+
+    /// Removes a saved scenario snapshot from the active notebook.
+    public func deleteScenarioSnapshot(id: UUID) {
+        guard let idx = notebooks.firstIndex(where: { $0.id == activeNotebookID }) else { return }
+        let beforeCount = notebooks[idx].snapshots.count
+        notebooks[idx].snapshots.removeAll { $0.id == id }
+        guard notebooks[idx].snapshots.count != beforeCount else { return }
+        documentIO.saveNotebooks(notebooks)
+        showStatus("Snapshot deleted")
+    }
+
+    /// Restores a saved scenario snapshot into the active notebook with full Undo support.
+    public func restoreScenarioSnapshot(id: UUID) {
+        guard let nbIdx = notebooks.firstIndex(where: { $0.id == activeNotebookID }),
+              let snapshot = notebooks[nbIdx].snapshots.first(where: { $0.id == id })
+        else { return }
+
+        dismissUndo()
+        recordUndoCheckpoint(label: "Restore \(snapshot.name)")
+        inputText = ""
+        clearPreview()
+        smartFixCache.removeAll(keepingCapacity: true)
+        setBufferTextInternal(snapshot.bufferText)
+
+        if snapshot.bufferText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            entries = []
+            lastResult = nil
+            lastError = nil
+            resetBridgePreservingFX()
+            refreshUserBindings()
+            hasEvaluatedCurrentBuffer = true
+            syncWidgetIfConfigured()
+        } else {
+            evaluateBuffer(markFreshSessionEval: true)
+        }
+        schedulePersistActiveNotebook()
+        showStatus("Restored \(snapshot.name)")
+    }
+
+    /// Compares two scenario snapshots line-by-line (or compares `lhs` against the current live tape
+    /// when `rhs == nil`), computing exact numeric and percentage deltas where compatible.
+    public func diffSnapshots(
+        lhs: ScalkNotebookSnapshot,
+        rhs: ScalkNotebookSnapshot?
+    ) -> [ScalkSnapshotDiffRow] {
+        let lhsLines = lhs.lines
+        let rhsLines = rhs?.lines ?? snapshotLinesFromCurrentEntries()
+        let count = max(lhsLines.count, rhsLines.count)
+        guard count > 0 else { return [] }
+
+        var rows: [ScalkSnapshotDiffRow] = []
+        rows.reserveCapacity(count)
+
+        for i in 0..<count {
+            let left = i < lhsLines.count ? lhsLines[i] : nil
+            let right = i < rhsLines.count ? rhsLines[i] : nil
+
+            let expr: String
+            switch (left?.expression, right?.expression) {
+            case (let l?, let r?) where l == r:
+                expr = l
+            case (let l?, let r?):
+                expr = "\(l) → \(r)"
+            case (let l?, nil):
+                expr = l
+            case (nil, let r?):
+                expr = r
+            case (nil, nil):
+                expr = ""
+            }
+
+            let lhsResult = left?.primaryResult ?? "—"
+            let rhsResult = right?.primaryResult ?? "—"
+            let changed = (lhsResult != rhsResult) || (left?.expression != right?.expression)
+
+            var deltaText: String? = nil
+            var percentDeltaText: String? = nil
+            if let a = left?.numericValue,
+               let b = right?.numericValue,
+               a.isFinite,
+               b.isFinite,
+               Self.unitSuffix(from: lhsResult) == Self.unitSuffix(from: rhsResult) {
+                let delta = b - a
+                if abs(delta) > 1e-12 {
+                    deltaText = Self.formatDiffDelta(delta)
+                    if abs(a) > 1e-12 {
+                        let pct = (delta / abs(a)) * 100.0
+                        if pct.isFinite {
+                            percentDeltaText = Self.formatPercentDelta(pct)
+                        }
+                    }
+                }
+            }
+
+            rows.append(
+                ScalkSnapshotDiffRow(
+                    id: i,
+                    expression: expr,
+                    lhsResult: lhsResult,
+                    rhsResult: rhsResult,
+                    deltaText: deltaText,
+                    percentDeltaText: percentDeltaText,
+                    changed: changed
+                )
+            )
+        }
+
+        return rows
+    }
+
+    /// Encodes a notebook into a shareable `scalk://import?title=...&code=<base64url>` deep link URL
+    /// suitable for QR codes and Messages/AirDrop sharing.
+    public func makeShareableTemplateURL(for notebook: ScalkNotebook) -> URL? {
+        let base64URL = Data(notebook.bufferText.utf8)
+            .base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        var components = URLComponents()
+        components.scheme = "scalk"
+        components.host = "import"
+        components.queryItems = [
+            URLQueryItem(name: "title", value: notebook.title),
+            URLQueryItem(name: "code", value: base64URL)
+        ]
+        return components.url
     }
 
     public func selectNotebook(_ id: UUID, forceReload: Bool = false) {
         guard let target = notebooks.first(where: { $0.id == id }) else { return }
         dismissUndo()
         if !forceReload, id == activeNotebookID, target.bufferText == bufferText {
+            syncUndoRedoPublishedState()
             return
         }
         flushPersistence()
@@ -1079,7 +1589,8 @@ public final class ScalkSessionStore {
         lastResult = nil
         userBindings = []
         entries = []
-        bridge.reset()
+        smartFixCache.removeAll(keepingCapacity: true)
+        resetBridgePreservingFX()
         setBufferTextInternal(target.bufferText)
         if target.bufferText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             hasEvaluatedCurrentBuffer = true
@@ -1087,6 +1598,7 @@ public final class ScalkSessionStore {
         } else {
             evaluateBuffer()
         }
+        syncUndoRedoPublishedState()
     }
 
     public func renameNotebook(_ id: UUID, to title: String) {
@@ -1101,9 +1613,10 @@ public final class ScalkSessionStore {
 
     public func deleteNotebook(_ id: UUID) {
         guard let idx = notebooks.firstIndex(where: { $0.id == id }) else { return }
-        if undoSnapshot?.notebookID == id {
+        if quickUndoBannerSnapshot?.notebookID == id {
             dismissUndo()
         }
+        historyByNotebook.removeValue(forKey: id)
         notebooks.remove(at: idx)
         if notebooks.isEmpty {
             dismissUndo()
@@ -1113,15 +1626,19 @@ public final class ScalkSessionStore {
             inputText = ""
             setBufferTextInternal("")
             entries = []
+            smartFixCache.removeAll(keepingCapacity: true)
             lastResult = nil
             lastError = nil
             userBindings = []
             clearPreview()
-            bridge.reset()
+            resetBridgePreservingFX()
             hasEvaluatedCurrentBuffer = true
             syncWidgetIfConfigured()
+            syncUndoRedoPublishedState()
         } else if activeNotebookID == id {
             selectNotebook(notebooks[0].id)
+        } else {
+            syncUndoRedoPublishedState()
         }
         documentIO.saveNotebooks(notebooks)
     }
@@ -1163,10 +1680,11 @@ public final class ScalkSessionStore {
                     setBufferTextInternal(current.bufferText)
                     if current.bufferText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         entries = []
+                        smartFixCache.removeAll(keepingCapacity: true)
                         lastResult = nil
                         lastError = nil
                         userBindings = []
-                        bridge.reset()
+                        resetBridgePreservingFX()
                         hasEvaluatedCurrentBuffer = true
                         syncWidgetIfConfigured()
                     } else {
@@ -1216,7 +1734,8 @@ public final class ScalkSessionStore {
             bufferText: text,
             updatedAt: Date()
         )
-        notebooks.insert(nb, at: 0)
+        let insertIndex = notebooks.firstIndex(where: { !$0.isPinned }) ?? notebooks.endIndex
+        notebooks.insert(nb, at: insertIndex)
         selectNotebook(nb.id)
         documentIO.saveNotebooks(notebooks)
         showStatus("Imported \(nb.title)")
@@ -1455,7 +1974,7 @@ public final class ScalkSessionStore {
             palette: palette
         )
 
-        let snapshot = ScalkWidgetSnapshot(
+        var snapshot = ScalkWidgetSnapshot(
             expression: expr,
             primaryResult: primary,
             secondaryPreview: secondary,
@@ -1468,6 +1987,9 @@ public final class ScalkSessionStore {
             isError: isErr,
             updatedAt: Date()
         )
+        snapshot.thousandsSeparator = preferences.thousandsSeparator
+        snapshot.angleDeg = preferences.angleDeg
+        snapshot.unitTokHex = palette.tokUnitHex
         snapshot.saveToAppGroup()
         WidgetCenter.shared.reloadTimelines(ofKind: ScalkAppConstants.widgetKindQuick)
     }
@@ -1563,10 +2085,19 @@ public final class ScalkSessionStore {
         guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
             return
         }
-        if url.host?.lowercased() == "eval",
+        let host = url.host?.lowercased()
+        if host == "eval",
            let expr = components.queryItems?.first(where: { $0.name == "expr" })?.value,
            !expr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             evaluateExpression(expr)
+            return
+        }
+        if host == "import",
+           let encoded = components.queryItems?.first(where: { $0.name == "code" })?.value,
+           let decoded = Self.decodeBase64URL(encoded) {
+            let rawTitle = components.queryItems?.first(where: { $0.name == "title" })?.value ?? "Shared Notebook"
+            importText(decoded, title: rawTitle)
+            return
         }
     }
 
@@ -1574,7 +2105,7 @@ public final class ScalkSessionStore {
 
     private func armUndoBanner(snapshot: TapeUndoSnapshot) {
         clearStatus()
-        undoSnapshot = snapshot
+        quickUndoBannerSnapshot = snapshot
         canUndoClear = true
         lastUndoLabel = snapshot.label
         undoDismissTask?.cancel()
@@ -1583,6 +2114,386 @@ public final class ScalkSessionStore {
             guard !Task.isCancelled else { return }
             self?.dismissUndo()
         }
+    }
+
+    private func makeUndoSnapshot(label: String) -> TapeUndoSnapshot {
+        TapeUndoSnapshot(
+            notebookID: activeNotebookID,
+            bufferText: bufferText,
+            inputText: inputText,
+            entries: entries,
+            label: label
+        )
+    }
+
+    private func pushUndoSnapshot(_ snapshot: TapeUndoSnapshot) {
+        var history = historyByNotebook[snapshot.notebookID] ?? NotebookUndoHistory()
+        history.undoStack.append(snapshot)
+        if history.undoStack.count > Self.maxUndoDepth {
+            history.undoStack.removeFirst(history.undoStack.count - Self.maxUndoDepth)
+        }
+        history.redoStack.removeAll(keepingCapacity: true)
+        historyByNotebook[snapshot.notebookID] = history
+        syncUndoRedoPublishedState()
+    }
+
+    private func recordUndoCheckpoint(label: String) {
+        pushUndoSnapshot(makeUndoSnapshot(label: label))
+    }
+
+    private func performUndo(statusOverride: String?) {
+        guard var history = historyByNotebook[activeNotebookID],
+              let previous = history.undoStack.popLast()
+        else {
+            return
+        }
+
+        let currentForRedo = makeUndoSnapshot(label: previous.label)
+        history.redoStack.append(currentForRedo)
+        if history.redoStack.count > Self.maxUndoDepth {
+            history.redoStack.removeFirst(history.redoStack.count - Self.maxUndoDepth)
+        }
+        historyByNotebook[activeNotebookID] = history
+
+        dismissUndo()
+        restoreSnapshot(previous)
+        schedulePersistActiveNotebook()
+        syncUndoRedoPublishedState()
+        showStatus(statusOverride ?? "Undid \(previous.label)")
+    }
+
+    private func restoreSnapshot(_ snapshot: TapeUndoSnapshot) {
+        entries = snapshot.entries
+        inputText = snapshot.inputText
+        clearPreview()
+        smartFixCache.removeAll(keepingCapacity: true)
+        setBufferTextInternal(snapshot.bufferText)
+
+        if snapshot.bufferText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            entries = []
+            lastResult = nil
+            lastError = nil
+            userBindings = []
+            resetBridgePreservingFX()
+            hasEvaluatedCurrentBuffer = true
+            syncWidgetIfConfigured()
+        } else {
+            evaluateBuffer()
+        }
+    }
+
+    private func syncUndoRedoPublishedState() {
+        let history = historyByNotebook[activeNotebookID]
+        let nextCanUndo = !(history?.undoStack.isEmpty ?? true)
+        let nextCanRedo = !(history?.redoStack.isEmpty ?? true)
+        let nextUndoName = history?.undoStack.last?.label
+        let nextRedoName = history?.redoStack.last?.label
+        if canUndo != nextCanUndo { canUndo = nextCanUndo }
+        if canRedo != nextCanRedo { canRedo = nextCanRedo }
+        if undoActionName != nextUndoName { undoActionName = nextUndoName }
+        if redoActionName != nextRedoName { redoActionName = nextRedoName }
+    }
+
+    private func resetBridgePreservingFX() {
+        bridge.setPersonalLibrary(activePersonalLibrary)
+        bridge.reset()
+        if let prefs = lastPreferences {
+            guard prefs.liveFXEnabled else {
+                bridge.resetFXRates()
+                lastAppliedFXRatesJSON = nil
+                return
+            }
+            let cachedFX = lastAppliedFXRatesJSON
+                ?? prefs.fxRatesJSON.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cachedFX.isEmpty {
+                if bridge.setFXRatesJSON(cachedFX) {
+                    lastAppliedFXRatesJSON = cachedFX
+                }
+            } else {
+                bridge.resetFXRates()
+                lastAppliedFXRatesJSON = nil
+            }
+        } else if let cachedFX = lastAppliedFXRatesJSON, !cachedFX.isEmpty {
+            if bridge.setFXRatesJSON(cachedFX) {
+                lastAppliedFXRatesJSON = cachedFX
+            }
+        }
+    }
+
+    private func sortNotebooksPinnedFirst() {
+        notebooks.sort { lhs, rhs in
+            if lhs.isPinned != rhs.isPinned {
+                return lhs.isPinned
+            }
+            return lhs.updatedAt > rhs.updatedAt
+        }
+    }
+
+    private func snapshotLinesFromCurrentEntries() -> [ScalkSnapshotLine] {
+        var out: [ScalkSnapshotLine] = []
+        out.reserveCapacity(entries.count)
+        for entry in entries where !entry.isComment {
+            let primary: String
+            let numeric: Double?
+            if let res = entry.result {
+                if res.ok {
+                    primary = res.primary
+                    numeric = Self.extractNumericValue(from: res)
+                } else {
+                    primary = res.error ?? "Error"
+                    numeric = nil
+                }
+            } else {
+                primary = ""
+                numeric = nil
+            }
+            out.append(
+                ScalkSnapshotLine(
+                    id: out.count,
+                    expression: entry.expression,
+                    primaryResult: primary,
+                    numericValue: numeric
+                )
+            )
+        }
+        return out
+    }
+
+    private static func extractNumericValue(from result: ScalkEvalResult) -> Double? {
+        guard result.ok else { return nil }
+        let candidates = [
+            result.copyScalar.trimmingCharacters(in: .whitespacesAndNewlines),
+            result.primary.trimmingCharacters(in: .whitespacesAndNewlines)
+        ]
+        for candidate in candidates where !candidate.isEmpty {
+            if let val = parseLeadingNumeric(candidate) {
+                return val
+            }
+        }
+        if let secondary = result.secondary {
+            let stripped = stripPreviewPrefix(secondary)
+            if !isRadixLiteral(stripped), let val = parseLeadingNumeric(stripped) {
+                return val
+            }
+        }
+        return nil
+    }
+
+    private static func parseLeadingNumeric(_ raw: String) -> Double? {
+        let trimmed = raw
+            .replacingOccurrences(of: "−", with: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.hasPrefix("["),
+              !trimmed.hasPrefix("#<"),
+              !isRadixLiteral(trimmed)
+        else {
+            return nil
+        }
+        let firstToken = trimmed.split(whereSeparator: { $0.isWhitespace }).first.map(String.init) ?? trimmed
+        if firstToken.contains("/") {
+            let parts = firstToken.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
+            if parts.count == 2,
+               let num = Double(parts[0].replacingOccurrences(of: ",", with: "")),
+               let den = Double(parts[1].replacingOccurrences(of: ",", with: "")),
+               den != 0 {
+                let quotient = num / den
+                return quotient.isFinite ? quotient : nil
+            }
+            return nil
+        }
+        let cleanToken = firstToken.replacingOccurrences(of: ",", with: "")
+        guard let firstScalar = cleanToken.hasPrefix("-") ? cleanToken.dropFirst().first : cleanToken.first,
+              firstScalar.isNumber || firstScalar == "."
+        else {
+            return nil
+        }
+        guard let val = Double(cleanToken), val.isFinite else { return nil }
+        return val
+    }
+
+    private static func unitSuffix(from primary: String) -> String {
+        let trimmed = primary.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let spaceIdx = trimmed.firstIndex(where: { $0.isWhitespace }) else {
+            return ""
+        }
+        let head = String(trimmed[..<spaceIdx])
+        guard parseLeadingNumeric(head) != nil else { return "" }
+        return String(trimmed[spaceIdx...]).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func formatDiffDelta(_ delta: Double) -> String {
+        guard delta.isFinite else { return "0" }
+        let sign = delta >= 0 ? "+" : "-"
+        let mag = abs(delta)
+        if mag == 0 { return "0" }
+        let formatted: String
+        if mag >= 1e9 || (mag > 0 && mag < 1e-4) {
+            formatted = trimTrailingZeros(String(format: "%.4e", mag))
+        } else if abs(mag - mag.rounded()) < 1e-9 {
+            formatted = String(format: "%.0f", mag.rounded())
+        } else if mag >= 100 {
+            formatted = trimTrailingZeros(String(format: "%.2f", mag))
+        } else {
+            formatted = trimTrailingZeros(String(format: "%.4f", mag))
+        }
+        return "\(sign)\(formatted)"
+    }
+
+    private static func formatPercentDelta(_ percent: Double) -> String {
+        guard percent.isFinite else { return "0%" }
+        let sign = percent >= 0 ? "+" : "-"
+        let mag = abs(percent)
+        let decimals = mag >= 10 ? 1 : 2
+        let formatted = trimTrailingZeros(String(format: "%.\(decimals)f", mag))
+        return "\(sign)\(formatted)%"
+    }
+
+    private static func trimTrailingZeros(_ str: String) -> String {
+        guard str.contains("."), !str.contains("e"), !str.contains("E") else { return str }
+        var s = str
+        while s.last == "0" {
+            s.removeLast()
+        }
+        if s.last == "." {
+            s.removeLast()
+        }
+        return s.isEmpty ? "0" : s
+    }
+
+    private static func decodeBase64URL(_ encoded: String) -> String? {
+        guard encoded.utf8.count <= 175_000 else { return nil }
+        if encoded.isEmpty { return "" }
+        var base64 = encoded
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        let remainder = base64.count % 4
+        if remainder == 2 {
+            base64.append("==")
+        } else if remainder == 3 {
+            base64.append("=")
+        } else if remainder == 1 {
+            return nil
+        }
+        guard let data = Data(base64Encoded: base64),
+              data.count <= 131_072,
+              let text = String(data: data, encoding: .utf8)
+        else {
+            return nil
+        }
+        return text
+    }
+
+    private func nextBufferLineNumber() -> Int {
+        if bufferText.isEmpty {
+            return 1
+        }
+        if bufferText.hasSuffix("\n") {
+            return bufferText.components(separatedBy: "\n").count
+        }
+        return bufferText.components(separatedBy: "\n").count + 1
+    }
+
+    @discardableResult
+    private func evaluateBufferAwareExpression(_ trimmed: String, undoLabel: String) -> ScalkEvalResult {
+        dismissUndo()
+        recordUndoCheckpoint(label: undoLabel)
+        appendToBuffer(trimmed)
+        evaluateBuffer(markFreshSessionEval: true)
+        schedulePersistActiveNotebook()
+        return entries.last?.result ?? .failure("Evaluation unavailable", kind: "eval")
+    }
+
+    private func makeTapeEntry(
+        id: UUID = UUID(),
+        expression: String,
+        isComment: Bool,
+        result: ScalkEvalResult?,
+        timestamp: Date = Date(),
+        sourceLine: Int?
+    ) -> TapeEntry {
+        var fixLabel: String? = nil
+        var fixReplacement: String? = nil
+        if !isComment, let res = result, !res.ok {
+            let err = res.error ?? ""
+            if let existing = smartFixCache[id],
+               existing.expression == expression,
+               existing.error == err,
+               existing.catalogRevision == catalogRevision,
+               existing.bindingsRevision == bindingsRevision {
+                fixLabel = existing.label
+                fixReplacement = existing.fixed
+            } else {
+                let computed = smartFixSuggestion(for: expression, error: err)
+                fixLabel = computed?.label
+                fixReplacement = computed?.fixed
+                smartFixCache[id] = SmartFixCacheItem(
+                    expression: expression,
+                    error: err,
+                    catalogRevision: catalogRevision,
+                    bindingsRevision: bindingsRevision,
+                    label: fixLabel,
+                    fixed: fixReplacement
+                )
+            }
+        } else {
+            smartFixCache.removeValue(forKey: id)
+        }
+
+        let dataPlotEligible = Self.computeDataPlotEligible(isComment: isComment, result: result)
+        return TapeEntry(
+            id: id,
+            expression: expression,
+            isComment: isComment,
+            result: result,
+            timestamp: timestamp,
+            sourceLine: sourceLine,
+            cachedSmartFixLabel: fixLabel,
+            cachedSmartFixReplacement: fixReplacement,
+            cachedDataPlotEligible: dataPlotEligible
+        )
+    }
+
+    private static func computeDataPlotEligible(isComment: Bool, result: ScalkEvalResult?) -> Bool {
+        guard !isComment, let res = result, res.ok else { return false }
+        let raw = (res.copyAscii.isEmpty ? res.primary : res.copyAscii)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return false }
+
+        // Linear regression association list (`(slope ...)` + `(intercept ...)`)
+        if raw.contains("slope"), raw.contains("intercept") {
+            return true
+        }
+
+        // Vector, FFT complex vector, or pair table (`[[t, y], ...]`)
+        guard raw.hasPrefix("["), raw.hasSuffix("]") else { return false }
+        let inner = raw.dropFirst().dropLast().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !inner.isEmpty else { return false }
+
+        if inner.contains("[") {
+            // Pair table: require at least two `[...]` rows
+            var rowCount = 0
+            var depth = 0
+            for ch in inner {
+                if ch == "[" {
+                    depth += 1
+                } else if ch == "]" {
+                    if depth == 1 {
+                        rowCount += 1
+                        if rowCount >= 2 { return true }
+                    }
+                    depth = max(0, depth - 1)
+                }
+            }
+            return false
+        }
+
+        // Flat vector: require at least 2 whitespace/comma-separated elements
+        let elementCount = inner
+            .replacingOccurrences(of: ",", with: " ")
+            .split(whereSeparator: { $0.isWhitespace })
+            .count
+        return elementCount >= 2
     }
 
     private func clearStatus() {
@@ -1836,7 +2747,7 @@ public final class ScalkSessionStore {
         }
         guard let latest = historyItems.last else { return nil }
 
-        return ScalkActivityAttributes.ContentState(
+        var state = ScalkActivityAttributes.ContentState(
             expression: latest.expression,
             primaryResult: latest.primaryResult,
             secondaryPreview: latest.secondaryPreview,
@@ -1852,6 +2763,9 @@ public final class ScalkSessionStore {
             isAutoSession: isAutoSession,
             updatedAt: Date()
         )
+        state.thousandsSeparator = preferences.thousandsSeparator
+        state.unitTokHex = palette.tokUnitHex
+        return state
     }
 
     private func appendToBuffer(_ line: String) {
@@ -2243,17 +3157,21 @@ public final class ScalkSessionStore {
         return String(kept)
     }
 
-    private func repairIdentifierCasingAndTypos(in expr: String, error: String) -> String {
+    private func resolveCatalogSmartFixIndex() -> SmartFixCatalogIndex {
+        if let cached = cachedCatalogIndex, cachedCatalogIndexRevision == catalogRevision {
+            return cached
+        }
+
         var exactValid = Self.preservedShortSymbols
         var lowerToCanonical = Self.canonicalIdentifierAliases
-        var fuzzyCandidates: [String] = Array(Set(Self.canonicalIdentifierAliases.values))
+        var fuzzySet = Set<String>(Self.canonicalIdentifierAliases.values)
 
         for entry in catalog.units {
             exactValid.insert(entry.id)
             if lowerToCanonical[entry.id.lowercased()] == nil {
                 lowerToCanonical[entry.id.lowercased()] = entry.id
             }
-            fuzzyCandidates.append(entry.id)
+            fuzzySet.insert(entry.id)
             if let sym = entry.symbol, !sym.isEmpty {
                 exactValid.insert(sym)
                 if lowerToCanonical[sym.lowercased()] == nil {
@@ -2267,19 +3185,51 @@ public final class ScalkSessionStore {
             if lowerToCanonical[entry.id.lowercased()] == nil {
                 lowerToCanonical[entry.id.lowercased()] = entry.id
             }
-            fuzzyCandidates.append(entry.id)
+            fuzzySet.insert(entry.id)
         }
         for entry in catalog.constants {
             exactValid.insert(entry.id)
             if lowerToCanonical[entry.id.lowercased()] == nil {
                 lowerToCanonical[entry.id.lowercased()] = entry.id
             }
-            fuzzyCandidates.append(entry.id)
+            fuzzySet.insert(entry.id)
         }
-        for binding in userBindings {
-            exactValid.insert(binding.name)
-            lowerToCanonical[binding.name.lowercased()] = binding.name
-            fuzzyCandidates.append(binding.name)
+
+        let built = SmartFixCatalogIndex(
+            exactValid: exactValid,
+            lowerToCanonical: lowerToCanonical,
+            uniqueFuzzy: Array(fuzzySet)
+        )
+        cachedCatalogIndex = built
+        cachedCatalogIndexRevision = catalogRevision
+        return built
+    }
+
+    private func repairIdentifierCasingAndTypos(in expr: String, error: String) -> String {
+        let baseIndex = resolveCatalogSmartFixIndex()
+        let exactValid: Set<String>
+        let lowerToCanonical: [String: String]
+        let uniqueFuzzy: [String]
+
+        if userBindings.isEmpty {
+            exactValid = baseIndex.exactValid
+            lowerToCanonical = baseIndex.lowerToCanonical
+            uniqueFuzzy = baseIndex.uniqueFuzzy
+        } else {
+            var mergedExact = baseIndex.exactValid
+            var mergedLower = baseIndex.lowerToCanonical
+            var mergedFuzzy = baseIndex.uniqueFuzzy
+            mergedFuzzy.reserveCapacity(mergedFuzzy.count + userBindings.count)
+            for binding in userBindings {
+                mergedExact.insert(binding.name)
+                mergedLower[binding.name.lowercased()] = binding.name
+                if !baseIndex.exactValid.contains(binding.name) {
+                    mergedFuzzy.append(binding.name)
+                }
+            }
+            exactValid = mergedExact
+            lowerToCanonical = mergedLower
+            uniqueFuzzy = mergedFuzzy
         }
 
         let errLower = error.lowercased()
@@ -2290,7 +3240,6 @@ public final class ScalkSessionStore {
             || errLower.contains("not found")
             || errLower.contains("invalid")
 
-        let uniqueFuzzy = Array(Set(fuzzyCandidates))
         let chars = Array(expr)
         let n = chars.count
         var result = ""

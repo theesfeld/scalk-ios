@@ -38,6 +38,12 @@ public struct FunctionDrawerSheet: View {
     @State private var matrixDetPreview: ScalkEvalResult?
     @FocusState private var focusedMatrixCell: MatrixCellCoord?
 
+    // Global Personal Library ("My Library")
+    @State private var personalLibraryDraft: String = ""
+    @State private var didSaveLibrary: Bool = false
+    @State private var libraryFeedbackTask: Task<Void, Never>?
+    @FocusState private var isLibraryEditorFocused: Bool
+
     private struct MatrixCellCoord: Hashable, Sendable {
         let row: Int
         let col: Int
@@ -62,6 +68,7 @@ public struct FunctionDrawerSheet: View {
 
     private enum DrawerTab: String, CaseIterable, Identifiable, Sendable {
         case all = "All"
+        case myLibrary = "My Library"
         case templates = "Templates"
         case matrix = "Matrix"
         case math = "Math"
@@ -219,6 +226,37 @@ public struct FunctionDrawerSheet: View {
             """,
             searchHaystack: "algebra quadratic equation roots vertex parabola solve-quad polynomial"
         ),
+        ReactiveTemplate(
+            id: "tpl-simultaneous-system",
+            category: .calculus,
+            isFeatured: false,
+            title: "Simultaneous System",
+            subtitle: "Linear & nonlinear multi-variable solve",
+            icon: "equal.square",
+            previewCode: "solve([x + y = 10, 2*x - y = 5], [x, y])",
+            block: """
+            ; Simultaneous System of Equations
+            solve([x + y = 10, 2*x - y = 5], [x, y])
+            solve([x^2 + y^2 = 25, x - y = 1], [x, y])
+            """,
+            searchHaystack: "algebra calculus simultaneous system equations linear nonlinear solve x y variables"
+        ),
+        ReactiveTemplate(
+            id: "tpl-parametric-sweep",
+            category: .calculus,
+            isFeatured: false,
+            title: "Parametric Sweep",
+            subtitle: "Tabular (x, f(x)) sweep across a range",
+            icon: "tablecells",
+            previewCode: "table(x^2, 0, 5, 1)",
+            block: """
+            ; Parametric Function Sweep
+            f(x) = x^2 + 2*x
+            table(x^2, 0, 5, 1)
+            table(f, -2, 2, 1)
+            """,
+            searchHaystack: "calculus algebra parametric sweep table function range values step csv plot"
+        ),
 
         // MARK: Statistics & Probability
         ReactiveTemplate(
@@ -337,6 +375,42 @@ public struct FunctionDrawerSheet: View {
             searchHaystack: "finance loan payment mortgage auto pmt apr interest principal months amortization"
         ),
         ReactiveTemplate(
+            id: "tpl-amort-schedule",
+            category: .finance,
+            isFeatured: true,
+            title: "30yr Mortgage Amortization",
+            subtitle: "Full payoff schedule, interest & extra-payment savings",
+            icon: "house.fill",
+            previewCode: "amort(350000, 6.5%, 360, 250)",
+            block: """
+            ; 30-Year Mortgage Amortization Schedule
+            principal = 350000
+            apr = 6.5%
+            months = 360
+            extra = 250
+            amort(principal, apr, months, extra)
+            """,
+            searchHaystack: "finance mortgage loan amortization schedule amort principal interest payment payoff extra house"
+        ),
+        ReactiveTemplate(
+            id: "tpl-invest-growth",
+            category: .finance,
+            isFeatured: false,
+            title: "Compound Growth Schedule",
+            subtitle: "Year-by-year contributions, growth & ending balance",
+            icon: "chart.bar.fill",
+            previewCode: "invest(10000, 500, 7%, 20)",
+            block: """
+            ; Compound Investment Growth Schedule
+            initial = 10000
+            monthly = 500
+            apr = 7%
+            years = 20
+            invest(initial, monthly, apr, years)
+            """,
+            searchHaystack: "finance invest investment compound growth schedule retirement portfolio monthly contributions balance"
+        ),
+        ReactiveTemplate(
             id: "tpl-tip-split",
             category: .finance,
             isFeatured: false,
@@ -372,6 +446,23 @@ public struct FunctionDrawerSheet: View {
             (fv r n monthly -5000)
             """,
             searchHaystack: "finance savings goal future value fv retirement tvm monthly deposit contribution"
+        ),
+        ReactiveTemplate(
+            id: "tpl-percentage-discount",
+            category: .finance,
+            isFeatured: false,
+            title: "Percentage & Discount",
+            subtitle: "Markup, discount, % of, and % change",
+            icon: "percent",
+            previewCode: "200 + 15%",
+            block: """
+            ; Percentage, Markup & Discount
+            200 + 15%
+            200 - 20%
+            15% of 80
+            pct-change(120, 150)
+            """,
+            searchHaystack: "finance percentage percent discount markup tax tip pct-change pct-diff off"
         ),
 
         // MARK: Unit Conversions
@@ -450,6 +541,21 @@ public struct FunctionDrawerSheet: View {
             """,
             searchHaystack: "units torque nm ftlbf energy kwh mj megajoule rf power dbm mw wireless"
         ),
+        ReactiveTemplate(
+            id: "tpl-feet-inches",
+            category: .units,
+            isFeatured: false,
+            title: "Construction Feet-Inches",
+            subtitle: "Imperial lumber & tape-measure fractions",
+            icon: "ruler.fill",
+            previewCode: "3' 7 3/8\" + 1' 11 1/2\"",
+            block: """
+            ; Construction Feet-Inches Math
+            3' 7 3/8" + 1' 11 1/2"
+            12' 6" - 4' 9 1/4"
+            """,
+            searchHaystack: "units construction carpentry framing feet inches imperial fractions tape measure length"
+        ),
 
         // MARK: Engineering & Science
         ReactiveTemplate(
@@ -518,6 +624,38 @@ public struct FunctionDrawerSheet: View {
             (solve A b)
             """,
             searchHaystack: "engineering linear algebra matrix determinant det solve system equations vector"
+        ),
+        ReactiveTemplate(
+            id: "tpl-parallel-resistors",
+            category: .engSci,
+            isFeatured: false,
+            title: "Parallel Resistors",
+            subtitle: "Infix || networks & nearest E24 standard",
+            icon: "point.3.connected.trianglepath.dotted",
+            previewCode: "10k || 10k",
+            block: """
+            ; Parallel Resistors & E24 Standard
+            10k || 10k
+            100Ohm || 100Ohm
+            e24(4820)
+            """,
+            searchHaystack: "engineering electrical electronics parallel resistors par ohms e12 e24 e96 circuit"
+        ),
+        ReactiveTemplate(
+            id: "tpl-hvac-dew-point",
+            category: .engSci,
+            isFeatured: false,
+            title: "HVAC Dew Point",
+            subtitle: "Dew point, wet-bulb & moist air enthalpy",
+            icon: "humidity",
+            previewCode: "dew-point(75 degF, 55)",
+            block: """
+            ; HVAC Psychrometrics
+            dew-point(75 degF, 55)
+            wet-bulb(75 degF, 55)
+            air-enthalpy(75 degF, 55)
+            """,
+            searchHaystack: "engineering hvac psychrometrics dew point dew-point wet-bulb air-enthalpy humidity temperature"
         ),
     ]
 
@@ -598,7 +736,7 @@ public struct FunctionDrawerSheet: View {
     }
 
     private var filteredItems: [DrawerItem] {
-        guard selectedTab != .templates && selectedTab != .matrix else { return [] }
+        guard selectedTab != .templates && selectedTab != .matrix && selectedTab != .myLibrary else { return [] }
         let q = trimmedQuery
         return cachedItems.filter { item in
             let matchesTab = (selectedTab == .all) || (item.tab == selectedTab)
@@ -609,7 +747,7 @@ public struct FunctionDrawerSheet: View {
     }
 
     private var hasAnyVisibleResult: Bool {
-        if selectedTab == .matrix {
+        if selectedTab == .matrix || selectedTab == .myLibrary {
             return true
         }
         if selectedTab == .templates {
@@ -631,7 +769,9 @@ public struct FunctionDrawerSheet: View {
 
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 18) {
-                        if selectedTab == .matrix {
+                        if selectedTab == .myLibrary {
+                            personalLibrarySection
+                        } else if selectedTab == .matrix {
                             matrixBuilderSection
                         } else if selectedTab == .templates {
                             templateCategoryStrip
@@ -693,6 +833,7 @@ public struct FunctionDrawerSheet: View {
                     Spacer()
                     Button("Done") {
                         focusedMatrixCell = nil
+                        isLibraryEditorFocused = false
                     }
                     .fontWeight(.semibold)
                 }
@@ -709,6 +850,15 @@ public struct FunctionDrawerSheet: View {
             store.ensureCatalogLoaded()
             rebuildCatalogCache()
             refreshMatrixDetPreview()
+            personalLibraryDraft = preferences.personalLibraryText
+        }
+        .onDisappear {
+            libraryFeedbackTask?.cancel()
+        }
+        .onChange(of: preferences.personalLibraryText) { _, updated in
+            if !isLibraryEditorFocused && personalLibraryDraft != updated {
+                personalLibraryDraft = updated
+            }
         }
         .onChange(of: catalogFingerprint) { _, _ in
             rebuildCatalogCache()
@@ -724,6 +874,9 @@ public struct FunctionDrawerSheet: View {
             } else {
                 focusedMatrixCell = nil
             }
+            if newTab != .myLibrary {
+                isLibraryEditorFocused = false
+            }
         }
     }
 
@@ -738,27 +891,294 @@ public struct FunctionDrawerSheet: View {
                         haptics.selectionChanged()
                         selectedTab = tab
                     } label: {
-                        Text(tab.rawValue)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(active ? palette.accent : palette.fgPrimary)
-                            .padding(.horizontal, 13)
-                            .padding(.vertical, 8)
-                            .frame(minHeight: 40)
-                            .background(
-                                Capsule()
-                                    .fill(active ? palette.accent.opacity(0.20) : palette.bgSurface)
-                            )
-                            .overlay(
-                                Capsule()
-                                    .strokeBorder(active ? palette.accent : palette.borderSubtle, lineWidth: active ? 1.5 : 1)
-                            )
-                            .contentShape(Capsule())
+                        HStack(spacing: 5) {
+                            Text(tab.rawValue)
+                                .font(.caption.weight(.semibold))
+                            if tab == .myLibrary && !preferences.personalLibraryText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                Circle()
+                                    .fill(palette.ok)
+                                    .frame(width: 6, height: 6)
+                            }
+                        }
+                        .foregroundStyle(active ? palette.accent : palette.fgPrimary)
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 8)
+                        .frame(minHeight: 40)
+                        .background(
+                            Capsule()
+                                .fill(active ? palette.accent.opacity(0.20) : palette.bgSurface)
+                        )
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(active ? palette.accent : palette.borderSubtle, lineWidth: active ? 1.5 : 1)
+                        )
+                        .contentShape(Capsule())
                     }
                     .buttonStyle(PaletteTapButtonStyle())
                 }
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
+        }
+    }
+
+    // MARK: - Global Personal Library ("My Library")
+
+    private struct LibraryStarter: Identifiable, Sendable {
+        let id: String
+        let title: String
+        let icon: String
+        let line: String
+    }
+
+    private static let personalLibraryStarters: [LibraryStarter] = [
+        LibraryStarter(id: "tax", title: "Sales Tax", icon: "percent", line: "tax = 0.0825"),
+        LibraryStarter(id: "rate", title: "Hourly Rate", icon: "clock", line: "hourly = 145"),
+        LibraryStarter(id: "unit", title: "Custom Unit", icon: "cube.box", line: "(defunit pallet 48 boxes)"),
+        LibraryStarter(id: "fn-tax", title: "with_tax(x)", icon: "function", line: "with_tax(x) = x * (1 + tax)"),
+        LibraryStarter(id: "fn-margin", title: "margin(c, p)", icon: "chart.line.uptrend.xyaxis", line: "margin(cost, price) = (price - cost) / price"),
+    ]
+
+    private var activeLibraryDefinitionCount: Int {
+        personalLibraryDraft
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty && !$0.hasPrefix(";") && !$0.hasPrefix("#") && !$0.hasPrefix("//") }
+            .count
+    }
+
+    private var hasUnsavedLibraryChanges: Bool {
+        personalLibraryDraft != preferences.personalLibraryText
+    }
+
+    private var personalLibrarySection: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            // Header & Scope Summary Card
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Image(systemName: "books.vertical.fill")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(palette.accent)
+                    Text("Global Personal Library")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(palette.fgPrimary)
+                    Spacer()
+                    Text("\(activeLibraryDefinitionCount) active")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(activeLibraryDefinitionCount > 0 ? palette.ok : palette.fgMuted)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(
+                            Capsule().fill((activeLibraryDefinitionCount > 0 ? palette.ok : palette.fgMuted).opacity(0.14))
+                        )
+                }
+
+                Text("Define personal constants, custom (defunit …) conversions, and f(x) helpers once. Auto-loaded silently across every notebook, Widgets, Siri, and Share Sheet.")
+                    .font(.caption)
+                    .foregroundStyle(palette.fgMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(14)
+            .background(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(palette.bgSurface)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(palette.borderSubtle, lineWidth: 1)
+            )
+
+            // Quick Starter Pills
+            VStack(alignment: .leading, spacing: 8) {
+                Text("QUICK STARTERS")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(palette.fgMuted)
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(Self.personalLibraryStarters) { starter in
+                            Button {
+                                haptics.utilityTap()
+                                appendPersonalLibraryStarter(starter.line)
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: starter.icon)
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(palette.accent)
+                                    Text("+ \(starter.title)")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(palette.fgPrimary)
+                                }
+                                .padding(.horizontal, 11)
+                                .frame(minHeight: 36)
+                                .background(
+                                    Capsule().fill(palette.bgSurface)
+                                )
+                                .overlay(
+                                    Capsule().strokeBorder(palette.accent.opacity(0.35), lineWidth: 1)
+                                )
+                                .contentShape(Capsule())
+                            }
+                            .buttonStyle(PaletteTapButtonStyle())
+                            .accessibilityLabel("Add \(starter.title) definition to personal library")
+                        }
+                    }
+                }
+            }
+
+            // Monospace Definitions Editor
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("GLOBAL DEFINITIONS")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(palette.fgMuted)
+                    Spacer()
+                    if hasUnsavedLibraryChanges {
+                        Text("Unsaved changes")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(palette.warn)
+                    } else if didSaveLibrary {
+                        Label("Applied everywhere", systemImage: "checkmark.circle.fill")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(palette.ok)
+                    }
+                }
+
+                ZStack(alignment: .topLeading) {
+                    TextEditor(text: $personalLibraryDraft)
+                        .focused($isLibraryEditorFocused)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .scalkMonoFont(preferences.fontChoice, size: 14, relativeTo: .callout)
+                        .foregroundStyle(palette.fgPrimary)
+                        .scrollContentBackground(.hidden)
+                        .padding(10)
+                        .frame(minHeight: 190)
+
+                    if personalLibraryDraft.isEmpty {
+                        Text("; Example global definitions\ntax = 0.0825\n(defunit pallet 48 boxes)\nwith_tax(x) = x * (1 + tax)")
+                            .scalkMonoFont(preferences.fontChoice, size: 13.5, italic: true, relativeTo: .callout)
+                            .foregroundStyle(palette.fgMuted.opacity(0.65))
+                            .padding(.horizontal, 15)
+                            .padding(.vertical, 18)
+                            .allowsHitTesting(false)
+                    }
+                }
+                .background(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(palette.bgSurface)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(
+                            isLibraryEditorFocused
+                                ? palette.accent
+                                : (palette.isHighContrast ? palette.borderControl : palette.borderSubtle),
+                            lineWidth: isLibraryEditorFocused ? 1.5 : 1
+                        )
+                )
+            }
+
+            // Save & Apply / Revert / Clear Actions
+            VStack(spacing: 10) {
+                Button {
+                    isLibraryEditorFocused = false
+                    saveAndApplyPersonalLibrary()
+                } label: {
+                    Label(
+                        didSaveLibrary && !hasUnsavedLibraryChanges ? "Saved & Applied" : "Save & Apply Library",
+                        systemImage: didSaveLibrary && !hasUnsavedLibraryChanges ? "checkmark.circle.fill" : "checkmark.shield.fill"
+                    )
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(palette.isDark ? palette.bgCanvas : Color.white)
+                    .frame(maxWidth: .infinity, minHeight: 46)
+                    .background(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .fill(didSaveLibrary && !hasUnsavedLibraryChanges ? palette.ok : palette.accent)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
+                .buttonStyle(PaletteTapButtonStyle())
+
+                HStack(spacing: 10) {
+                    if hasUnsavedLibraryChanges {
+                        Button {
+                            haptics.utilityTap()
+                            isLibraryEditorFocused = false
+                            personalLibraryDraft = preferences.personalLibraryText
+                        } label: {
+                            Text("Revert")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(palette.fgPrimary)
+                                .frame(maxWidth: .infinity, minHeight: 42)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .fill(palette.bgSurface)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .strokeBorder(palette.borderSubtle, lineWidth: 1)
+                                )
+                                .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                        .buttonStyle(PaletteTapButtonStyle())
+                    }
+
+                    if !personalLibraryDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Button(role: .destructive) {
+                            haptics.destructiveTap()
+                            isLibraryEditorFocused = false
+                            personalLibraryDraft = ""
+                            store.applyPersonalLibrary("", preferences: preferences)
+                            didSaveLibrary = false
+                            store.showStatus("Cleared Personal Library")
+                        } label: {
+                            Label("Clear Library", systemImage: "trash")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(palette.err)
+                                .frame(maxWidth: .infinity, minHeight: 42)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .fill(palette.err.opacity(0.12))
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .strokeBorder(palette.err.opacity(0.32), lineWidth: 1)
+                                )
+                                .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                        .buttonStyle(PaletteTapButtonStyle())
+                    }
+                }
+            }
+        }
+    }
+
+    private func appendPersonalLibraryStarter(_ line: String) {
+        let trimmed = personalLibraryDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            personalLibraryDraft = line
+        } else {
+            let separator = personalLibraryDraft.hasSuffix("\n") ? "" : "\n"
+            personalLibraryDraft += separator + line
+        }
+    }
+
+    private func saveAndApplyPersonalLibrary() {
+        let normalized = personalLibraryDraft
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        personalLibraryDraft = normalized
+        store.applyPersonalLibrary(normalized, preferences: preferences)
+        haptics.evalSuccess()
+        store.showStatus("Personal Library Applied")
+        didSaveLibrary = true
+        libraryFeedbackTask?.cancel()
+        libraryFeedbackTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(2000))
+            guard !Task.isCancelled else { return }
+            didSaveLibrary = false
         }
     }
 
@@ -1859,9 +2279,7 @@ public struct FunctionDrawerSheet: View {
     // MARK: - Actions & Cached Classification
 
     private func insertTokenCleanly(_ snippet: String) {
-        let needsSpace = store.inputText.last.map { !$0.isWhitespace && $0 != "(" && $0 != "[" } ?? false
-        let token = (needsSpace && !snippet.hasPrefix(" ")) ? " \(snippet)" : snippet
-        store.appendToken(token)
+        store.insertSnippet(snippet)
     }
 
     private func openComposer(id: UUID? = nil, title: String, body: String) {
@@ -2014,7 +2432,7 @@ public struct FunctionDrawerSheet: View {
             || cat.contains("sym") || cat.contains("calc") || cat.contains("stat") || cat.contains("prob") {
             return .symStats
         }
-        if ["npv", "irr", "pmt", "fv", "pv", "cagr", "compound", "total-interest", "fft", "ifft", "db", "dbm", "undb", "parallel", "det", "inv", "solve", "transpose", "trace", "dot", "cross", "norm", "mat*", "lu", "qr", "svd", "eig", "rref"].contains(name)
+        if ["npv", "irr", "pmt", "fv", "pv", "cagr", "compound", "total-interest", "amort", "invest", "fft", "ifft", "db", "dbm", "undb", "parallel", "det", "inv", "solve", "transpose", "trace", "dot", "cross", "norm", "mat*", "lu", "qr", "svd", "eig", "rref"].contains(name)
             || cat.contains("eng") || cat.contains("fin") || cat.contains("dsp") || cat.contains("lin") || cat.contains("mat") {
             return .eng
         }

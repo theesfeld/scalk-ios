@@ -50,3 +50,5 @@ pub const MAX_JSON_NODES: usize = 250_000;
 pub const MAX_JSON_EXACT_DEC_DP: usize = 64;
 pub const MAX_CSV_ROWS: usize = 65_536;
 pub const MAX_CSV_COLS: usize = 1_024;
+pub const MAX_AMORT_MONTHS: usize = 1_200;
+pub const MAX_INVEST_YEARS: usize = 100;

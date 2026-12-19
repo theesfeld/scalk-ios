@@ -21,3 +21,33 @@ struct ScalkControlWidget: ControlWidget {
         .description("Launch scalk from Control Center, Lock Screen, or the Action Button.")
     }
 }
+
+/// iOS 26 Control Center & Lock Screen button copying the latest scalk answer straight to the clipboard.
+struct ScalkCopyControlWidget: ControlWidget {
+    static let kind: String = ScalkAppConstants.widgetKindControlCopy
+
+    var body: some ControlWidgetConfiguration {
+        StaticControlConfiguration(kind: Self.kind) {
+            ControlWidgetButton(action: CopyLatestResultIntent()) {
+                Label("Copy Last Answer", systemImage: "doc.on.doc")
+            }
+        }
+        .displayName("Copy Last Answer")
+        .description("Copy your latest scalk calculation result to the clipboard without opening the app.")
+    }
+}
+
+/// iOS 26 Control Center & Lock Screen button jumping directly into `scalk://open` for quick calculation.
+struct ScalkQuickCalcControlWidget: ControlWidget {
+    static let kind: String = ScalkAppConstants.widgetKindControlQuickCalc
+
+    var body: some ControlWidgetConfiguration {
+        StaticControlConfiguration(kind: Self.kind) {
+            ControlWidgetButton(action: QuickCalculateScalkIntent()) {
+                Label("Quick Calculate", systemImage: "plus.forwardslash.minus")
+            }
+        }
+        .displayName("Quick Calculate")
+        .description("Jump straight into the scalk scratchpad for a quick calculation.")
+    }
+}

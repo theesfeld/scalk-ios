@@ -195,6 +195,7 @@ fn val_type_slug(val: &Val) -> &'static str {
         Val::List(_) => "list",
         Val::Vec(_) => "vec",
         Val::Matrix(_) => "matrix",
+        Val::Table(_) => "table",
         Val::Builtin(_) | Val::Closure(_) => "fn",
     }
 }
@@ -249,22 +250,23 @@ fn unit_category(dim: DimVec, tag: UnitTag) -> &'static str {
         return "Fuel Economy";
     }
     match dim.e {
-        [1, 0, 0, 0, 0, 0, 0, 0] => "Length",
-        [2, 0, 0, 0, 0, 0, 0, 0] => "Area",
-        [-2, 0, 0, 0, 0, 0, 0, 0] => "Fuel Economy",
-        [3, 0, 0, 0, 0, 0, 0, 0] => "Volume",
-        [0, 1, 0, 0, 0, 0, 0, 0] => "Mass",
-        [0, 0, 1, 0, 0, 0, 0, 0] => "Time",
-        [1, 0, -1, 0, 0, 0, 0, 0] => "Velocity",
-        [1, 0, -2, 0, 0, 0, 0, 0] => "Acceleration",
-        [3, 0, -1, 0, 0, 0, 0, 0] => "Flow",
-        [1, 1, -2, 0, 0, 0, 0, 0] => "Force",
-        [-1, 1, -2, 0, 0, 0, 0, 0] => "Pressure",
-        [2, 1, -2, 0, 0, 0, 0, 0] => "Energy",
-        [2, 1, -3, 0, 0, 0, 0, 0] => "Power",
-        [0, 0, -1, 0, 0, 0, 0, 0] => "Frequency",
-        [0, 0, 0 | -1, 0, 0, 0, 0, 1] => "Data",
-        [_, _, _, i, _, _, _, _] if i != 0 => "Electrical",
+        [1, 0, 0, 0, 0, 0, 0, 0, 0] => "Length",
+        [2, 0, 0, 0, 0, 0, 0, 0, 0] => "Area",
+        [-2, 0, 0, 0, 0, 0, 0, 0, 0] => "Fuel Economy",
+        [3, 0, 0, 0, 0, 0, 0, 0, 0] => "Volume",
+        [0, 1, 0, 0, 0, 0, 0, 0, 0] => "Mass",
+        [0, 0, 1, 0, 0, 0, 0, 0, 0] => "Time",
+        [1, 0, -1, 0, 0, 0, 0, 0, 0] => "Velocity",
+        [1, 0, -2, 0, 0, 0, 0, 0, 0] => "Acceleration",
+        [3, 0, -1, 0, 0, 0, 0, 0, 0] => "Flow",
+        [1, 1, -2, 0, 0, 0, 0, 0, 0] => "Force",
+        [-1, 1, -2, 0, 0, 0, 0, 0, 0] => "Pressure",
+        [2, 1, -2, 0, 0, 0, 0, 0, 0] => "Energy",
+        [2, 1, -3, 0, 0, 0, 0, 0, 0] => "Power",
+        [0, 0, -1, 0, 0, 0, 0, 0, 0] => "Frequency",
+        [0, 0, 0 | -1, 0, 0, 0, 0, 1, 0] => "Data",
+        [0, 0, 0, 0, 0, 0, 0, 0, 1] => "Currency",
+        [_, _, _, i, _, _, _, _, _] if i != 0 => "Electrical",
         _ => "Other",
     }
 }
@@ -475,7 +477,7 @@ fn eval_buffer_json(engine: &mut Engine, buffer: &str) -> String {
     }
 
     let mut last_ok: Option<EvalOkJson> = None;
-    match engine.eval_buffer_fresh_tokens(&tokens) {
+    match engine.eval_buffer_fresh_with_src_tokens(buffer, &tokens) {
         Ok(outcomes) => {
             for oc in outcomes {
                 let end = oc.span.end().min(buffer.len());
@@ -844,15 +846,17 @@ pub unsafe extern "C" fn scalk_sample_fn_f64( // SAFETY: FFI contract documented
 /// # Safety
 /// `engine` must be null or valid from `scalk_engine_new`; `expr` and `var` must be null or valid
 /// NUL-terminated UTF-8 C strings. The returned string must be freed with `scalk_string_free`.
-// SAFETY: Exported C ABI symbol `scalk_analyze_fn_json`; null-checked, bounded, and panic-guarded.
+// SAFETY: Exported C ABI symbol `scalk_analyze_fn_opts_json`; null-checked, bounded, and panic-guarded.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn scalk_analyze_fn_json( // SAFETY: FFI contract documented above.
+pub unsafe extern "C" fn scalk_analyze_fn_opts_json( // SAFETY: FFI contract documented above.
     engine: *mut ScalkEngine,
     expr: *const c_char,
     var: *const c_char,
     x_min: f64,
     x_max: f64,
     sample_count: usize,
+    include_integral: bool,
+    include_deriv: bool,
 ) -> *mut c_char {
     const EMPTY_ERR: &str = r#"{"ok":false,"roots":[],"extrema":[],"y_intercept":null,"integral":null,"deriv_samples":[]}"#;
     let out = catch_unwind(AssertUnwindSafe(|| {
@@ -865,7 +869,15 @@ pub unsafe extern "C" fn scalk_analyze_fn_json( // SAFETY: FFI contract document
         let var_name = read_c_str(var).unwrap_or("x");
         // SAFETY: `engine` is a valid, uniquely accessed pointer returned by `scalk_engine_new`.
         let eng = unsafe { &mut *engine };
-        let res = eng.inner.analyze_fn(src, var_name, x_min, x_max, sample_count);
+        let res = eng.inner.analyze_fn_opts(
+            src,
+            var_name,
+            x_min,
+            x_max,
+            sample_count,
+            include_integral,
+            include_deriv,
+        );
         let payload = FnAnalysisJson {
             ok: res.ok,
             roots: res.roots.into_iter().map(|p| FnPointJson { x: p.x, y: p.y }).collect(),
@@ -886,6 +898,61 @@ pub unsafe extern "C" fn scalk_analyze_fn_json( // SAFETY: FFI contract document
     }))
     .unwrap_or_else(|_| EMPTY_ERR.to_string());
     to_c_string(out)
+}
+
+/// # Safety
+/// `engine` must be null or valid from `scalk_engine_new`; `expr` and `var` must be null or valid
+/// NUL-terminated UTF-8 C strings. The returned string must be freed with `scalk_string_free`.
+// SAFETY: Exported C ABI symbol `scalk_analyze_fn_json`; null-checked, bounded, and panic-guarded.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn scalk_analyze_fn_json( // SAFETY: FFI contract documented above.
+    engine: *mut ScalkEngine,
+    expr: *const c_char,
+    var: *const c_char,
+    x_min: f64,
+    x_max: f64,
+    sample_count: usize,
+) -> *mut c_char {
+    // SAFETY: Forwards validated pointers to `scalk_analyze_fn_opts_json` with full analysis enabled.
+    unsafe { scalk_analyze_fn_opts_json(engine, expr, var, x_min, x_max, sample_count, true, true) }
+}
+
+/// # Safety
+/// `engine` must be null or valid from `scalk_engine_new`; `rates_json` must be null or a valid
+/// NUL-terminated UTF-8 JSON object mapping 3-letter ISO currency codes to positive rates per 1 USD.
+// SAFETY: Exported C ABI symbol `scalk_set_fx_rates_json`; null-checked and panic-guarded.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn scalk_set_fx_rates_json( // SAFETY: FFI contract documented above.
+    engine: *mut ScalkEngine,
+    rates_json: *const c_char,
+) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        if engine.is_null() {
+            return false;
+        }
+        let Some(src) = read_c_str(rates_json) else {
+            return false;
+        };
+        // SAFETY: `engine` is a valid, uniquely accessed pointer returned by `scalk_engine_new`.
+        let eng = unsafe { &mut *engine };
+        eng.inner.set_fx_rates_json(src)
+    }))
+    .unwrap_or(false)
+}
+
+/// # Safety
+/// `engine` must be null or a valid, exclusively-borrowed pointer from `scalk_engine_new`.
+// SAFETY: Exported C ABI symbol `scalk_reset_fx_rates`; null-checked and panic-guarded.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn scalk_reset_fx_rates(engine: *mut ScalkEngine) { // SAFETY: FFI contract documented above.
+    if engine.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `engine` is a valid, uniquely accessed pointer returned by `scalk_engine_new`.
+        let eng = unsafe { &mut *engine };
+        eng.inner.reset_fx_rates();
+    }));
 }
 
 /// # Safety

@@ -73,17 +73,45 @@ public struct ScalkRootView: View {
                 }
             }
             .animation(.easeInOut(duration: 0.22), value: preferences.theme)
+            .animation(.easeInOut(duration: 0.22), value: preferences.pureBlackOLED)
             .animation(.easeInOut(duration: 0.22), value: preferences.outputAccent)
             .animation(.easeInOut(duration: 0.22), value: preferences.customOutputHex)
+        }
+        .focusable(!store.isScratchpadMode && !hasActiveSheet)
+        .focusEffectDisabled()
+        .onKeyPress(phases: .down) { press in
+            handleHardwareKeyPress(press)
         }
         .preferredColorScheme(preferences.theme.preferredColorScheme)
         .tint(palette.accent)
         .onAppear {
             haptics.prepare()
             store.applyPreferences(preferences)
+            store.applyCachedFXRates(preferences: preferences)
+            store.applyPersonalLibrary(preferences.personalLibraryText, preferences: preferences)
+            AppIconManager.syncIfNeeded(theme: preferences.theme, matchIconToTheme: preferences.matchIconToTheme)
+            store.syncWidgetAndLiveActivity(preferences: preferences, palette: palette)
+            Task {
+                await CurrencyFXService.refreshIfStale(preferences: preferences, store: store)
+            }
+        }
+        .onChange(of: preferences.theme) { _, newTheme in
+            if preferences.matchIconToTheme {
+                preferences.appIcon = ScalkAppIconID.matching(theme: newTheme)
+            }
+            AppIconManager.syncIfNeeded(theme: newTheme, matchIconToTheme: preferences.matchIconToTheme)
             store.syncWidgetAndLiveActivity(preferences: preferences, palette: palette)
         }
-        .onChange(of: preferences.theme) { _, _ in
+        .onChange(of: preferences.matchIconToTheme) { _, enabled in
+            if enabled {
+                preferences.appIcon = ScalkAppIconID.matching(theme: preferences.theme)
+                AppIconManager.syncIfNeeded(theme: preferences.theme, matchIconToTheme: true)
+            }
+        }
+        .onChange(of: preferences.pureBlackOLED) { _, _ in
+            store.syncWidgetAndLiveActivity(preferences: preferences, palette: palette)
+        }
+        .onChange(of: preferences.thousandsSeparator) { _, _ in
             store.syncWidgetAndLiveActivity(preferences: preferences, palette: palette)
         }
         .onChange(of: preferences.outputAccent) { _, _ in
@@ -243,6 +271,7 @@ public struct ScalkRootView: View {
         } message: {
             Text(ioErrorMessage ?? "")
         }
+        .environment(\.scalkGlassFinish, preferences.glassFinish)
     }
 
     // MARK: - iPhone Portrait (Top 42% Scratchpad Tape + Bottom 58% Liquid Glass Keypad)
@@ -274,18 +303,18 @@ public struct ScalkRootView: View {
         }
     }
 
-    // MARK: - iPhone Landscape (Side-by-Side Tape + Scientific Prefix Keypad)
+    // MARK: - iPhone Landscape (Side-by-Side Tape + Floating Liquid Glass Scientific Deck)
 
     private func iPhoneLandscapeLayout(size: CGSize) -> some View {
         HStack(spacing: 0) {
             tapeView(showSidebarToggle: false)
                 .frame(
-                    width: store.isScratchpadMode ? size.width : max(240, size.width * 0.44),
+                    width: store.isScratchpadMode ? size.width : max(240, size.width * 0.43),
                     height: size.height
                 )
 
             if !store.isScratchpadMode {
-                Divider().overlay(palette.borderSubtle)
+                let deckShape = RoundedRectangle(cornerRadius: 24, style: .continuous)
 
                 PrefixKeypadView(
                     store: store,
@@ -303,7 +332,27 @@ public struct ScalkRootView: View {
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .padding(.top, 6)
-                .background { keypadAmbientBackdrop }
+                .padding(.bottom, 4)
+                .background {
+                    keypadAmbientBackdrop
+                        .clipShape(deckShape)
+                }
+                .scalkGlassSurface(
+                    palette: palette,
+                    in: deckShape,
+                    tint: palette.isDark
+                        ? palette.bgSurface.opacity(0.28)
+                        : palette.bgSurface.opacity(0.42)
+                )
+                .shadow(
+                    color: palette.isHighContrast ? Color.clear : Color.black.opacity(palette.isDark ? 0.26 : 0.08),
+                    radius: 18,
+                    x: 0,
+                    y: 6
+                )
+                .padding(.vertical, 8)
+                .padding(.trailing, 10)
+                .padding(.leading, 6)
                 .transition(.move(edge: .trailing).combined(with: .opacity))
             }
         }
@@ -435,6 +484,104 @@ public struct ScalkRootView: View {
             onImportFile: { showFileImporter = true },
             onExportFormat: triggerExport(format:)
         )
+    }
+
+    private var hasActiveSheet: Bool {
+        showConverterSheet
+            || showFunctionsSheet
+            || showAppearanceSheet
+            || showNotebooksSheet
+            || showHelpSheet
+            || showAboutSheet
+            || showFileImporter
+            || showFileExporter
+    }
+
+    private func handleHardwareKeyPress(_ press: KeyPress) -> KeyPress.Result {
+        guard !store.isScratchpadMode, !hasActiveSheet else { return .ignored }
+        guard press.modifiers.intersection([.command, .control, .option]).isEmpty else {
+            return .ignored
+        }
+
+        if press.key == .return {
+            store.triggerHardwareKeyEcho("=")
+            if let res = store.evaluateCurrentInput() {
+                if res.ok {
+                    haptics.equalsTap()
+                } else {
+                    haptics.evalError()
+                }
+            } else {
+                haptics.utilityTap()
+            }
+            return .handled
+        }
+
+        if press.key == .space {
+            store.triggerHardwareKeyEcho(" ")
+            haptics.digitTap()
+            store.insertSpace()
+            return .handled
+        }
+
+        if press.key == .delete {
+            store.triggerHardwareKeyEcho("⌫")
+            haptics.utilityTap()
+            store.backspace()
+            return .handled
+        }
+
+        if press.key == .escape {
+            store.triggerHardwareKeyEcho("AC")
+            haptics.utilityTap()
+            store.clearInput()
+            return .handled
+        }
+
+        if press.key == .leftArrow {
+            _ = store.moveCursor(by: -1)
+            return .handled
+        }
+
+        if press.key == .rightArrow {
+            _ = store.moveCursor(by: 1)
+            return .handled
+        }
+
+        let chars = press.characters
+        guard chars.count == 1 else { return .ignored }
+
+        switch chars {
+        case "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", ".":
+            store.triggerHardwareKeyEcho(chars)
+            haptics.digitTap()
+            store.appendToken(chars)
+            return .handled
+        case "+", "-", "*", "/", "^":
+            store.triggerHardwareKeyEcho(chars)
+            haptics.operatorTap()
+            store.appendOperator(chars)
+            return .handled
+        case "=":
+            store.triggerHardwareKeyEcho("=")
+            if let res = store.evaluateCurrentInput() {
+                if res.ok {
+                    haptics.equalsTap()
+                } else {
+                    haptics.evalError()
+                }
+            } else {
+                haptics.utilityTap()
+            }
+            return .handled
+        case "(", ")":
+            store.triggerHardwareKeyEcho("()")
+            haptics.utilityTap()
+            store.appendToken(chars)
+            return .handled
+        default:
+            return .ignored
+        }
     }
 
     private func openConverter(value: String? = nil, unit: String? = nil) {

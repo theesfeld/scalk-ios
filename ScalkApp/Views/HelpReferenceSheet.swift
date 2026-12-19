@@ -3,9 +3,10 @@
 
 import SwiftUI
 
-/// Crisp, scannable iOS & iPadOS Quick Guide covering prefix math, live ghost preview,
-/// keypad gestures & macros, reactive tape scrubbing, inline 2D plotting, the unified `fx`
-/// Command Palette, live `cv` Unit Converter, notebooks, iCloud Drive sync, and Siri/Shortcuts.
+/// Crisp, searchable iOS & iPadOS Quick Guide covering scalk's prefix & PEMDAS syntax,
+/// units & arrow conversions, keypad gestures & Spacebar cursor trackpad, reactive tape &
+/// What-If Sliders, plotting, tables (`table`/`amort`/`invest`), Bit-Grid, Typeset Math/LaTeX,
+/// Scenario Snapshots, Global Personal Library, sharing, Widgets, Share Sheet, and Dynamic Island.
 public struct HelpReferenceSheet: View {
     @Bindable var store: ScalkSessionStore
     let preferences: AppPreferences
@@ -13,6 +14,8 @@ public struct HelpReferenceSheet: View {
     let palette: ScalkPalette
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var searchText: String = ""
 
@@ -34,104 +37,133 @@ public struct HelpReferenceSheet: View {
 
     private static let guideCards: [GuideCard] = [
         GuideCard(
-            id: "guide-basics",
+            id: "guide-syntax",
             icon: "plus.forwardslash.minus",
-            title: "Prefix Math, Same-Line Tape & Gestures",
-            summary: "Put the operator first, separate numbers with the wide ␣ spacebar, and watch the live ghost answer update inside the λ input bar before you tap =.",
+            title: "Prefix, PEMDAS, Units & Arrow Syntax",
+            summary: "Type prefix Lisp, standard PEMDAS, percentages, feet-inches construction lengths, parallel resistors, or arrow unit & currency conversions—all in one unified engine.",
             tips: [
-                "Each tape row puts your expression on the left and ; => answer on the same line, with optional decimal (= 2.5 / ≈ 1.57) and base chips right-aligned underneath.",
-                "Operators (+, −, ×, ÷, ^) insert spaces automatically, and unbalanced parentheses auto-close when you tap =.",
-                "Tap ⌫ to backspace one character (or hold ⌫ to clear the current line), or swipe left anywhere on the λ input bar.",
-                "Tap AC to clear your current line, or press & hold AC to clear the whole tape—an Undo banner appears and auto-dismisses after 4.5 seconds or once you start typing.",
-                "Tap the faint ghost preview inside the λ input bar to copy the answer without adding a tape row, or tap ⌨ (or pull down the keypad handle) for the full multi-line Scratchpad Editor."
+                "Prefix mode puts the operator first with spaces (* 5 6); standard PEMDAS infix ((2 + 3) * 4 + 2^10) works automatically on the very same tape.",
+                "Every tape row keeps your expression on the left and ; => answer on the same line, with optional decimal (= 2.5 / ≈ 1.57) and base chips tucked cleanly underneath.",
+                "Use -> (or cv / conv) for inline unit and currency conversions like 100 km/h -> mph or 250 USD -> EUR.",
+                "Percentages (200 + 15%), architectural feet-inches (3' 7 3/8\" + 1' 4 1/2\"), and parallel impedances (10k || 10k) evaluate natively with exact rational arithmetic.",
+                "Watch the live ghost preview update inside the λ input bar as you type—tap the ghost preview to copy without adding a tape row."
             ],
             examples: [
-                GuideExample(id: "ex-mul", code: "* 5 6", resultHint: "30", note: "Prefix operator first"),
-                GuideExample(id: "ex-frac", code: "/ 5 2", resultHint: "5/2 (= 2.5)", note: "Exact rational + decimal chip"),
-                GuideExample(id: "ex-nest", code: "* (+ 2 3) 4", resultHint: "20", note: "Nest expressions with ( )"),
-                GuideExample(id: "ex-pemdas", code: "(2 + 3) * 4 + 2^10", resultHint: "1044", note: "Standard PEMDAS also works")
+                GuideExample(id: "ex-prefix", code: "* 5 6", resultHint: "30", note: "Prefix operator first"),
+                GuideExample(id: "ex-pemdas", code: "(2 + 3) * 4 + 2^10", resultHint: "1044", note: "Standard PEMDAS infix"),
+                GuideExample(id: "ex-pct", code: "200 + 15%", resultHint: "230", note: "Natural percentage math"),
+                GuideExample(id: "ex-arch", code: "3' 7 3/8\" + 1' 4 1/2\"", resultHint: "4' 11 7/8\"", note: "Feet & fractional inches"),
+                GuideExample(id: "ex-par", code: "10k || 10k", resultHint: "5000", note: "Parallel resistance operator"),
+                GuideExample(id: "ex-arrow", code: "100 km/h -> mph", resultHint: "62.137 mph", note: "Inline arrow unit conversion")
             ]
         ),
         GuideCard(
-            id: "guide-macros",
+            id: "guide-keypad-gestures",
             icon: "hand.tap",
-            title: "Long-Press Alternates & Custom Macros",
-            summary: "Keys on the keypad hide quiet scientific and Lisp alternates on press-and-hold—keeping the surface calm.",
+            title: "Keypad Gestures, Trackpad & Quick Holds",
+            summary: "Calm glass keys hide pro-grade cursor control, copy/subtotal shortcuts, and quick menus right under your thumb.",
             tips: [
-                "Built-in holds: . → /, ^ → sqrt, × → pi, − → +-, ÷ → mod, ( ) → [ ], 0 → 10^, and ⌫ → clear line.",
-                "Press & hold ans to open a quick picker of your defined variables and functions.",
-                "Customize what holding ^, ×, −, ÷, ( ), or 0 inserts in λ scalk ▾ → Appearance & Settings → Long-Press Key Macros."
+                "Spacebar (␣) Cursor Trackpad: press & hold ␣ and slide left or right to scrub your cursor mid-expression with haptic ticks.",
+                "Hold = to evaluate and immediately copy the answer (or copy your latest answer when the input bar is empty).",
+                "Hold + (Σ) to auto-commit any uncommitted number in the λ bar and immediately calculate the running block subtotal since the last ; --- section divider.",
+                "Hold cv for recent unit conversion pairs, hold fx for recent & pinned tools, and hold ans for a quick picker of your active variables and functions.",
+                "Built-in key holds: . → /, ^ → sqrt, × → pi, − → +-, ÷ → mod, ( ) → [ ], 0 → 10^, ⌫ → clear line, and AC → clear tape (customize holds in Settings → Long-Press Key Macros).",
+                "Slow swipe down on the keypad handle (or drag down on the keypad) to open the full multi-line syntax-highlighted Scratchpad Editor with a live right-margin ; => answer gutter—tap the Keypad return pill to bring the keypad back.",
+                "Smart Paste: long-press the λ input bar (or paste from clipboard) to auto-clean $, thousands commas, Unicode ×/÷/−, °F/°C, and multi-line receipt columns into valid scalk syntax.",
+                "On iPadOS with a Magic Keyboard, keys echo softly on screen as you type, and Shake to Undo reverses accidental clears or edits."
             ],
             examples: [
-                GuideExample(id: "ex-sqrt", code: "sqrt 144", resultHint: "12", note: "Hold ^ for sqrt"),
-                GuideExample(id: "ex-uncert", code: "+- 10 0.2", resultHint: "10 ± 0.2", note: "Hold − for uncertainty"),
-                GuideExample(id: "ex-mod", code: "mod 17 5", resultHint: "2", note: "Hold ÷ for remainder")
+                GuideExample(id: "ex-div", code: "; --- Materials", resultHint: "section", note: "Starts a fresh subtotal block"),
+                GuideExample(id: "ex-sub", code: "subtotal", resultHint: "block sum", note: "Hold + (Σ) to commit & total"),
+                GuideExample(id: "ex-uncert", code: "+- 10 0.2", resultHint: "10 ± 0.2", note: "Hold − for uncertainty")
             ]
         ),
         GuideCard(
-            id: "guide-reactive",
-            icon: "chart.xyaxis.line",
-            title: "Reactive Tape, Scrubbing & Inline 2D Plots",
-            summary: "Your tape is a live reactive scratchpad: edit earlier values, scrub numbers by touch, and plot functions inline.",
-            tips: [
-                "Tap any earlier expression on the tape to edit it—every downstream calculation updates automatically.",
-                "Press and drag horizontally on numeric variable lines (like rate = 0.0725) to scrub values with haptic ticks.",
-                "Swipe left on any tape row to delete it (with an auto-dismissing Undo banner), tap any result to copy, or drag results into iPad Split View apps.",
-                "Define a 1-argument function like f(x) = sin(x) * x and tap the chart icon on its tape row for an interactive pinch-to-zoom 2D graph."
-            ],
-            examples: [
-                GuideExample(id: "ex-plot", code: "f(x) = sin(x) * x", resultHint: "plottable", note: "Tap chart icon to plot inline"),
-                GuideExample(id: "ex-var", code: "rate = 0.0725", resultHint: "0.0725", note: "Scrubbable variable"),
-                GuideExample(id: "ex-defun", code: "(defun area (r) (* pi (^ r 2)))", resultHint: "#<fn area>", note: "Lisp defun syntax")
-            ]
-        ),
-        GuideCard(
-            id: "guide-fx",
-            icon: "function",
-            title: "Unified fx Command Palette & Templates",
-            summary: "Tap fx above the keypad for one fast searchable palette covering your Custom templates & functions, categorized starter templates, math, CAS, statistics, units, constants, and elements.",
-            tips: [
-                "Tap any of your saved functions in fx to insert f( ready for an argument, or save your own multi-line workflows in Templates → Custom.",
-                "Browse the Templates tab by category: Custom, Calculus, Statistics, Finance, Conversions, and Engineering & Science.",
-                "Filter the catalog across Math, Sym/Stats, Eng, Units, and Const/Elem (CODATA physical constants & all 118 IUPAC elements)."
-            ],
-            examples: [
-                GuideExample(id: "ex-diff", code: "(sym-deriv '(^ x 3) 'x)", resultHint: "3 * x^2", note: "Symbolic derivative"),
-                GuideExample(id: "ex-int", code: "(integrate (fn (x) (^ x 2)) 0 3)", resultHint: "9", note: "Definite integral"),
-                GuideExample(id: "ex-molar", code: "(molar-mass \"H2O\")", resultHint: "18.015 g/mol", note: "IUPAC molar mass")
-            ]
-        ),
-        GuideCard(
-            id: "guide-units",
-            icon: "arrow.left.arrow.right",
-            title: "Live cv Unit Converter",
-            summary: "Tap cv above the keypad to see converted answers live as you type or switch units across Velocity, Flow, Temp, Pressure, Power, Energy, and Electrical.",
-            tips: [
-                "Use the ± button in the input box or keyboard toolbar for negative values like -40 degF, and tap ⇄ anytime to swap From and To units.",
-                "Inline syntax accepts cv, conv, or convert with compound units like fpm, m/s, BTU/h, psi, inH2O, and kWh.",
-                "Tap Insert to add to your input bar or Convert & Eval to commit straight to the tape."
-            ],
-            examples: [
-                GuideExample(id: "ex-cv-fpm", code: "cv 100 fpm m/s", resultHint: "0.508 m/s", note: "Airflow velocity"),
-                GuideExample(id: "ex-cv-temp", code: "cv -40 degF degC", resultHint: "-40 °C", note: "Negative temperature"),
-                GuideExample(id: "ex-cv-hvac", code: "cv 24000 BTU/h kW", resultHint: "7.0337 kW", note: "HVAC cooling capacity")
-            ]
-        ),
-        GuideCard(
-            id: "guide-workspace",
+            id: "guide-tape-sliders",
             icon: "slider.horizontal.3",
-            title: "Settings, Result Previews, Notebooks & Siri",
-            summary: "The top bar stays whisper-clean—everything lives inside the λ scalk ▾ menu so your calculations take center stage.",
+            title: "Reactive Tape, Scrubbing & What-If Sliders",
+            summary: "Your tape is a live reactive notebook: edit any earlier line, swipe to copy or delete, scrub numbers by touch, or sweep multiple variables at once.",
             tips: [
-                "Tap λ scalk ▾ in the top bar for Appearance & Settings, Notebooks, Quick Guide, Import/Export (.scalk, .md, .json, .csv), and Pin to Dynamic Island.",
-                "Toggle Exact Rational vs Float mode, Degrees vs Radians, number format, and display digits inside Appearance & Settings.",
-                "Enable or disable Decimal (= 2.5 / ≈ 1.57), Hexadecimal (0x), Octal (0o), and Binary (0b) preview chips independently in Appearance & Settings → Result Previews.",
-                "Link an iCloud Drive folder in Appearance & Settings to sync plain-text .scalk notebooks across your devices (plus Handoff).",
-                "Ask Siri, Spotlight, Shortcuts, or the Action Button to evaluate expressions or convert units without even opening the app."
+                "Tap any earlier expression on the tape to edit it in place—every downstream calculation updates automatically.",
+                "Tap any result on the tape to insert that answer at your cursor inside the λ input bar.",
+                "Swipe right on any tape row to copy (with smart Copy, Copy ≈ bare decimal, or Copy # bare scalar choices); swipe left to delete with an auto-dismissing 4.5s Undo banner and 50-step Undo/Redo.",
+                "Drag horizontally directly on numeric variable rows (like rate = 0.065) to scrub values smoothly with haptic ticks.",
+                "What-If Sliders: open λ scalk ▾ → What-If Sliders… when your notebook has numeric variables to adjust every parameter simultaneously with pinned live outputs and 1-tap Keep or Revert.",
+                "Drag any result directly into iPad Split View apps like Notes, Numbers, or Mail."
             ],
             examples: [
-                GuideExample(id: "ex-comment", code: "; HVAC duct check", resultHint: "comment", note: "Comments start with ; # or //"),
-                GuideExample(id: "ex-hex", code: "(hex 255)", resultHint: "0xff", note: "On-demand hex anytime")
+                GuideExample(id: "ex-var", code: "rate = 0.065", resultHint: "0.065", note: "Direct-scrub or open What-If Sliders"),
+                GuideExample(id: "ex-pmt", code: "pmt 0.065/12 360 350000", resultHint: "-2212.24", note: "Updates live as rate changes")
+            ]
+        ),
+        GuideCard(
+            id: "guide-cas-tables-finance",
+            icon: "tablecells",
+            title: "Solvers, Tables, Finance & Inline Plots",
+            summary: "Solve equations, generate scrollable function & financial schedules with inline charts, build matrices visually, and analyze 2D curves.",
+            tips: [
+                "Use solve([...]) to solve linear and nonlinear equations symbolically or numerically, alongside (sym-deriv ...), (integrate ...), and (molar-mass \"H2O\").",
+                "Evaluate table(expr, x, start, end, step) for an interactive scrollable data table with 1-tap CSV copy and an inline Swift Charts plot.",
+                "Evaluate amort(principal, annual_rate, months [, extra_pmt]) for a full loan amortization schedule with Monthly Payment, Total Interest, and Savings headline pills plus a stacked payoff chart.",
+                "Evaluate invest(initial, monthly_contrib, annual_rate, years) for compound investment growth with Final Balance & Total Gain summary pills and an interactive area chart.",
+                "Define a 1-variable function like f(x) = sin(x) * x and tap the chart icon on its tape row for pinch-to-zoom 2D plots with roots, extrema, f' derivative, ∫ integral area, and + g(x) comparison overlays.",
+                "Tap complex polar/rectangular chips to swap formats instantly, or open fx → Matrix Builder for visual matrix entry."
+            ],
+            examples: [
+                GuideExample(id: "ex-solve", code: "solve([x + y == 10, x - y == 2], [x, y])", resultHint: "[6, 4]", note: "System solver"),
+                GuideExample(id: "ex-table", code: "table(x^2, x, 0, 5, 1)", resultHint: "6 rows", note: "Interactive table + Plot + CSV"),
+                GuideExample(id: "ex-amort", code: "amort(350000, 6.5%, 360, 200)", resultHint: "schedule", note: "Loan payoff + savings pills"),
+                GuideExample(id: "ex-invest", code: "invest(10000, 500, 7%, 20)", resultHint: "growth", note: "Compound schedule + chart"),
+                GuideExample(id: "ex-plot", code: "f(x) = sin(x) * x", resultHint: "plottable", note: "Tap chart icon for f', ∫ & + g(x)")
+            ]
+        ),
+        GuideCard(
+            id: "guide-bitgrid-typeset",
+            icon: "cpu",
+            title: "Interactive Bit-Grid & Typeset Math / LaTeX",
+            summary: "Inspect integer registers bit-by-bit or render any calculation into crisp textbook notation and LaTeX.",
+            tips: [
+                "Interactive Bit-Grid: tap the cpu pill on integer rows (or any 0x / 0b / 0o expression, even when programmer base chips are off) to toggle bits across 8/16/32/64-bit widths, run <<, >>, ~, or 0, and use Insert ▾ for Signed, Unsigned, or Hex (0x…).",
+                "Typeset Math & LaTeX: press & hold any tape row and choose Typeset Math & LaTeX… to view stacked vertical fractions, true square-root radicals, superscripts, matrices, and Greek symbols, then tap Copy LaTeX or Share Equation PNG/PDF.",
+                "Toggle Decimal (= 2.5 / ≈ 1.57), Hexadecimal (0x), Octal (0o), and Binary (0b) chips independently in Appearance & Settings → Result Previews."
+            ],
+            examples: [
+                GuideExample(id: "ex-hex", code: "0xDEAD + 0xBEEF", resultHint: "105884", note: "Tap cpu pill for Bit-Grid"),
+                GuideExample(id: "ex-frac-tex", code: "(sqrt(2) + 1) / (x^2 + 3)", resultHint: "typeset", note: "Hold row → Typeset Math & LaTeX")
+            ]
+        ),
+        GuideCard(
+            id: "guide-snapshots-library-share",
+            icon: "doc.on.doc",
+            title: "Snapshots, Personal Library & Sharing",
+            summary: "Compare \"Option A vs Option B\" scenarios, keep global constants everywhere, and share notebooks as cards, QR codes, or files.",
+            tips: [
+                "Scenario Snapshots & Diff: open λ scalk ▾ → Save Scenario Snapshot… to freeze a baseline, tweak your inputs, then open Notebooks → Compare Snapshots… to inspect aligned results with exact and % delta pills (and 1-tap Restore).",
+                "Global Personal Library: open fx → My Library to define constants (tax = 0.0825), custom units ((defunit pallet 48 boxes)), and helper functions auto-loaded across every notebook, Home Screen Widgets, Siri, and Share Sheet.",
+                "Pin favorite notebooks to the top of the Notebooks sidebar via swipe or context menu, or tap Share as QR / Link… to send a scalk://import deep link & QR code.",
+                "Share Tape Card (from λ scalk ▾ or any row's hold menu) exports crisp PNG/PDF cards with This Section / Full Tape and Theme / Light Paper toggles.",
+                "Link an iCloud Drive or Files folder in Appearance & Settings for plain-text .scalk sync (plus Handoff and .scalk / .md / .json / .csv export)."
+            ],
+            examples: [
+                GuideExample(id: "ex-lib-const", code: "tax = 0.0825", resultHint: "global", note: "Save in fx → My Library"),
+                GuideExample(id: "ex-lib-unit", code: "(defunit pallet 48 boxes)", resultHint: "custom unit", note: "Available in every notebook")
+            ]
+        ),
+        GuideCard(
+            id: "guide-ecosystem-fx",
+            icon: "iphone.gen3.radiowaves.left.and.right",
+            title: "Dynamic Island, Widgets, Share Sheet & Currency FX",
+            summary: "Take scalk across iOS with 15-second Auto Dynamic Island, interactive Home Screen quick-transforms, Share Sheet math, and opt-in ECB currency rates.",
+            tips: [
+                "15s Auto Dynamic Island: when you switch apps after a calculation, your latest answer floats quietly in the Dynamic Island for ~15 seconds and fades away automatically (or pin manually for 45 min with a 5-answer history stepper and StandBy Giant Readout).",
+                "Interactive Home Screen Widgets: tap +15%, +18%, ÷2, °F→°C, or USD→EUR right on the Medium/Large widget to transform and copy your latest answer without opening the app.",
+                "Share Sheet Action Extension: select any math expression or receipt text in Safari, Notes, Messages, or Mail and choose Share → Calculate in scalk.",
+                "Currency FX (USD -> EUR): bundled offline reference rates work everywhere with zero network calls; optionally opt into anonymous, cookie-less live ECB rates inside Settings or cv → Currency → Use Live ECB.",
+                "Personalize scalk in Appearance & Settings with 10 WCAG themes, Pure-Black OLED mode, Liquid Glass Finish (Clear · Frosted · Matte), procedural key clicks, and Home Screen app icons."
+            ],
+            examples: [
+                GuideExample(id: "ex-fx", code: "250 USD -> EUR", resultHint: "currency", note: "Offline default · opt-in ECB live"),
+                GuideExample(id: "ex-cv-temp", code: "cv -40 degF degC", resultHint: "-40 °C", note: "Works in app, Siri & Share Sheet")
             ]
         )
     ]
@@ -155,6 +187,10 @@ public struct HelpReferenceSheet: View {
         }
     }
 
+    private var isHighContrast: Bool {
+        palette.isHighContrast || colorSchemeContrast == .increased
+    }
+
     public var body: some View {
         NavigationStack {
             ScrollView {
@@ -164,9 +200,10 @@ public struct HelpReferenceSheet: View {
                             Image(systemName: "sparkles")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(palette.accent)
-                            Text("Tap any example chip to insert it into your scratchpad. Use fx for the full searchable command palette.")
+                            Text("Tap any example chip to insert it at your cursor. Open fx for the full searchable command palette & My Library.")
                                 .font(.caption)
                                 .foregroundStyle(palette.fgMuted)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                         .padding(.horizontal, 4)
                     } else {
@@ -196,11 +233,11 @@ public struct HelpReferenceSheet: View {
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(palette.accent)
                                     .padding(.horizontal, 14)
-                                    .frame(minHeight: 40)
+                                    .frame(minHeight: 44)
                                     .background(Capsule().fill(palette.accent.opacity(0.16)))
                                     .contentShape(Capsule())
                             }
-                            .buttonStyle(GuideTapButtonStyle())
+                            .buttonStyle(GuideTapButtonStyle(reduceMotion: reduceMotion))
                             .padding(.top, 2)
                         }
                         .frame(maxWidth: .infinity)
@@ -211,7 +248,10 @@ public struct HelpReferenceSheet: View {
                         )
                         .overlay(
                             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                .strokeBorder(palette.borderSubtle, lineWidth: 1)
+                                .strokeBorder(
+                                    isHighContrast ? palette.borderControl : palette.borderSubtle,
+                                    lineWidth: isHighContrast ? 1.5 : 1
+                                )
                         )
                     } else {
                         ForEach(filteredGuideCards) { card in
@@ -245,10 +285,13 @@ public struct HelpReferenceSheet: View {
                     .font(.subheadline.weight(.bold))
                     .foregroundStyle(palette.accent)
                     .frame(width: 24)
+                    .accessibilityHidden(true)
                 Text(card.title)
                     .font(.headline)
                     .foregroundStyle(palette.fgPrimary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
+            .accessibilityAddTraits(.isHeader)
 
             Text(card.summary)
                 .font(.subheadline)
@@ -261,6 +304,7 @@ public struct HelpReferenceSheet: View {
                         Text("•")
                             .font(.caption.weight(.bold))
                             .foregroundStyle(palette.accent)
+                            .accessibilityHidden(true)
                         Text(tip)
                             .font(.caption)
                             .foregroundStyle(palette.fgMuted)
@@ -274,8 +318,7 @@ public struct HelpReferenceSheet: View {
                     ForEach(card.examples) { example in
                         Button {
                             haptics.utilityTap()
-                            let needsSpace = store.inputText.last.map { !$0.isWhitespace && $0 != "(" } ?? false
-                            store.appendToken(needsSpace ? " \(example.code)" : example.code)
+                            store.insertSnippet(example.code)
                             dismiss()
                         } label: {
                             HStack(spacing: 8) {
@@ -283,11 +326,12 @@ public struct HelpReferenceSheet: View {
                                     Text(example.code)
                                         .scalkMonoFont(preferences.fontChoice, size: 13, weight: .bold, relativeTo: .callout)
                                         .foregroundStyle(palette.fgPrimary)
-                                        .lineLimit(1)
+                                        .lineLimit(2)
+                                        .fixedSize(horizontal: false, vertical: true)
                                     Text(example.note)
                                         .font(.caption2)
                                         .foregroundStyle(palette.fgMuted)
-                                        .lineLimit(1)
+                                        .lineLimit(2)
                                 }
                                 Spacer(minLength: 6)
                                 Text("→ \(example.resultHint)")
@@ -297,6 +341,7 @@ public struct HelpReferenceSheet: View {
                                 Image(systemName: "plus.circle.fill")
                                     .font(.caption)
                                     .foregroundStyle(palette.accent)
+                                    .accessibilityHidden(true)
                             }
                             .padding(.horizontal, 11)
                             .padding(.vertical, 9)
@@ -305,9 +350,17 @@ public struct HelpReferenceSheet: View {
                                 RoundedRectangle(cornerRadius: 11, style: .continuous)
                                     .fill(palette.bgActiveLine.opacity(0.6))
                             )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                    .strokeBorder(
+                                        isHighContrast ? palette.borderControl : palette.borderSubtle.opacity(0.5),
+                                        lineWidth: isHighContrast ? 1.25 : 0.75
+                                    )
+                            )
                             .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
                         }
-                        .buttonStyle(GuideTapButtonStyle())
+                        .buttonStyle(GuideTapButtonStyle(reduceMotion: reduceMotion))
+                        .accessibilityLabel("Insert example \(example.code), \(example.note)")
                     }
                 }
                 .padding(.top, 2)
@@ -316,11 +369,14 @@ public struct HelpReferenceSheet: View {
         .padding(14)
         .background(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(palette.bgSurface.opacity(0.8))
+                .fill(palette.bgSurface.opacity(0.84))
         )
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(palette.borderSubtle, lineWidth: 1)
+                .strokeBorder(
+                    isHighContrast ? palette.borderControl : palette.borderSubtle,
+                    lineWidth: isHighContrast ? 1.5 : 1
+                )
         )
     }
 
@@ -339,10 +395,12 @@ public struct HelpReferenceSheet: View {
 }
 
 private struct GuideTapButtonStyle: ButtonStyle {
+    let reduceMotion: Bool
+
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .opacity(configuration.isPressed ? 0.72 : 1.0)
-            .scaleEffect(configuration.isPressed ? 0.985 : 1.0)
-            .animation(.easeOut(duration: 0.08), value: configuration.isPressed)
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.985 : 1.0)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.08), value: configuration.isPressed)
     }
 }

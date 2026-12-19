@@ -13,6 +13,19 @@ import UniformTypeIdentifiers
 /// Normalizes real-world copied text (currency, thousands commas, Unicode operators,
 /// temperature symbols, and multi-line number lists) into clean scalk expressions.
 private enum ScalkActionSanitizer: Sendable {
+    private static let btuRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?i)\bBTU/hr\b"#
+    )
+    private static let currencyRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"[$€£¥]\s*(?=[0-9.])"#
+    )
+    private static let thousandsCommaRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?<=\d),(?=\d{3}(?!\d))"#
+    )
+    private static let multiSpaceRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"[ \t]{2,}"#
+    )
+
     static func sanitize(_ raw: String) -> String {
         let normalizedNewlines = raw
             .replacingOccurrences(of: "\r\n", with: "\n")
@@ -88,27 +101,27 @@ private enum ScalkActionSanitizer: Sendable {
         }
 
         // Normalize BTU/hr -> BTU/h (case-insensitive)
-        s = replaceRegex(in: s, pattern: #"(?i)\bBTU/hr\b"#, with: "BTU/h")
+        s = replaceRegex(in: s, regex: btuRegex, with: "BTU/h")
 
         // Strip currency symbols immediately before numbers (e.g., "$1,482.35", "-$50.00", "€ 25")
-        s = replaceRegex(in: s, pattern: #"[$€£¥]\s*(?=[0-9.])"#, with: "")
+        s = replaceRegex(in: s, regex: currencyRegex, with: "")
 
         // Strip thousands-separator commas inside numbers while preserving function/vector commas
         var previous = ""
         var iterations = 0
         while s != previous && iterations < 6 {
             previous = s
-            s = replaceRegex(in: s, pattern: #"(?<=\d),(?=\d{3}(?!\d))"#, with: "")
+            s = replaceRegex(in: s, regex: thousandsCommaRegex, with: "")
             iterations += 1
         }
 
         // Collapse repeated horizontal spaces
-        s = replaceRegex(in: s, pattern: #"[ \t]{2,}"#, with: " ")
+        s = replaceRegex(in: s, regex: multiSpaceRegex, with: " ")
         return s.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private static func replaceRegex(in text: String, pattern: String, with template: String) -> String {
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return text }
+    private static func replaceRegex(in text: String, regex: NSRegularExpression?, with template: String) -> String {
+        guard let regex else { return text }
         let range = NSRange(text.startIndex..<text.endIndex, in: text)
         return regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: template)
     }
@@ -158,8 +171,23 @@ private struct ScalkActionEvalOutcome: Equatable, Sendable {
     let error: String?
 }
 
-private enum ScalkActionEvaluator: Sendable {
-    static func evaluate(expression: String, exactMode: Bool) -> ScalkActionEvalOutcome {
+/// Persistent lock-guarded `ScalkEngine` wrapper for the Action Extension.
+/// Reuses one Rust engine instance across keystrokes via `scalk_engine_reset()` and frees on `deinit`.
+private final class ScalkActionEvaluator: @unchecked Sendable {
+    private let lock = NSLock()
+    private var engine: OpaquePointer?
+
+    init() {
+        self.engine = scalk_engine_new()
+    }
+
+    deinit {
+        if let engine {
+            scalk_engine_free(engine)
+        }
+    }
+
+    func evaluate(expression: String, exactMode: Bool, angleDeg: Bool) -> ScalkActionEvalOutcome {
         let trimmed = expression.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             return ScalkActionEvalOutcome(
@@ -171,7 +199,13 @@ private enum ScalkActionEvaluator: Sendable {
             )
         }
 
-        guard let engine = scalk_engine_new() else {
+        lock.lock()
+        defer { lock.unlock() }
+
+        if engine == nil {
+            engine = scalk_engine_new()
+        }
+        guard let engine else {
             return ScalkActionEvalOutcome(
                 ok: false,
                 primary: "",
@@ -180,14 +214,21 @@ private enum ScalkActionEvaluator: Sendable {
                 error: "Unable to initialize the scalk math engine."
             )
         }
-        defer { scalk_engine_free(engine) }
 
-        scalk_engine_configure(engine, exactMode, false, 12, 0, true)
+        scalk_engine_reset(engine)
+        scalk_engine_configure(engine, exactMode, angleDeg, 12, 0, true)
+
+        let personalLibrary = ScalkPersonalLibraryStore.load()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !personalLibrary.isEmpty,
+           let libPtr = personalLibrary.withCString({ scalk_eval_buffer_json(engine, $0) }) {
+            scalk_string_free(libPtr)
+        }
 
         if trimmed.contains("\n") {
-            return evaluateBuffer(engine: engine, buffer: trimmed, exactMode: exactMode)
+            return Self.evaluateBuffer(engine: engine, buffer: trimmed, exactMode: exactMode)
         }
-        return evaluateSingle(engine: engine, expression: trimmed, exactMode: exactMode)
+        return Self.evaluateSingle(engine: engine, expression: trimmed, exactMode: exactMode)
     }
 
     private static func evaluateSingle(
@@ -205,14 +246,12 @@ private enum ScalkActionEvaluator: Sendable {
             )
         }
 
-        let jsonString: String = {
+        let data: Data = {
             defer { scalk_string_free(rawPtr) }
-            return String(cString: rawPtr)
+            return Data(bytes: rawPtr, count: strlen(rawPtr))
         }()
 
-        guard let data = jsonString.data(using: .utf8),
-              let decoded = try? JSONDecoder().decode(ActionEvalWireJSON.self, from: data)
-        else {
+        guard let decoded = try? JSONDecoder().decode(ActionEvalWireJSON.self, from: data) else {
             return ScalkActionEvalOutcome(
                 ok: false,
                 primary: "",
@@ -240,14 +279,12 @@ private enum ScalkActionEvaluator: Sendable {
             )
         }
 
-        let jsonString: String = {
+        let data: Data = {
             defer { scalk_string_free(rawPtr) }
-            return String(cString: rawPtr)
+            return Data(bytes: rawPtr, count: strlen(rawPtr))
         }()
 
-        guard let data = jsonString.data(using: .utf8),
-              let decoded = try? JSONDecoder().decode(ActionBufferWireJSON.self, from: data)
-        else {
+        guard let decoded = try? JSONDecoder().decode(ActionBufferWireJSON.self, from: data) else {
             return ScalkActionEvalOutcome(
                 ok: false,
                 primary: "",
@@ -332,16 +369,41 @@ private final class ScalkActionViewModel {
     var expression: String = ""
     var isLoading: Bool = true
     var exactMode: Bool
-    var accentHex: String
+    var angleDeg: Bool
+    var themeBgHex: String
+    var themeFgHex: String
+    var outputAccentHex: String
+    var isDark: Bool
+    var notebookName: String
+    var thousandsSeparator: ScalkThousandsSeparator
     var outcome: ScalkActionEvalOutcome?
     var copiedFeedback: String?
 
+    private let evaluator = ScalkActionEvaluator()
+    private var evalTask: Task<Void, Never>?
+    private var evalGeneration: UInt64 = 0
     private var feedbackResetTask: Task<Void, Never>?
 
     init() {
         let snapshot = ScalkWidgetSnapshot.loadFromAppGroup()
         self.exactMode = snapshot.exactMode
-        self.accentHex = snapshot.outputAccentHex
+        self.angleDeg = snapshot.angleDeg
+        self.themeBgHex = snapshot.themeBgHex
+        self.themeFgHex = snapshot.themeFgHex
+        self.outputAccentHex = snapshot.outputAccentHex
+        self.isDark = snapshot.isDark
+        self.notebookName = snapshot.notebookName
+        self.thousandsSeparator = snapshot.thousandsSeparator
+    }
+
+    var formattedPrimaryResult: String {
+        guard let outcome, outcome.ok else { return "" }
+        return ScalkNumberDisplayFormatter.format(outcome.primary, style: thousandsSeparator)
+    }
+
+    var formattedSecondaryPreview: String? {
+        guard let secondary = outcome?.secondaryPreview, !secondary.isEmpty else { return nil }
+        return ScalkNumberDisplayFormatter.format(secondary, style: thousandsSeparator)
     }
 
     var alternateCopy: (label: String, value: String)? {
@@ -366,16 +428,35 @@ private final class ScalkActionViewModel {
         isLoading = false
         let sanitized = ScalkActionSanitizer.sanitize(raw ?? "")
         expression = sanitized
-        evaluate()
+        evaluate(immediate: true)
     }
 
-    func evaluate() {
+    func evaluate(immediate: Bool = false) {
+        evalTask?.cancel()
         let trimmed = expression.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
+            evalGeneration &+= 1
             outcome = nil
             return
         }
-        outcome = ScalkActionEvaluator.evaluate(expression: trimmed, exactMode: exactMode)
+
+        evalGeneration &+= 1
+        let generation = evalGeneration
+        let exact = exactMode
+        let deg = angleDeg
+        let engine = evaluator
+
+        evalTask = Task { @MainActor [weak self] in
+            if !immediate {
+                try? await Task.sleep(for: .milliseconds(80))
+                guard !Task.isCancelled else { return }
+            }
+            let result = await Task.detached(priority: .userInitiated) {
+                engine.evaluate(expression: trimmed, exactMode: exact, angleDeg: deg)
+            }.value
+            guard !Task.isCancelled, let self, self.evalGeneration == generation else { return }
+            self.outcome = result
+        }
     }
 
     func copyPrimary() {
@@ -392,6 +473,8 @@ private final class ScalkActionViewModel {
     }
 
     func cancelTasks() {
+        evalTask?.cancel()
+        evalTask = nil
         feedbackResetTask?.cancel()
         feedbackResetTask = nil
     }
@@ -417,10 +500,45 @@ private struct ScalkActionExtensionView: View {
     let onDone: @MainActor () -> Void
 
     @Environment(\.openURL) private var openURL
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @FocusState private var isExpressionFocused: Bool
 
+    private var useSolidFallback: Bool {
+        reduceTransparency || colorSchemeContrast == .increased
+    }
+
+    private var bgColor: Color {
+        Color.scalkHex(
+            model.themeBgHex,
+            fallback: model.isDark
+                ? Color(red: 0.086, green: 0.086, blue: 0.118)
+                : Color(red: 0.96, green: 0.96, blue: 0.98)
+        )
+    }
+
+    private var fgColor: Color {
+        Color.scalkHex(model.themeFgHex, fallback: model.isDark ? .white : .black)
+    }
+
     private var accentColor: Color {
-        Color.scalkHex(model.accentHex, fallback: .accentColor)
+        Color.scalkHex(model.outputAccentHex, fallback: .accentColor)
+    }
+
+    private var errorColor: Color {
+        Color.scalkHex(model.isDark ? "#F7768E" : "#C62828", fallback: .red)
+    }
+
+    private var cardSurfaceColor: Color {
+        if useSolidFallback {
+            return model.isDark ? Color.white.opacity(0.11) : Color.black.opacity(0.06)
+        }
+        return model.isDark ? Color.white.opacity(0.06) : Color.black.opacity(0.04)
+    }
+
+    private var cardBorderColor: Color {
+        fgColor.opacity(useSolidFallback ? 0.34 : 0.16)
     }
 
     var body: some View {
@@ -429,38 +547,52 @@ private struct ScalkActionExtensionView: View {
                 VStack(alignment: .leading, spacing: 16) {
                     expressionCard
                     resultCard
-                    actionButtons
+                    actionDock
                 }
                 .padding(16)
             }
-            .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
+            .scrollDismissesKeyboard(.interactively)
+            .background(bgColor.ignoresSafeArea())
             .navigationTitle("Calculate in scalk")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackground(bgColor, for: .navigationBar)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     HStack(spacing: 4) {
                         Text("λ")
-                            .font(.system(.headline, design: .monospaced, weight: .bold))
+                            .font(.scalkWidgetMono(size: 17, weight: .bold))
                             .foregroundStyle(accentColor)
                         Text("scalk")
-                            .font(.system(.subheadline, design: .monospaced, weight: .semibold))
-                            .foregroundStyle(.secondary)
+                            .font(.scalkWidgetMono(size: 14, weight: .semibold))
+                            .foregroundStyle(fgColor.opacity(0.78))
                     }
                     .accessibilityHidden(true)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") {
+                        isExpressionFocused = false
                         onDone()
                     }
-                    .fontWeight(.semibold)
+                    .font(.scalkWidgetMono(size: 14, weight: .semibold))
+                    .foregroundStyle(accentColor)
+                }
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("Done") {
+                        isExpressionFocused = false
+                        model.evaluate(immediate: true)
+                    }
+                    .font(.scalkWidgetMono(size: 14, weight: .semibold))
+                    .foregroundStyle(accentColor)
                 }
             }
         }
+        .preferredColorScheme(model.isDark ? .dark : .light)
         .onChange(of: model.expression) { _, _ in
-            model.evaluate()
+            model.evaluate(immediate: false)
         }
         .onChange(of: model.exactMode) { _, _ in
-            model.evaluate()
+            model.evaluate(immediate: true)
         }
     }
 
@@ -468,52 +600,76 @@ private struct ScalkActionExtensionView: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("EXPRESSION")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                    .font(.scalkWidgetMono(size: 11, weight: .semibold))
+                    .foregroundStyle(fgColor.opacity(0.62))
                 Spacer()
                 Button {
                     model.exactMode.toggle()
                 } label: {
                     Text(model.exactMode ? "Exact" : "Decimal")
-                        .font(.system(.caption, design: .monospaced, weight: .semibold))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
-                        .background(accentColor.opacity(0.16), in: Capsule())
+                        .font(.scalkWidgetMono(size: 11, weight: .semibold))
                         .foregroundStyle(accentColor)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .modifier(
+                            ActionGlassSurfaceModifier(
+                                shape: Capsule(),
+                                tint: accentColor.opacity(model.isDark ? 0.22 : 0.16),
+                                solidFill: cardSurfaceColor,
+                                borderColor: accentColor.opacity(0.42),
+                                isDark: model.isDark,
+                                interactive: true,
+                                useSolidFallback: useSolidFallback
+                            )
+                        )
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Toggle exact rational or decimal mode")
+                .accessibilityValue(model.exactMode ? "Exact" : "Decimal")
             }
 
-            HStack(alignment: .top, spacing: 8) {
-                TextField("Enter expression…", text: $model.expression, axis: .vertical)
-                    .font(.system(.body, design: .monospaced))
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled(true)
-                    .lineLimit(1...6)
-                    .focused($isExpressionFocused)
-                    .submitLabel(.done)
-                    .onSubmit {
-                        isExpressionFocused = false
-                        model.evaluate()
-                    }
+            HStack(alignment: .center, spacing: 4) {
+                TextField(
+                    "",
+                    text: $model.expression,
+                    prompt: Text("Enter expression…").foregroundStyle(fgColor.opacity(0.42)),
+                    axis: .vertical
+                )
+                .font(.scalkWidgetMono(size: 16, weight: .regular))
+                .foregroundStyle(fgColor)
+                .tint(accentColor)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled(true)
+                .lineLimit(1...6)
+                .focused($isExpressionFocused)
+                .submitLabel(.done)
+                .onSubmit {
+                    isExpressionFocused = false
+                    model.evaluate(immediate: true)
+                }
+                .padding(.vertical, 6)
 
                 if !model.expression.isEmpty {
                     Button {
                         model.expression = ""
                     } label: {
                         Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(fgColor.opacity(0.55))
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Clear expression")
                 }
             }
-            .padding(12)
-            .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .frame(minHeight: 44)
+            .padding(.leading, 12)
+            .padding(.trailing, model.expression.isEmpty ? 12 : 4)
+            .padding(.vertical, 4)
+            .background(cardSurfaceColor, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(Color(uiColor: .separator).opacity(0.35), lineWidth: 1)
+                    .strokeBorder(cardBorderColor, lineWidth: useSolidFallback ? 1.5 : 1)
             )
         }
     }
@@ -523,85 +679,128 @@ private struct ScalkActionExtensionView: View {
             if model.isLoading {
                 HStack(spacing: 10) {
                     ProgressView()
+                        .tint(accentColor)
                     Text("Evaluating selection…")
-                        .font(.system(.subheadline, design: .monospaced))
-                        .foregroundStyle(.secondary)
+                        .font(.scalkWidgetMono(size: 14, weight: .regular))
+                        .foregroundStyle(fgColor.opacity(0.68))
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(16)
             } else if let outcome = model.outcome {
                 if outcome.ok {
+                    let secondary = model.formattedSecondaryPreview
+                    let combinedResultLabel: String = {
+                        if let secondary, !secondary.isEmpty {
+                            return "Result, \(model.formattedPrimaryResult), \(secondary)"
+                        }
+                        return "Result, \(model.formattedPrimaryResult)"
+                    }()
                     VStack(alignment: .leading, spacing: 6) {
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
                             Text("; =>")
-                                .font(.system(.callout, design: .monospaced, weight: .medium))
-                                .foregroundStyle(.secondary)
-                            Text(outcome.primary)
-                                .font(.system(.title2, design: .monospaced, weight: .bold))
-                                .monospacedDigit()
-                                .contentTransition(.numericText())
+                                .font(.scalkWidgetMono(size: 14, weight: .medium))
+                                .foregroundStyle(fgColor.opacity(0.52))
+                                .accessibilityHidden(true)
+                            Text(model.formattedPrimaryResult)
+                                .font(.scalkWidgetMono(size: 22, weight: .bold))
+                                .contentTransition(reduceMotion ? .identity : .numericText())
                                 .foregroundStyle(accentColor)
                                 .textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
 
-                        if let secondary = outcome.secondaryPreview, !secondary.isEmpty {
+                        if let secondary, !secondary.isEmpty {
                             Text(secondary)
-                                .font(.system(.subheadline, design: .monospaced))
-                                .monospacedDigit()
-                                .foregroundStyle(.secondary)
+                                .font(.scalkWidgetMono(size: 14, weight: .regular))
+                                .foregroundStyle(fgColor.opacity(0.72))
                                 .textSelection(.enabled)
                                 .padding(.leading, 44)
                         }
                     }
                     .padding(16)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel(combinedResultLabel)
                 } else if let error = outcome.error, !error.isEmpty {
                     HStack(alignment: .top, spacing: 8) {
                         Text("; !")
-                            .font(.system(.callout, design: .monospaced, weight: .bold))
-                            .foregroundStyle(.red)
+                            .font(.scalkWidgetMono(size: 14, weight: .bold))
+                            .foregroundStyle(errorColor)
+                            .accessibilityHidden(true)
                         Text(error)
-                            .font(.system(.subheadline, design: .monospaced))
-                            .foregroundStyle(.red)
+                            .font(.scalkWidgetMono(size: 14, weight: .regular))
+                            .foregroundStyle(errorColor)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .padding(16)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel("Error, \(error)")
                 }
             } else {
                 Text("Type or edit a math expression above to calculate offline with scalk.")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                    .font(.scalkWidgetMono(size: 13, weight: .regular))
+                    .foregroundStyle(fgColor.opacity(0.62))
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(16)
             }
         }
-        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .background(cardSurfaceColor, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .strokeBorder(
-                    (model.outcome?.ok == true ? accentColor : Color(uiColor: .separator)).opacity(0.32),
-                    lineWidth: 1
+                    (model.outcome?.ok == true ? accentColor : fgColor)
+                        .opacity(useSolidFallback ? 0.55 : 0.30),
+                    lineWidth: useSolidFallback ? 1.5 : 1
                 )
         )
     }
 
-    private var actionButtons: some View {
-        VStack(spacing: 10) {
+    @ViewBuilder
+    private var actionDock: some View {
+        if useSolidFallback {
+            actionDockContent
+        } else {
+            GlassEffectContainer(spacing: 10) {
+                actionDockContent
+            }
+        }
+    }
+
+    private var actionDockContent: some View {
+        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        let isCopyEnabled = model.outcome?.ok == true
+        let isPrimaryCopied = model.copiedFeedback == "Copied"
+        let secondaryTint = fgColor.opacity(model.isDark ? 0.08 : 0.05)
+
+        return VStack(spacing: 10) {
             HStack(spacing: 10) {
                 Button {
                     model.copyPrimary()
                 } label: {
                     Label(
-                        model.copiedFeedback == "Copied" ? "Copied" : "Copy",
-                        systemImage: model.copiedFeedback == "Copied" ? "checkmark" : "doc.on.doc"
+                        isPrimaryCopied ? "Copied" : "Copy",
+                        systemImage: isPrimaryCopied ? "checkmark" : "doc.on.doc"
                     )
-                    .font(.subheadline.weight(.semibold))
+                    .font(.scalkWidgetMono(size: 14, weight: .semibold))
+                    .foregroundStyle(isCopyEnabled ? accentColor : fgColor.opacity(0.35))
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 12)
+                    .padding(.vertical, 13)
+                    .contentShape(shape)
+                    .modifier(
+                        ActionGlassSurfaceModifier(
+                            shape: shape,
+                            tint: accentColor.opacity(
+                                isCopyEnabled ? (isPrimaryCopied ? 0.34 : 0.24) : 0.06
+                            ),
+                            solidFill: isCopyEnabled ? accentColor.opacity(0.22) : cardSurfaceColor,
+                            borderColor: isCopyEnabled ? accentColor.opacity(0.65) : cardBorderColor,
+                            isDark: model.isDark,
+                            interactive: isCopyEnabled,
+                            useSolidFallback: useSolidFallback
+                        )
+                    )
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(accentColor)
-                .disabled(model.outcome?.ok != true)
+                .buttonStyle(.plain)
+                .disabled(!isCopyEnabled)
 
                 if let alt = model.alternateCopy {
                     let isAltCopied = model.copiedFeedback == "Copied ≈" || model.copiedFeedback == "Copied #"
@@ -612,11 +811,24 @@ private struct ScalkActionExtensionView: View {
                             isAltCopied ? (model.copiedFeedback ?? alt.label) : alt.label,
                             systemImage: isAltCopied ? "checkmark" : "number"
                         )
-                        .font(.subheadline.weight(.semibold))
+                        .font(.scalkWidgetMono(size: 14, weight: .semibold))
+                        .foregroundStyle(isAltCopied ? accentColor : fgColor)
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 12)
+                        .padding(.vertical, 13)
+                        .contentShape(shape)
+                        .modifier(
+                            ActionGlassSurfaceModifier(
+                                shape: shape,
+                                tint: isAltCopied ? accentColor.opacity(0.26) : secondaryTint,
+                                solidFill: isAltCopied ? accentColor.opacity(0.20) : cardSurfaceColor,
+                                borderColor: isAltCopied ? accentColor.opacity(0.6) : cardBorderColor,
+                                isDark: model.isDark,
+                                interactive: true,
+                                useSolidFallback: useSolidFallback
+                            )
+                        )
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.plain)
                 }
             }
 
@@ -628,11 +840,68 @@ private struct ScalkActionExtensionView: View {
                 }
             } label: {
                 Label("Open in scalk", systemImage: "arrow.up.forward.app")
-                    .font(.subheadline.weight(.semibold))
+                    .font(.scalkWidgetMono(size: 14, weight: .semibold))
+                    .foregroundStyle(fgColor)
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 12)
+                    .padding(.vertical, 13)
+                    .contentShape(shape)
+                    .modifier(
+                        ActionGlassSurfaceModifier(
+                            shape: shape,
+                            tint: secondaryTint,
+                            solidFill: cardSurfaceColor,
+                            borderColor: cardBorderColor,
+                            isDark: model.isDark,
+                            interactive: true,
+                            useSolidFallback: useSolidFallback
+                        )
+                    )
             }
-            .buttonStyle(.bordered)
+            .buttonStyle(.plain)
+        }
+    }
+}
+
+private struct ActionGlassSurfaceModifier<S: InsettableShape>: ViewModifier {
+    let shape: S
+    let tint: Color
+    let solidFill: Color
+    let borderColor: Color
+    let isDark: Bool
+    let interactive: Bool
+    let useSolidFallback: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if useSolidFallback {
+            content
+                .background(solidFill, in: shape)
+                .overlay(
+                    shape.strokeBorder(borderColor, lineWidth: 1.5)
+                )
+        } else {
+            let base = Glass.regular.tint(tint)
+            let resolved = interactive ? base.interactive() : base
+            content
+                .glassEffect(resolved, in: shape)
+                .overlay {
+                    if !isDark {
+                        shape
+                            .strokeBorder(
+                                LinearGradient(
+                                    stops: [
+                                        .init(color: Color.white.opacity(0.75), location: 0.0),
+                                        .init(color: Color.white.opacity(0.16), location: 0.45),
+                                        .init(color: borderColor.opacity(0.55), location: 1.0),
+                                    ],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                ),
+                                lineWidth: 0.85
+                            )
+                            .allowsHitTesting(false)
+                    }
+                }
         }
     }
 }

@@ -203,7 +203,26 @@ pub fn tokenize(src: &str, include_comments: bool) -> EvalResult<Vec<Token>> {
                 continue;
             }
             b'\'' => {
-                tokens.push(Token { kind: TokKind::Quote, span: Span::new(i, 1, line, col) });
+                let adj_num = tokens
+                    .last()
+                    .is_some_and(|t| matches!(t.kind, TokKind::Num(_)) && t.span.end() == i);
+                if adj_num {
+                    tokens.push(Token {
+                        kind: TokKind::Sym("'".to_string()),
+                        span: Span::new(i, 1, line, col),
+                    });
+                } else {
+                    tokens.push(Token { kind: TokKind::Quote, span: Span::new(i, 1, line, col) });
+                }
+                i += 1;
+                col += 1;
+                continue;
+            }
+            b'~' => {
+                tokens.push(Token {
+                    kind: TokKind::Sym("~".to_string()),
+                    span: Span::new(i, 1, line, col),
+                });
                 i += 1;
                 col += 1;
                 continue;
@@ -230,8 +249,20 @@ pub fn tokenize(src: &str, include_comments: bool) -> EvalResult<Vec<Token>> {
                 continue;
             }
             b'"' => {
-                let tok = lex_string(src, &mut i, &mut line, &mut col)?;
-                tokens.push(tok);
+                let adj_num = tokens
+                    .last()
+                    .is_some_and(|t| matches!(t.kind, TokKind::Num(_)) && t.span.end() == i);
+                if adj_num {
+                    tokens.push(Token {
+                        kind: TokKind::Sym("\"".to_string()),
+                        span: Span::new(i, 1, line, col),
+                    });
+                    i += 1;
+                    col += 1;
+                } else {
+                    let tok = lex_string(src, &mut i, &mut line, &mut col)?;
+                    tokens.push(tok);
+                }
                 continue;
             }
             b'#' => {
@@ -333,6 +364,25 @@ pub fn tokenize(src: &str, include_comments: bool) -> EvalResult<Vec<Token>> {
         if b == 0xE2 && i + 2 < bytes.len() && bytes[i + 1] == 0x86 && bytes[i + 2] == 0x92 {
             tokens.push(Token {
                 kind: TokKind::Sym("->".to_string()),
+                span: Span::new(i, 3, line, col),
+            });
+            i += 3;
+            col = col.saturating_add(1);
+            continue;
+        }
+
+        // Unicode prime `′` (U+2032 -> `'`) and double prime `″` (U+2033 -> `"`) after numbers
+        if b == 0xE2
+            && i + 2 < bytes.len()
+            && bytes[i + 1] == 0x80
+            && (bytes[i + 2] == 0xB2 || bytes[i + 2] == 0xB3)
+            && tokens
+                .last()
+                .is_some_and(|t| matches!(t.kind, TokKind::Num(_)) && t.span.end() == i)
+        {
+            let sym = if bytes[i + 2] == 0xB2 { "'" } else { "\"" };
+            tokens.push(Token {
+                kind: TokKind::Sym(sym.to_string()),
                 span: Span::new(i, 3, line, col),
             });
             i += 3;
@@ -489,8 +539,8 @@ fn advance_atom(src: &str, i: &mut usize, col: &mut u32) {
         if b == b'/' && *i + 1 < bytes.len() && bytes[*i + 1] == b'/' {
             break;
         }
-        // Stop before standalone Unicode operators `±` (U+00B1), `√` (U+221A), `∠` (U+2220), `→` (U+2192), and `@`
-        if b == b'@' {
+        // Stop before standalone operators `~`, `@`, `±` (U+00B1), `√` (U+221A), `∠` (U+2220), `→` (U+2192), `′` (U+2032), `″` (U+2033)
+        if b == b'@' || b == b'~' {
             break;
         }
         if b == 0xC2 && *i + 1 < bytes.len() && bytes[*i + 1] == 0xB1 {
@@ -499,7 +549,10 @@ fn advance_atom(src: &str, i: &mut usize, col: &mut u32) {
         if b == 0xE2 && *i + 2 < bytes.len() {
             let b1 = bytes[*i + 1];
             let b2 = bytes[*i + 2];
-            if (b1 == 0x88 && (b2 == 0x9A || b2 == 0xA0)) || (b1 == 0x86 && b2 == 0x92) {
+            if (b1 == 0x88 && (b2 == 0x9A || b2 == 0xA0))
+                || (b1 == 0x86 && b2 == 0x92)
+                || (b1 == 0x80 && (b2 == 0xB2 || b2 == 0xB3))
+            {
                 break;
             }
         }

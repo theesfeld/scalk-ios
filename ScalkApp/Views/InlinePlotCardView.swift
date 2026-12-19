@@ -287,6 +287,14 @@ public struct InlinePlotCardView: View {
     @State private var panStartDomain: (Double, Double)?
     @State private var isMagnifying: Bool = false
 
+    // Off-main sampling/analysis tasks & ~35ms pan/zoom throttle
+    @State private var resampleTask: Task<Void, Never>?
+    @State private var throttleCooldownTask: Task<Void, Never>?
+    @State private var isThrottleWindowActive: Bool = false
+    @State private var hasPendingThrottledResample: Bool = false
+    @State private var analyzedWithDerivative: Bool = false
+    @State private var analyzedWithIntegral: Bool = false
+
     public init(
         store: ScalkSessionStore,
         preferences: AppPreferences,
@@ -339,17 +347,35 @@ public struct InlinePlotCardView: View {
                 .strokeBorder(palette.borderSubtle, lineWidth: palette.isHighContrast ? 1.5 : 1)
         )
         .onAppear {
-            resample(includeAnalysis: true)
+            requestResample(includeAnalysis: true, immediate: true)
+        }
+        .onDisappear {
+            resampleTask?.cancel()
+            resampleTask = nil
+            throttleCooldownTask?.cancel()
+            throttleCooldownTask = nil
+            isThrottleWindowActive = false
+            hasPendingThrottledResample = false
         }
         .onChange(of: revisionToken) { _, _ in
             if let currentOverlay = overlayFunction,
                !otherOneArgFunctions.contains(where: { $0.functionName == currentOverlay.functionName }) {
                 overlayFunction = nil
             }
-            resample(includeAnalysis: true)
+            requestResample(includeAnalysis: true, immediate: true)
         }
         .onChange(of: preferences.angleDeg) { _, _ in
-            resample(includeAnalysis: true)
+            requestResample(includeAnalysis: true, immediate: true)
+        }
+        .onChange(of: showDerivative) { _, isEnabled in
+            if isEnabled && (!analyzedWithDerivative || analysis == nil) {
+                requestResample(includeAnalysis: true, immediate: true)
+            }
+        }
+        .onChange(of: showIntegral) { _, isEnabled in
+            if isEnabled && (!analyzedWithIntegral || analysis == nil) {
+                requestResample(includeAnalysis: true, immediate: true)
+            }
         }
     }
 
@@ -453,7 +479,7 @@ public struct InlinePlotCardView: View {
                     panStartDomain = nil
                     zoomStartDomain = nil
                     isMagnifying = false
-                    resample(includeAnalysis: true)
+                    requestResample(includeAnalysis: true, immediate: true)
                 } label: {
                     Image(systemName: "arrow.counterclockwise")
                         .font(.system(size: 12, weight: .semibold))
@@ -714,7 +740,7 @@ public struct InlinePlotCardView: View {
                                             let dx = -Double(value.translation.width / plotWidth) * span
                                             xMin = base.0 + dx
                                             xMax = base.1 + dx
-                                            resample(includeAnalysis: false)
+                                            requestResample(includeAnalysis: false, immediate: false)
                                         }
                                     } else {
                                         let localX = min(max(0, value.location.x - frame.origin.x), frame.width)
@@ -726,7 +752,7 @@ public struct InlinePlotCardView: View {
                                     let wasPanning = panStartDomain != nil
                                     panStartDomain = nil
                                     if wasPanning {
-                                        resample(includeAnalysis: true)
+                                        requestResample(includeAnalysis: true, immediate: true)
                                     }
                                 }
                         )
@@ -751,12 +777,12 @@ public struct InlinePlotCardView: View {
                                     selectedPoint = nil
                                     snappedFeature = nil
                                     lastSnappedFeatureID = nil
-                                    resample(includeAnalysis: false)
+                                    requestResample(includeAnalysis: false, immediate: false)
                                 }
                                 .onEnded { _ in
                                     zoomStartDomain = nil
                                     isMagnifying = false
-                                    resample(includeAnalysis: true)
+                                    requestResample(includeAnalysis: true, immediate: true)
                                 }
                         )
                 }
@@ -790,9 +816,6 @@ public struct InlinePlotCardView: View {
                 withAnimation(.easeInOut(duration: 0.18)) {
                     showDerivative.toggle()
                 }
-                if showDerivative && analysis == nil {
-                    resample(includeAnalysis: true)
-                }
             } label: {
                 Text("f′(\(info.varName))")
                     .scalkMonoFont(preferences.fontChoice, size: 11, weight: .semibold, relativeTo: .caption2)
@@ -817,9 +840,6 @@ public struct InlinePlotCardView: View {
                 haptics.selectionChanged()
                 withAnimation(.easeInOut(duration: 0.18)) {
                     showIntegral.toggle()
-                }
-                if showIntegral && analysis == nil {
-                    resample(includeAnalysis: true)
                 }
             } label: {
                 HStack(spacing: 4) {
@@ -867,7 +887,7 @@ public struct InlinePlotCardView: View {
                             haptics.selectionChanged()
                             overlayFunction = nil
                             overlaySegments = []
-                            resample(includeAnalysis: true)
+                            requestResample(includeAnalysis: true, immediate: true)
                         } label: {
                             Label("Hide Overlay", systemImage: "eye.slash")
                         }
@@ -877,7 +897,7 @@ public struct InlinePlotCardView: View {
                         Button {
                             haptics.selectionChanged()
                             overlayFunction = candidate
-                            resample(includeAnalysis: true)
+                            requestResample(includeAnalysis: true, immediate: true)
                         } label: {
                             let isCurrent = overlayFunction?.functionName == candidate.functionName
                             Label(
@@ -975,103 +995,167 @@ public struct InlinePlotCardView: View {
         }
     }
 
-    private func resample(includeAnalysis: Bool) {
-        let rawSamples = store.sampleFunctionForPlot(
-            expr: info.sampleExpr,
-            varName: info.varName,
-            xMin: xMin,
-            xMax: xMax,
-            count: Self.sampleCount
-        )
-
-        var overlayRaw: [(x: Double, y: Double?)] = []
-        if let overlay = overlayFunction {
-            overlayRaw = store.sampleFunctionForPlot(
-                expr: overlay.sampleExpr,
-                varName: overlay.varName,
-                xMin: xMin,
-                xMax: xMax,
-                count: Self.sampleCount
-            )
+    private func requestResample(includeAnalysis: Bool, immediate: Bool) {
+        if immediate {
+            throttleCooldownTask?.cancel()
+            throttleCooldownTask = nil
+            isThrottleWindowActive = false
+            hasPendingThrottledResample = false
+            startResampleTask(includeAnalysis: includeAnalysis)
+            return
         }
 
-        var finiteYs: [Double] = []
-        finiteYs.reserveCapacity(rawSamples.count + overlayRaw.count)
-        for sample in rawSamples {
-            if let y = sample.y, y.isFinite {
-                finiteYs.append(y)
+        // ~35ms leading + trailing coalesce during active drag/pinch gestures
+        if !isThrottleWindowActive {
+            isThrottleWindowActive = true
+            hasPendingThrottledResample = false
+            startResampleTask(includeAnalysis: includeAnalysis)
+
+            throttleCooldownTask?.cancel()
+            throttleCooldownTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(35))
+                guard !Task.isCancelled else { return }
+                isThrottleWindowActive = false
+                if hasPendingThrottledResample {
+                    hasPendingThrottledResample = false
+                    requestResample(includeAnalysis: false, immediate: false)
+                }
             }
-        }
-        for sample in overlayRaw {
-            if let y = sample.y, y.isFinite {
-                finiteYs.append(y)
-            }
-        }
-
-        let (fittedMin, fittedMax) = Self.computeRobustYBounds(from: finiteYs)
-        yMin = fittedMin
-        yMax = fittedMax
-
-        let (builtSegments, flatFinite) = Self.buildSegments(
-            from: rawSamples,
-            fittedMin: fittedMin,
-            fittedMax: fittedMax
-        )
-        segments = builtSegments
-        allFinitePoints = flatFinite
-
-        if !overlayRaw.isEmpty {
-            let (builtOverlay, _) = Self.buildSegments(
-                from: overlayRaw,
-                fittedMin: fittedMin,
-                fittedMax: fittedMax
-            )
-            overlaySegments = builtOverlay
         } else {
-            overlaySegments = []
-        }
-
-        if includeAnalysis {
-            let fnAnalysis = store.analyzeFunction(
-                expr: info.sampleExpr,
-                variable: info.varName,
-                xMin: xMin,
-                xMax: xMax,
-                count: Self.analysisSampleCount
-            )
-            analysis = fnAnalysis
-
-            let derivPairs: [(x: Double, y: Double?)] = fnAnalysis.derivSamples.map { sample in
-                (x: sample.x, y: sample.y.isFinite ? sample.y : nil)
-            }
-            let (builtDeriv, _) = Self.buildSegments(
-                from: derivPairs,
-                fittedMin: fittedMin,
-                fittedMax: fittedMax
-            )
-            derivSegments = builtDeriv
-
-            features = buildFeatures(
-                from: fnAnalysis,
-                primaryRaw: rawSamples,
-                overlayRaw: overlayRaw,
-                ySpan: max(1e-9, fittedMax - fittedMin)
-            )
-        }
-
-        if let sel = selectedPoint {
-            updateCrosshair(near: sel.x, silent: true)
+            hasPendingThrottledResample = true
         }
     }
 
-    private func buildFeatures(
+    private func startResampleTask(includeAnalysis: Bool) {
+        resampleTask?.cancel()
+
+        let domainMin = xMin
+        let domainMax = xMax
+        let primaryInfo = info
+        let activeOverlay = overlayFunction
+        let wantIntegral = showIntegral
+        let wantDeriv = showDerivative
+
+        resampleTask = Task { @MainActor in
+            let rawSamples = await store.sampleFunctionForPlotAsync(
+                expr: primaryInfo.sampleExpr,
+                varName: primaryInfo.varName,
+                xMin: domainMin,
+                xMax: domainMax,
+                count: Self.sampleCount
+            )
+            guard !Task.isCancelled else { return }
+
+            var overlayRaw: [(x: Double, y: Double?)] = []
+            if let overlay = activeOverlay {
+                overlayRaw = await store.sampleFunctionForPlotAsync(
+                    expr: overlay.sampleExpr,
+                    varName: overlay.varName,
+                    xMin: domainMin,
+                    xMax: domainMax,
+                    count: Self.sampleCount
+                )
+                guard !Task.isCancelled else { return }
+            }
+
+            var finiteYs: [Double] = []
+            finiteYs.reserveCapacity(rawSamples.count + overlayRaw.count)
+            for sample in rawSamples {
+                if let y = sample.y, y.isFinite {
+                    finiteYs.append(y)
+                }
+            }
+            for sample in overlayRaw {
+                if let y = sample.y, y.isFinite {
+                    finiteYs.append(y)
+                }
+            }
+
+            let (fittedMin, fittedMax) = Self.computeRobustYBounds(from: finiteYs)
+            yMin = fittedMin
+            yMax = fittedMax
+
+            let (builtSegments, flatFinite) = Self.buildSegments(
+                from: rawSamples,
+                fittedMin: fittedMin,
+                fittedMax: fittedMax
+            )
+            segments = builtSegments
+            allFinitePoints = flatFinite
+
+            if !overlayRaw.isEmpty {
+                let (builtOverlay, _) = Self.buildSegments(
+                    from: overlayRaw,
+                    fittedMin: fittedMin,
+                    fittedMax: fittedMax
+                )
+                overlaySegments = builtOverlay
+            } else {
+                overlaySegments = []
+            }
+
+            if let sel = selectedPoint {
+                updateCrosshair(near: sel.x, silent: true)
+            }
+
+            guard includeAnalysis else { return }
+
+            let fnAnalysis = await store.analyzeFunctionAsync(
+                expr: primaryInfo.sampleExpr,
+                variable: primaryInfo.varName,
+                xMin: domainMin,
+                xMax: domainMax,
+                count: Self.analysisSampleCount,
+                includeIntegral: wantIntegral,
+                includeDeriv: wantDeriv
+            )
+            guard !Task.isCancelled else { return }
+
+            analysis = fnAnalysis
+            analyzedWithIntegral = wantIntegral
+            analyzedWithDerivative = wantDeriv
+
+            if wantDeriv {
+                let derivPairs: [(x: Double, y: Double?)] = fnAnalysis.derivSamples.map { sample in
+                    (x: sample.x, y: sample.y.isFinite ? sample.y : nil)
+                }
+                let (builtDeriv, _) = Self.buildSegments(
+                    from: derivPairs,
+                    fittedMin: fittedMin,
+                    fittedMax: fittedMax
+                )
+                derivSegments = builtDeriv
+            } else {
+                derivSegments = []
+            }
+
+            features = Self.buildFeatures(
+                from: fnAnalysis,
+                primaryRaw: rawSamples,
+                overlayRaw: overlayRaw,
+                hasOverlay: activeOverlay != nil,
+                domainMin: domainMin,
+                domainMax: domainMax,
+                ySpan: max(1e-9, fittedMax - fittedMin)
+            )
+
+            if let sel = selectedPoint {
+                updateCrosshair(near: sel.x, silent: true)
+            }
+        }
+    }
+
+    private static func buildFeatures(
         from fnAnalysis: ScalkFnAnalysis,
         primaryRaw: [(x: Double, y: Double?)],
         overlayRaw: [(x: Double, y: Double?)],
+        hasOverlay: Bool,
+        domainMin: Double,
+        domainMax: Double,
         ySpan: Double
     ) -> [SnappableFeature] {
         var result: [SnappableFeature] = []
-        let dedupTol = max(1e-6, (xMax - xMin) * 0.008)
+        let dedupTol = max(1e-6, (domainMax - domainMin) * 0.008)
 
         if fnAnalysis.ok {
             for (idx, root) in fnAnalysis.roots.prefix(16).enumerated() where root.x.isFinite && root.y.isFinite {
@@ -1097,7 +1181,7 @@ public struct InlinePlotCardView: View {
                 )
             }
 
-            if let yInt = fnAnalysis.yIntercept, yInt.isFinite, xMin <= 0.0 && xMax >= 0.0 {
+            if let yInt = fnAnalysis.yIntercept, yInt.isFinite, domainMin <= 0.0 && domainMax >= 0.0 {
                 let alreadyAtOrigin = result.contains { abs($0.x) <= dedupTol && abs($0.y - yInt) <= ySpan * 0.03 }
                 if !alreadyAtOrigin {
                     result.append(
@@ -1113,7 +1197,7 @@ public struct InlinePlotCardView: View {
         }
 
         // Auto-detect f(x) - g(x) zero crossings when overlay is active
-        if overlayFunction != nil, primaryRaw.count == overlayRaw.count, primaryRaw.count >= 2 {
+        if hasOverlay, primaryRaw.count == overlayRaw.count, primaryRaw.count >= 2 {
             var intersectionXs: [Double] = []
             let asymptoteGuard = ySpan * 0.9
 
@@ -1277,20 +1361,38 @@ public struct InlinePlotCardView: View {
         snappedFeature = nil
         lastSnappedFeatureID = nil
 
-        var best = allFinitePoints[0]
-        var bestDist = abs(best.x - targetX)
-        for pt in allFinitePoints {
-            let d = abs(pt.x - targetX)
-            if d < bestDist {
-                best = pt
-                bestDist = d
-            }
+        guard let best = Self.nearestPoint(in: allFinitePoints, to: targetX) else {
+            return
         }
         if !silent, lastCrosshairIndex != best.id {
             lastCrosshairIndex = best.id
             haptics.scrubTick()
         }
         selectedPoint = best
+    }
+
+    /// O(log N) binary search over `allFinitePoints` (monotonically ordered by ascending `x`).
+    private static func nearestPoint(in sortedPoints: [PlotPoint], to targetX: Double) -> PlotPoint? {
+        guard !sortedPoints.isEmpty else { return nil }
+        if sortedPoints.count == 1 { return sortedPoints[0] }
+
+        var lo = 0
+        var hi = sortedPoints.count - 1
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if sortedPoints[mid].x < targetX {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+
+        if lo == 0 {
+            return sortedPoints[0]
+        }
+        let prev = sortedPoints[lo - 1]
+        let curr = sortedPoints[lo]
+        return abs(prev.x - targetX) <= abs(curr.x - targetX) ? prev : curr
     }
 
     private static func formatCompact(_ value: Double) -> String {

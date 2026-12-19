@@ -56,6 +56,11 @@ public enum ScalkSyntaxHighlighter: Sendable {
         "deriv", "integrate", "newton", "root", "sym-deriv", "sym-integrate", "simplify", "expand", "taylor",
         "fft", "ifft", "ode-table", "date-diff", "today",
         "element", "molar-mass", "formula-counts",
+        "subtotal", "table", "pct-change", "pct-diff",
+        "e12", "e24", "e96", "r-pair", "colebrook",
+        "dew-point", "wet-bulb", "air-enthalpy",
+        "u8", "i8", "u16", "i16", "u32", "i32", "u64", "i64",
+        "bswap", "popcnt", "clz", "xor", "par", "||",
         "ans", "pi", "tau", "e", "phi", "i", "inf",
     ]
 
@@ -70,11 +75,14 @@ public enum ScalkSyntaxHighlighter: Sendable {
         "K", "degC", "degF", "degR", "C", "F",
         "Hz", "kHz", "MHz", "GHz", "rad", "deg",
         "V", "mV", "kV", "A", "mA", "uA", "Ohm", "kOhm", "MOhm", "F", "uF", "nF", "pF", "H", "mH", "uH",
-        "L", "mL", "gal", "qt", "pt", "floz", "bbl", "mol", "mmol", "acre", "ha",
+        "L", "mL", "gal", "qt", "pt", "floz", "bbl", "mol", "mmol", "acre", "ha", "cup",
+        "USD", "EUR", "GBP", "JPY", "CAD", "CHF", "AUD", "NZD", "CNY", "HKD",
+        "SGD", "SEK", "NOK", "DKK", "MXN", "BRL", "INR", "KRW", "PLN", "CZK",
+        "ZAR", "TRY", "ILS", "AED", "SAR", "THB", "TWD", "PHP", "IDR", "MYR",
     ]
 
     private static let operators: Set<Character> = [
-        "+", "-", "*", "/", "^", "=", "<", ">", "!", "×", "÷", "−", "∠",
+        "+", "-", "*", "/", "^", "=", "<", ">", "!", "×", "÷", "−", "∠", "±", "%", "&", "|", "~",
     ]
 
     /// Produces a syntax-highlighted `AttributedString` matching the active `ScalkPalette`,
@@ -126,6 +134,41 @@ public enum ScalkSyntaxHighlighter: Sendable {
         }
 
         return computed
+    }
+
+    /// Highlights the ENTIRE live input `text` in a single pass (preserving continuous
+    /// rainbow-parenthesis nesting depth across the caret) and slices the resulting
+    /// `AttributedString` cleanly at `cursorOffset` without polluting the tape row cache.
+    public static func highlightSplitAtCursor(
+        _ text: String,
+        cursorOffset: Int,
+        palette: ScalkPalette,
+        fontChoice: ScalkFontChoice,
+        fontSize: CGFloat
+    ) -> (prefix: AttributedString, suffix: AttributedString) {
+        guard !text.isEmpty else { return (AttributedString(), AttributedString()) }
+
+        let full = computeHighlight(
+            text,
+            palette: palette,
+            fontChoice: fontChoice,
+            fontSize: fontSize,
+            isCommentLine: false
+        )
+
+        let totalChars = full.characters.count
+        let clamped = min(max(cursorOffset, 0), totalChars)
+        if clamped == 0 {
+            return (AttributedString(), full)
+        }
+        if clamped >= totalChars {
+            return (full, AttributedString())
+        }
+
+        let splitIndex = full.characters.index(full.characters.startIndex, offsetBy: clamped)
+        let prefix = AttributedString(full[..<splitIndex])
+        let suffix = AttributedString(full[splitIndex...])
+        return (prefix, suffix)
     }
 
     private static func computeHighlight(
@@ -180,6 +223,16 @@ public enum ScalkSyntaxHighlighter: Sendable {
                 seg.foregroundColor = palette.fgPrimary
                 seg.font = baseFont
                 result.append(seg)
+                continue
+            }
+
+            // Feet/inch unit suffixes immediately following a digit (e.g. `3' 7 3/8"`)
+            if (ch == "'" || ch == "\"") && idx > 0 && chars[idx - 1].isNumber {
+                var seg = AttributedString(String(ch))
+                seg.foregroundColor = palette.tokUnit
+                seg.font = boldFont
+                result.append(seg)
+                idx += 1
                 continue
             }
 
@@ -262,8 +315,35 @@ public enum ScalkSyntaxHighlighter: Sendable {
                 continue
             }
 
+            // Two-character operators (`||`, `<<`, `>>`, `+-`, `->`)
+            if idx + 1 < count {
+                let nextCh = chars[idx + 1]
+                if (ch == "|" && nextCh == "|")
+                    || (ch == "<" && nextCh == "<")
+                    || (ch == ">" && nextCh == ">")
+                    || (ch == "+" && nextCh == "-")
+                    || (ch == "-" && nextCh == ">") {
+                    var seg = AttributedString(String([ch, nextCh]))
+                    seg.foregroundColor = palette.tokBuiltin
+                    seg.font = boldFont
+                    result.append(seg)
+                    idx += 2
+                    continue
+                }
+            }
+
             // Single-character operators
-            if operators.contains(ch) && (idx + 1 >= count || chars[idx + 1].isWhitespace || chars[idx + 1] == "(" || chars[idx + 1].isNumber) {
+            if operators.contains(ch) && (
+                ch == "%" || ch == "~" || ch == "±" ||
+                idx + 1 >= count ||
+                chars[idx + 1].isWhitespace ||
+                chars[idx + 1] == "(" ||
+                chars[idx + 1] == "[" ||
+                chars[idx + 1] == ")" ||
+                chars[idx + 1] == "]" ||
+                chars[idx + 1] == "," ||
+                chars[idx + 1].isNumber
+            ) {
                 var seg = AttributedString(String(ch))
                 seg.foregroundColor = palette.tokBuiltin
                 seg.font = boldFont
@@ -367,6 +447,10 @@ public enum ScalkSyntaxHighlighter: Sendable {
                 continue
             }
             if ch == "\"" {
+                if !inString && idx > 0 && chars[idx - 1].isNumber {
+                    idx += 1
+                    continue
+                }
                 inString.toggle()
                 idx += 1
                 continue

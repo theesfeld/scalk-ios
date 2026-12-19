@@ -3,6 +3,35 @@
 All notable changes to `scalk-ios` are documented here.
 Format: [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/) · [SemVer 2.0.0](https://semver.org/).
 
+## [1.2.0] - 2026-12-18
+
+### Added
+- **Rust Math Core v4.0**:
+  - Process-cached immutable prelude (`OnceLock` + `Arc<Closure>`) for O(1) engine startup and opt-in `scalk_analyze_fn_opts_json` cutting plot compute by 60–75%.
+  - Natural percentage & relative tolerance arithmetic (`200 + 15%`, `200 - 20%`, `15% of 80`, `4.7kOhm ± 5%`, `pct-change`, `pct-diff`).
+  - Simultaneous systems of equations `solve([eq1, eq2], [x, y])` (exact rational linear + bounded damped multi-D Newton-Raphson nonlinear).
+  - Programmer bitwise infix operators (`<<`, `>>`, `&`, `|`, `~`, `xor`), fixed-width casts (`u8..u64`, `i8..i64`, `bswap`, `popcnt`, `clz`), and expandable 8/16/32/64-bit **Interactive Bit-Grid Card** with Signed/Unsigned/Hex insert.
+  - Mixed-number fractions & imperial feet-inches construction math (`3' 7 3/8" + 1' 11 1/2"` → `5' 6 7/8"`, nearest-`1/16"` tape-measure snap chip).
+  - First-class infix parallel operator `||` (`10k || 10k`), standard resistor snapping (`e12`/`e24`/`e96`/`r-pair`), `colebrook`, and HVAC psychrometrics (`dew-point`, `wet-bulb`, `air-enthalpy`).
+  - Parametric sweep `table(f, start, end, step)` & interactive financial schedules `amort(principal, rate, months [, extra])` and `invest(...)` rendered as scrollable **Function Table Cards** with headline summary pills, payoff/growth charts, and CSV export.
+  - Offline-first 30-currency ISO unit dimension (`USD`, `EUR`, `GBP`, `JPY`, …) + strictly opt-in zero-tracking ECB FX refresh (`CurrencyFXService` + `scalk_set_fx_rates_json` / `scalk_reset_fx_rates`).
+  - Buffer-aware `; --- Title` section dividers and live block `subtotal` (long-press `+` with `Σ` glyph, auto-committing pending input).
+- **Flagship Visual Chrome & Tactile Craft**:
+  - **Pure-Black OLED Mode** (`#000000` canvas on any dark theme) and **Liquid Glass Optical Finish** (`Clear` / `Frosted` / `Matte`) + dark-mode specular top rim.
+  - **Synthesized Tactile Key Click Sounds** (`Off` / `Glass` / `Mechanical` via procedural `<12ms` `AVAudioEngine`, honoring Silent Switch).
+  - **9 Theme-Matched Alternate App Icons** (Light/Dark/Tinted) with optional `"Match App Icon to Theme"` auto-sync.
+  - **Presentation-Only Thousands Grouping** (`Off` / `Comma` / `Thin Space`) across tape, widgets, Dynamic Island, and Action Extension.
+  - **Kinetic Tape Print-In** + gliding `matchedGeometryEffect` 2pt focal bar, **Live Syntax-Highlighted Scratchpad** with line-aligned `; =>` margin, and **Typeset Math Inspector** (stacked fractions/radicals/matrices + Copy LaTeX + PNG/PDF export).
+  - **iPadOS Pointer Magnetism** (`.hoverEffect`) + Magic Keyboard keycap press echo, bespoke iPhone Landscape floating Liquid Glass deck, **StandBy Giant Editorial Readout** + unit-badged Live Activity, and `Intel One Mono` + Liquid Glass parity in Widgets & Action Extension.
+- **Everyday Workflow Superpowers**:
+  - **Global Personal Library** (`My Library` in `fx`) auto-loaded across all notebooks, Widgets, Siri, and Action Extension.
+  - **Live "What-If" Parameter Sliders Dashboard**, **Scenario Snapshots & Side-by-Side Diff** ("Option A vs B"), **Pinned Notebooks**, and pure-CoreImage **QR / `scalk://import` template sharing**.
+  - **50-Step Per-Notebook Undo/Redo** (Shake-to-Undo, `⌘Z`/`⇧⌘Z`, `λ` menu, coalesced scrubs), **Themed Visual Tape Receipt Card** (PNG/PDF, This Section/Full Tape, Theme/Light Paper), 1-hold quick-run menus on `cv` & `fx`, **Interactive Home Screen Quick-Transform Widget** (`+15%`, `+18%`, `÷2`, `°F→°C`, `USD→EUR`), and **Control Center `Copy Last Answer` / `Quick Calculate`** + full Siri/Shortcuts registration.
+
+### Fixed
+- Eliminated `ScalkBridge` unsynchronized `JSONDecoder` concurrency race, main-thread cold-start `bird` XPC stall, per-keystroke root SwiftUI re-render cascade, per-row `body` Levenshtein/plot parsing, and Action Extension per-keystroke engine recreation.
+- Rewrote `HelpReferenceSheet`, updated `PRIVACY.md` & `AboutSheet`, fixed Light-mode WCAG AA error contrast, VoiceOver labels, Dynamic Type sizing, and gesture isolation.
+
 ## [1.1.1] - 2026-12-18
 
 ### Fixed

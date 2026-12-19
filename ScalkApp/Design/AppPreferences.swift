@@ -197,6 +197,16 @@ public final class AppPreferences {
         static let customKeyMacros = "scalk.pref.customKeyMacros"
         static let customTemplates = "scalk.pref.customTemplates"
         static let recentUnitPairs = "scalk.pref.recentUnitPairs"
+        static let thousandsSeparator = "scalk.pref.thousandsSeparator"
+        static let keySoundMode = "scalk.pref.keySoundMode"
+        static let appIcon = "scalk.pref.appIcon"
+        static let matchIconToTheme = "scalk.pref.matchIconToTheme"
+        static let liveFXEnabled = "scalk.pref.liveFXEnabled"
+        static let fxRatesJSON = "scalk.pref.fxRatesJSON"
+        static let fxRatesUpdatedAt = "scalk.pref.fxRatesUpdatedAt"
+        static let pureBlackOLED = "scalk.pref.pureBlackOLED"
+        static let glassFinish = "scalk.pref.glassFinish"
+        static let personalLibraryText = "scalk.pref.personalLibraryText"
     }
 
     @ObservationIgnored private let defaults: UserDefaults
@@ -305,6 +315,62 @@ public final class AppPreferences {
     /// Persisted most-recently-used unit conversion pairs (most recent first, capped at 8).
     public var recentUnitPairs: [ScalkUnitPair] {
         didSet { persistJSON(recentUnitPairs, forKey: Keys.recentUnitPairs) }
+    }
+
+    /// Display-only thousands grouping style (`.off`, `.comma`, `.thinSpace`).
+    public var thousandsSeparator: ScalkThousandsSeparator {
+        didSet { persist(thousandsSeparator.rawValue, forKey: Keys.thousandsSeparator) }
+    }
+
+    /// Procedural key-click acoustic profile (`.off`, `.glass`, `.mechanical`).
+    public var keySoundMode: ScalkKeySoundMode {
+        didSet { persist(keySoundMode.rawValue, forKey: Keys.keySoundMode) }
+    }
+
+    /// Selected Home Screen app icon preset.
+    public var appIcon: ScalkAppIconID {
+        didSet { persist(appIcon.rawValue, forKey: Keys.appIcon) }
+    }
+
+    /// Automatically sync the Home Screen icon whenever the active theme changes.
+    public var matchIconToTheme: Bool {
+        didSet { persist(matchIconToTheme, forKey: Keys.matchIconToTheme) }
+    }
+
+    /// Strictly opt-in live ECB currency FX refresh (default `false` for zero unrequested network calls).
+    public var liveFXEnabled: Bool {
+        didSet { persist(liveFXEnabled, forKey: Keys.liveFXEnabled) }
+    }
+
+    /// Cached JSON dictionary of currency rates relative to `USD = 1.0`.
+    public var fxRatesJSON: String {
+        didSet { persist(fxRatesJSON, forKey: Keys.fxRatesJSON) }
+    }
+
+    /// Timestamp of the most recent successful live FX refresh, or `nil` when using bundled offline rates.
+    public var fxRatesUpdatedAt: Date? {
+        didSet { persistOptional(fxRatesUpdatedAt, forKey: Keys.fxRatesUpdatedAt) }
+    }
+
+    /// True-black OLED canvas override (`#000000`) for dark themes (preserving syntax colors & Liquid Glass).
+    public var pureBlackOLED: Bool {
+        didSet { persist(pureBlackOLED, forKey: Keys.pureBlackOLED) }
+    }
+
+    /// Optical Liquid Glass material finish (`.clear`, `.frosted`, `.matte`).
+    public var glassFinish: ScalkGlassFinish {
+        didSet { persist(glassFinish.rawValue, forKey: Keys.glassFinish) }
+    }
+
+    /// User's global personal library (persistent constants, custom units, helper functions),
+    /// synced into `ScalkPersonalLibraryStore` for Widgets, Siri, and the Action Extension.
+    public var personalLibraryText: String {
+        didSet {
+            persist(personalLibraryText, forKey: Keys.personalLibraryText)
+            if !isBootstrapping {
+                ScalkPersonalLibraryStore.save(personalLibraryText)
+            }
+        }
     }
 
     /// Most recently persisted Widget & Dynamic Island state (ignored by SwiftUI observation to prevent double re-renders).
@@ -447,6 +513,63 @@ public final class AppPreferences {
             self.recentUnitPairs = Self.defaultRecentUnitPairs
         }
 
+        if let rawSep = resolvedDefaults.string(forKey: Keys.thousandsSeparator),
+           let parsedSep = ScalkThousandsSeparator(rawValue: rawSep) {
+            self.thousandsSeparator = parsedSep
+        } else {
+            self.thousandsSeparator = .off
+        }
+
+        if let rawSound = resolvedDefaults.string(forKey: Keys.keySoundMode),
+           let parsedSound = ScalkKeySoundMode(rawValue: rawSound) {
+            self.keySoundMode = parsedSound
+        } else {
+            self.keySoundMode = .off
+        }
+
+        if let rawIcon = resolvedDefaults.string(forKey: Keys.appIcon),
+           let parsedIcon = ScalkAppIconID(rawValue: rawIcon) {
+            self.appIcon = parsedIcon
+        } else {
+            self.appIcon = .defaultIcon
+        }
+
+        if resolvedDefaults.object(forKey: Keys.matchIconToTheme) != nil {
+            self.matchIconToTheme = resolvedDefaults.bool(forKey: Keys.matchIconToTheme)
+        } else {
+            self.matchIconToTheme = false
+        }
+
+        if resolvedDefaults.object(forKey: Keys.liveFXEnabled) != nil {
+            self.liveFXEnabled = resolvedDefaults.bool(forKey: Keys.liveFXEnabled)
+        } else {
+            self.liveFXEnabled = false
+        }
+
+        self.fxRatesJSON = resolvedDefaults.string(forKey: Keys.fxRatesJSON) ?? ""
+        self.fxRatesUpdatedAt = resolvedDefaults.object(forKey: Keys.fxRatesUpdatedAt) as? Date
+
+        if resolvedDefaults.object(forKey: Keys.pureBlackOLED) != nil {
+            self.pureBlackOLED = resolvedDefaults.bool(forKey: Keys.pureBlackOLED)
+        } else {
+            self.pureBlackOLED = false
+        }
+
+        if let rawFinish = resolvedDefaults.string(forKey: Keys.glassFinish),
+           let parsedFinish = ScalkGlassFinish(rawValue: rawFinish) {
+            self.glassFinish = parsedFinish
+        } else {
+            self.glassFinish = .frosted
+        }
+
+        if let storedLibrary = resolvedDefaults.string(forKey: Keys.personalLibraryText) {
+            self.personalLibraryText = storedLibrary
+        } else if defaults == nil {
+            self.personalLibraryText = ScalkPersonalLibraryStore.load()
+        } else {
+            self.personalLibraryText = ""
+        }
+
         self.sharedState = AppGroupSharedState.load(from: resolvedDefaults)
         self.isBootstrapping = false
     }
@@ -483,7 +606,8 @@ public final class AppPreferences {
             colorScheme: colorScheme,
             contrast: contrast,
             outputAccent: outputAccent,
-            customOutputHex: customOutputHex.isEmpty ? nil : customOutputHex
+            customOutputHex: customOutputHex.isEmpty ? nil : customOutputHex,
+            pureBlackOLED: pureBlackOLED
         )
     }
 
@@ -620,6 +744,10 @@ public final class AppPreferences {
         customOutputHex = ""
         fontChoice = .intelOneMono
         fontSize = Self.defaultFontSize
+        appIcon = .defaultIcon
+        matchIconToTheme = false
+        pureBlackOLED = false
+        glassFinish = .frosted
     }
 
     public func resetAllToDefaults() {
@@ -628,7 +756,9 @@ public final class AppPreferences {
         angleDeg = false
         displayDigits = Self.defaultDisplayDigits
         formatMode = 0
+        thousandsSeparator = .off
         hapticsEnabled = true
+        keySoundMode = .off
         pinDynamicIsland = false
         dynamicIslandMode = .auto
         showDecimalPreview = true
@@ -636,6 +766,9 @@ public final class AppPreferences {
         showOctalPreview = false
         showBinaryPreview = false
         showGhostPreview = true
+        liveFXEnabled = false
+        fxRatesJSON = ""
+        fxRatesUpdatedAt = nil
         customKeyMacros = [:]
         recentUnitPairs = Self.defaultRecentUnitPairs
     }
@@ -643,6 +776,15 @@ public final class AppPreferences {
     private func persist(_ value: Any, forKey key: String) {
         guard !isBootstrapping else { return }
         defaults.set(value, forKey: key)
+    }
+
+    private func persistOptional(_ value: Any?, forKey key: String) {
+        guard !isBootstrapping else { return }
+        if let value {
+            defaults.set(value, forKey: key)
+        } else {
+            defaults.removeObject(forKey: key)
+        }
     }
 
     private func persistJSON<T: Encodable>(_ value: T, forKey key: String) {

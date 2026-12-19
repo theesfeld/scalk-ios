@@ -58,24 +58,56 @@ private struct HeadlessEvalOutcome: Sendable {
     let error: String?
 }
 
-/// Pure-value, Swift 6 concurrency-safe in-process bridge over `ScalkCore` C FFI.
-/// Compiled into both `ScalkApp` and `ScalkWidgets` with zero shared mutable state.
-private enum ScalkHeadlessCore: Sendable {
-    static func evaluate(expression: String, exactMode: Bool) -> HeadlessEvalOutcome {
-        guard let engine = scalk_engine_new() else {
-            return HeadlessEvalOutcome(
-                ok: false,
-                primary: "",
-                secondaryPreview: nil,
-                exact: exactMode,
-                error: "Unable to initialize the scalk math engine."
-            )
-        }
-        defer { scalk_engine_free(engine) }
+/// Lock-guarded persistent `ScalkEngine` wrapper shared across headless Siri, Shortcuts,
+/// and Control Center invocations (reuses one engine via `scalk_engine_reset()`).
+private final class HeadlessEngineBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var engine: OpaquePointer?
 
-        scalk_engine_configure(engine, exactMode, false, 12, 0, true)
+    init() {
+        self.engine = scalk_engine_new()
+    }
+
+    deinit {
+        if let engine {
+            scalk_engine_free(engine)
+        }
+    }
+
+    func evalJSON(expression: String, exactMode: Bool, angleDeg: Bool = false) -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
+
+        if engine == nil {
+            engine = scalk_engine_new()
+        }
+        guard let engine else { return nil }
+
+        scalk_engine_reset(engine)
+        scalk_engine_configure(engine, exactMode, angleDeg, 12, 0, true)
+
+        let personalLibrary = ScalkPersonalLibraryStore.load()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !personalLibrary.isEmpty,
+           let libPtr = personalLibrary.withCString({ scalk_eval_buffer_json(engine, $0) }) {
+            scalk_string_free(libPtr)
+        }
 
         guard let rawPtr = expression.withCString({ scalk_eval_json(engine, $0) }) else {
+            return nil
+        }
+        defer { scalk_string_free(rawPtr) }
+        return Data(bytes: rawPtr, count: strlen(rawPtr))
+    }
+}
+
+/// Swift 6 concurrency-safe in-process bridge over `ScalkCore` C FFI.
+/// Compiled into both `ScalkApp` and `ScalkWidgets`, reusing a single lock-guarded `ScalkEngine`.
+private enum ScalkHeadlessCore: Sendable {
+    private static let sharedEngine = HeadlessEngineBox()
+
+    static func evaluate(expression: String, exactMode: Bool, angleDeg: Bool = false) -> HeadlessEvalOutcome {
+        guard let data = sharedEngine.evalJSON(expression: expression, exactMode: exactMode, angleDeg: angleDeg) else {
             return HeadlessEvalOutcome(
                 ok: false,
                 primary: "",
@@ -85,14 +117,7 @@ private enum ScalkHeadlessCore: Sendable {
             )
         }
 
-        let jsonString: String = {
-            defer { scalk_string_free(rawPtr) }
-            return String(cString: rawPtr)
-        }()
-
-        guard let data = jsonString.data(using: .utf8),
-              let decoded = try? JSONDecoder().decode(HeadlessEvalWireJSON.self, from: data)
-        else {
+        guard let decoded = try? JSONDecoder().decode(HeadlessEvalWireJSON.self, from: data) else {
             return HeadlessEvalOutcome(
                 ok: false,
                 primary: "",
@@ -141,7 +166,10 @@ private enum ScalkHeadlessCore: Sendable {
             isDark: previous.isDark,
             exactMode: previous.exactMode,
             isError: false,
-            updatedAt: Date()
+            updatedAt: Date(),
+            thousandsSeparator: previous.thousandsSeparator,
+            angleDeg: previous.angleDeg,
+            unitTokHex: previous.unitTokHex
         )
         updated.saveToAppGroup()
         WidgetCenter.shared.reloadTimelines(ofKind: ScalkAppConstants.widgetKindQuick)
@@ -196,6 +224,22 @@ public struct OpenScalkIntent: AppIntent {
     }
 }
 
+/// AppIntent opening `scalk://open` directly from the Control Center / Lock Screen "Quick Calculate" control.
+public struct QuickCalculateScalkIntent: AppIntent {
+    public static let title: LocalizedStringResource = "Quick Calculate"
+    public static let description = IntentDescription(
+        "Open scalk directly to the scratchpad via scalk://open for a quick calculation."
+    )
+    public static let supportedModes: IntentModes = .foreground
+    public static let authenticationPolicy: IntentAuthenticationPolicy = .requiresAuthentication
+
+    public init() {}
+
+    public func perform() async throws -> some IntentResult & OpensIntent {
+        .result(opensIntent: OpenURLIntent(ScalkAppConstants.openURL))
+    }
+}
+
 // MARK: - Headless Siri, Spotlight & Shortcuts Math Intents
 
 /// Evaluates any scalk prefix/infix/symbolic/unit expression directly in-process via `ScalkCore` C FFI
@@ -232,7 +276,11 @@ public struct EvaluateScalkIntent: AppIntent {
         }
 
         let previous = ScalkWidgetSnapshot.loadFromAppGroup()
-        let outcome = ScalkHeadlessCore.evaluate(expression: trimmed, exactMode: previous.exactMode)
+        let outcome = ScalkHeadlessCore.evaluate(
+            expression: trimmed,
+            exactMode: previous.exactMode,
+            angleDeg: previous.angleDeg
+        )
 
         guard outcome.ok else {
             throw ScalkIntentError.evaluationFailed(outcome.error ?? "Evaluation failed.")
@@ -308,7 +356,11 @@ public struct ConvertUnitsIntent: AppIntent {
         let expr = "cv \(scalarToken) \(fromToken) \(toToken)"
 
         let previous = ScalkWidgetSnapshot.loadFromAppGroup()
-        let outcome = ScalkHeadlessCore.evaluate(expression: expr, exactMode: previous.exactMode)
+        let outcome = ScalkHeadlessCore.evaluate(
+            expression: expr,
+            exactMode: previous.exactMode,
+            angleDeg: previous.angleDeg
+        )
 
         guard outcome.ok else {
             throw ScalkIntentError.evaluationFailed(outcome.error ?? "Unit conversion failed.")
@@ -335,6 +387,134 @@ public struct ConvertUnitsIntent: AppIntent {
 }
 
 // MARK: - Interactive Widget & Dynamic Island Intents
+
+/// Applies a 1-tap quick transform (`+15%`, `+18%`, `/2`, `degF->degC`, `USD->EUR`, `in->mm`)
+/// to the latest shared widget result via `ScalkHeadlessCore`, saves the updated snapshot,
+/// reloads `ScalkQuickWidget`, and copies the new answer to the clipboard.
+public struct QuickTransformResultIntent: AppIntent {
+    public static let title: LocalizedStringResource = "Quick Transform scalk Result"
+    public static let description = IntentDescription(
+        "Apply a quick percentage, division, or unit transform to the latest scalk widget result and copy the new answer."
+    )
+    public static let supportedModes: IntentModes = .background
+
+    @Parameter(title: "Transform")
+    public var transform: String
+
+    public init() {
+        self.transform = "+15%"
+    }
+
+    public init(transform: String) {
+        self.transform = transform
+    }
+
+    public static func buildExpression(
+        primaryResult: String,
+        transform: String
+    ) -> (evalExpr: String, displayExpr: String)? {
+        let trimmedPrimary = primaryResult.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedPrimary.isEmpty,
+              !trimmedPrimary.hasPrefix("#<"),
+              !trimmedPrimary.hasPrefix("[")
+        else {
+            return nil
+        }
+
+        let normalizedPrimary = trimmedPrimary
+            .replacingOccurrences(of: "°F", with: "degF")
+            .replacingOccurrences(of: "°C", with: "degC")
+            .replacingOccurrences(of: "−", with: "-")
+            .replacingOccurrences(of: "Ω", with: "Ohm")
+            .replacingOccurrences(of: "μ", with: "u")
+
+        let split = ScalkCompactResultFormatter.splitUnitSuffix(from: normalizedPrimary)
+        let rawValue = split.value
+            .replacingOccurrences(of: ",", with: "")
+            .replacingOccurrences(of: "\u{2009}", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawValue.isEmpty else { return nil }
+
+        let unitPart = split.unit?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let kind = transform.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        switch kind {
+        case "+15%", "+18%":
+            let pct = String(kind.dropFirst())
+            if let unitPart, !unitPart.isEmpty {
+                let unitToken = ScalkHeadlessCore.formatUnitToken(unitPart)
+                return ("(u (\(rawValue)) \(unitToken)) + \(pct)", "\(trimmedPrimary) + \(pct)")
+            }
+            return ("(\(rawValue)) + \(pct)", "\(rawValue) + \(pct)")
+
+        case "/2", "÷2":
+            if let unitPart, !unitPart.isEmpty {
+                let unitToken = ScalkHeadlessCore.formatUnitToken(unitPart)
+                return ("(u (\(rawValue)) \(unitToken)) / 2", "\(trimmedPrimary) / 2")
+            }
+            return ("(\(rawValue)) / 2", "\(rawValue) / 2")
+
+        case "degF->degC":
+            return ("cv (\(rawValue)) degF degC", "\(rawValue) °F -> °C")
+
+        case "USD->EUR":
+            return ("cv (\(rawValue)) USD EUR", "\(rawValue) USD -> EUR")
+
+        case "in->mm":
+            return ("cv (\(rawValue)) in mm", "\(rawValue) in -> mm")
+
+        default:
+            let arrowParts = kind.components(separatedBy: "->")
+            if arrowParts.count == 2 {
+                let fromU = arrowParts[0].trimmingCharacters(in: .whitespacesAndNewlines)
+                let toU = arrowParts[1].trimmingCharacters(in: .whitespacesAndNewlines)
+                if !fromU.isEmpty, !toU.isEmpty {
+                    let fromTok = ScalkHeadlessCore.formatUnitToken(fromU)
+                    let toTok = ScalkHeadlessCore.formatUnitToken(toU)
+                    return ("cv (\(rawValue)) \(fromTok) \(toTok)", "\(rawValue) \(fromU) -> \(toU)")
+                }
+            }
+            return nil
+        }
+    }
+
+    public func perform() async throws -> some IntentResult {
+        let previous = ScalkWidgetSnapshot.loadFromAppGroup()
+        guard !previous.isError,
+              let built = Self.buildExpression(
+                primaryResult: previous.primaryResult,
+                transform: transform
+              )
+        else {
+            return .result()
+        }
+
+        let outcome = ScalkHeadlessCore.evaluate(
+            expression: built.evalExpr,
+            exactMode: previous.exactMode,
+            angleDeg: previous.angleDeg
+        )
+
+        guard outcome.ok, !outcome.primary.isEmpty else {
+            return .result()
+        }
+
+        ScalkHeadlessCore.persistSnapshot(
+            expression: built.displayExpr,
+            outcome: outcome,
+            previous: previous
+        )
+
+        #if canImport(UIKit)
+        let copied = outcome.primary
+        await MainActor.run {
+            UIPasteboard.general.string = copied
+        }
+        #endif
+
+        return .result()
+    }
+}
 
 /// Copies either the displayed primary answer (`"primary"`) or the smart clean decimal / bare
 /// numeric payload (`"alternate"`) directly from the active Dynamic Island state (respecting

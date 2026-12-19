@@ -5,7 +5,7 @@
 //! vectors/matrices, lists, closures with docstrings, and rich dual-preview formatters.
 
 use std::cmp::Ordering;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::engine::big::{Complex, Float, Integer, Rational};
 use crate::engine::big::ops::Pow;
@@ -97,6 +97,14 @@ pub struct MatrixVal {
 }
 
 #[derive(Debug, Clone)]
+pub struct TableVal {
+    pub headers: Vec<String>,
+    pub rows: Vec<Vec<Val>>,
+    pub summary: Option<String>,
+    pub fixed_decimals: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
 pub struct Closure {
     pub name: Option<String>,
     pub params: Vec<String>,
@@ -123,8 +131,9 @@ pub enum Val {
     List(Vec<Val>),
     Vec(Vec<Val>),
     Matrix(MatrixVal),
+    Table(TableVal),
     Builtin(&'static str),
-    Closure(Rc<Closure>),
+    Closure(Arc<Closure>),
 }
 
 /// Dual-preview formatted strings for the GUI Echo Bar and interactive CLI.
@@ -212,6 +221,7 @@ impl Val {
             Self::List(_) => "list",
             Self::Vec(_) => "vector",
             Self::Matrix(_) => "matrix",
+            Self::Table(_) => "table",
             Self::Builtin(_) | Self::Closure(_) => "function",
         }
     }
@@ -372,6 +382,13 @@ impl Val {
                     && a.cols == b.cols
                     && a.data.iter().zip(b.data.iter()).all(|(x, y)| x.structural_eq(y))
             }
+            (Self::Table(a), Self::Table(b)) => {
+                a.headers == b.headers
+                    && a.rows.len() == b.rows.len()
+                    && a.rows.iter().zip(b.rows.iter()).all(|(ra, rb)| {
+                        ra.len() == rb.len() && ra.iter().zip(rb.iter()).all(|(x, y)| x.structural_eq(y))
+                    })
+            }
             (Self::Date(a), Self::Date(b)) => a == b,
             (Self::Qty(a), Self::Qty(b)) => {
                 let tag_eq = a.tag == b.tag
@@ -418,6 +435,7 @@ impl Val {
             Self::List(items) => format_seq(items, "(", ")", opts),
             Self::Vec(items) => format_seq(items, "[", "]", opts),
             Self::Matrix(m) => format_matrix(m, opts),
+            Self::Table(t) => format_table(t, opts),
         }
     }
 }
@@ -542,6 +560,26 @@ pub fn terminating_decimal_places(den: &Integer, max_dp: usize) -> Option<usize>
     Some(c2.max(c5))
 }
 
+/// Format an improper exact rational (`|num| > den > 1`) with small denominator (`<= 10_000`)
+/// as a clean mixed fraction (`5/2` -> `"2 1/2"`, `-7/3` -> `"-2 1/3"`).
+fn format_mixed_fraction(r: &Rational) -> Option<String> {
+    let den = r.denom();
+    if *den <= 1 || *den > 10_000 {
+        return None;
+    }
+    let num = r.numer();
+    let abs_num = num.clone().abs();
+    if abs_num <= *den {
+        return None;
+    }
+    let (whole, rem): (Integer, Integer) = abs_num.div_rem_ref(den).into();
+    if rem == 0 {
+        return None;
+    }
+    let sign = if *num < 0 { "-" } else { "" };
+    Some(format!("{sign}{whole} {rem}/{den}"))
+}
+
 fn format_rat(r: &Rational, opts: FormatOpts) -> FormattedValue {
     let primary = format!("{}/{}", r.numer(), r.denom());
     let f = Float::with_val(opts.precision, r);
@@ -554,14 +592,15 @@ fn format_rat(r: &Rational, opts: FormatOpts) -> FormattedValue {
     } else {
         "~= "
     };
+    let mixed = format_mixed_fraction(r);
     FormattedValue {
         primary: primary.clone(),
         copy_ascii: primary.clone(),
         copy_scalar: primary,
         secondary: Some(format!("{prefix}{dec}")),
         secondary_copy: Some(dec),
-        tertiary: None,
-        tertiary_copy: None,
+        tertiary: mixed.clone(),
+        tertiary_copy: mixed,
         secondary_is_exact: exact_dec,
         echo_summary: None,
     }
@@ -1020,6 +1059,73 @@ fn format_duration_hms(q: &Quantity, opts: FormatOpts) -> Option<String> {
     Some(if neg { format!("-{joined}") } else { joined })
 }
 
+/// Format an imperial length quantity (`ft` / `in`) snapped to the nearest `1/16"` tape-measure
+/// readout (e.g. `535/96 ft` -> `"5' 6 7/8\""`, `66.875 in` -> `"5' 6 7/8\""`).
+fn format_imperial_tape_snap(q: &Quantity, opts: FormatOpts) -> Option<String> {
+    if q.dim != DimVec::LENGTH || !matches!(q.disp_ascii.as_str(), "ft" | "in") {
+        return None;
+    }
+    let meters = q.mag.to_float(opts.precision.min(64))?.to_f64();
+    if !meters.is_finite() {
+        return None;
+    }
+    let total_in = meters / 0.0254;
+    let abs_in = total_in.abs();
+    if !(1e-6..120_000.0).contains(&abs_in) {
+        return None;
+    }
+    let sixteenths = (abs_in * 16.0).round() as u64;
+    if sixteenths == 0 {
+        return None;
+    }
+    let feet = sixteenths / 192;
+    let rem16 = sixteenths % 192;
+    let whole_in = rem16 / 16;
+    let frac16 = rem16 % 16;
+
+    // Suppress redundant single-unit integer chips (`5 ft` -> `5'`, `7 in` -> `7"`)
+    if frac16 == 0 {
+        if q.disp_ascii == "ft" && whole_in == 0 && (abs_in / 12.0 - (feet as f64)).abs() < 1e-9 {
+            return None;
+        }
+        if q.disp_ascii == "in" && feet == 0 && (abs_in - (whole_in as f64)).abs() < 1e-9 {
+            return None;
+        }
+    }
+
+    let frac_str = if frac16 == 0 {
+        String::new()
+    } else {
+        let mut a = frac16;
+        let mut b = 16u64;
+        while b != 0 {
+            let t = a % b;
+            a = b;
+            b = t;
+        }
+        format!("{}/{}", frac16 / a, 16 / a)
+    };
+
+    let body = match (feet > 0, whole_in > 0, !frac_str.is_empty()) {
+        (true, true, true) => format!("{feet}' {whole_in} {frac_str}\""),
+        (true, true, false) => format!("{feet}' {whole_in}\""),
+        (true, false, true) => format!("{feet}' 0 {frac_str}\""),
+        (true, false, false) => format!("{feet}'"),
+        (false, true, true) => format!("{whole_in} {frac_str}\""),
+        (false, true, false) => format!("{whole_in}\""),
+        (false, false, true) => format!("{frac_str}\""),
+        (false, false, false) => return None,
+    };
+    let exact_16th = (abs_in * 16.0 - (sixteenths as f64)).abs() < 1e-6;
+    let sign = if total_in < 0.0 { "-" } else { "" };
+    if exact_16th {
+        Some(format!("{sign}{body}"))
+    } else {
+        let approx = if opts.pretty_units { "≈ " } else { "~= " };
+        Some(format!("{approx}{sign}{body}"))
+    }
+}
+
 fn format_qty(q: &Quantity, opts: FormatOpts) -> FormattedValue {
     let u_pretty = if q.disp_pretty.is_empty() {
         q.dim.format_si_base(true)
@@ -1059,6 +1165,8 @@ fn format_qty(q: &Quantity, opts: FormatOpts) -> FormattedValue {
     let u_shown = if opts.pretty_units { &u_pretty } else { &u_ascii };
     let primary = if u_shown.is_empty() || u_shown == "1" {
         inner.primary.clone()
+    } else if u_shown == "%" {
+        format!("{}{u_shown}", inner.primary)
     } else {
         format!("{} {u_shown}", inner.primary)
     };
@@ -1072,6 +1180,8 @@ fn format_qty(q: &Quantity, opts: FormatOpts) -> FormattedValue {
         if let (Some(sec), Some(sec_c)) = (inner.secondary, inner.secondary_copy) {
             if is_unc || u_shown.is_empty() || u_shown == "1" {
                 (Some(sec), Some(sec_c))
+            } else if u_shown == "%" {
+                (Some(format!("{sec}%")), Some(format!("{sec_c} pct")))
             } else {
                 (Some(format!("{sec} {u_shown}")), Some(format!("{sec_c} {u_ascii}")))
             }
@@ -1089,6 +1199,28 @@ fn format_qty(q: &Quantity, opts: FormatOpts) -> FormattedValue {
         } else {
             tertiary = Some(hms.clone());
             tertiary_copy = Some(hms);
+        }
+    } else if let Some(tape) = format_imperial_tape_snap(q, opts) {
+        let tape_copy = tape.trim_start_matches("≈ ").trim_start_matches("~= ").to_string();
+        if secondary.is_none() || matches!(disp_val, Val::Int(_)) {
+            secondary = Some(tape);
+            secondary_copy = Some(tape_copy);
+        } else {
+            tertiary = Some(tape);
+            tertiary_copy = Some(tape_copy);
+        }
+    } else if let (Some(t), Some(tc)) = (inner.tertiary, inner.tertiary_copy)
+        && matches!(disp_val, Val::Rat(_))
+    {
+        if u_shown.is_empty() || u_shown == "1" {
+            tertiary = Some(t);
+            tertiary_copy = Some(tc);
+        } else if u_shown == "%" {
+            tertiary = Some(format!("{t}%"));
+            tertiary_copy = Some(format!("{tc} pct"));
+        } else {
+            tertiary = Some(format!("{t} {u_shown}"));
+            tertiary_copy = Some(format!("{tc} {u_ascii}"));
         }
     }
     FormattedValue {
@@ -1419,6 +1551,71 @@ fn format_matrix(m: &MatrixVal, opts: FormatOpts) -> FormattedValue {
         tertiary_copy: None,
         secondary_is_exact: false,
         echo_summary: Some(format!("[{}×{} matrix]", m.rows, m.cols)),
+    }
+}
+
+fn format_table(t: &TableVal, opts: FormatOpts) -> FormattedValue {
+    let cell_opts = match t.fixed_decimals {
+        Some(dp) => FormatOpts {
+            mode: FormatMode::Fixed,
+            display_digits: dp,
+            ..opts
+        },
+        None => opts,
+    };
+    let ncols = t.headers.len();
+    let mut widths: Vec<usize> = t.headers.iter().map(|h| h.chars().count()).collect();
+    let mut grid: Vec<Vec<String>> = Vec::with_capacity(t.rows.len());
+    for row in &t.rows {
+        let mut cells = Vec::with_capacity(ncols);
+        for (c, v) in row.iter().enumerate() {
+            let s = v.format_full(cell_opts).primary;
+            if c < widths.len() {
+                widths[c] = widths[c].max(s.chars().count());
+            }
+            cells.push(s);
+        }
+        grid.push(cells);
+    }
+    let mut lines = Vec::with_capacity(t.rows.len() + 2);
+    let header_cells: Vec<String> = t
+        .headers
+        .iter()
+        .enumerate()
+        .map(|(c, h)| format!("{h:>width$}", width = widths[c]))
+        .collect();
+    lines.push(header_cells.join(" | "));
+    let sep_cells: Vec<String> = widths.iter().map(|&w| "-".repeat(w.max(1))).collect();
+    lines.push(sep_cells.join("-+-"));
+    for row in &grid {
+        let cells: Vec<String> = row
+            .iter()
+            .enumerate()
+            .map(|(c, s)| format!("{s:>width$}", width = widths.get(c).copied().unwrap_or(1)))
+            .collect();
+        lines.push(cells.join(" | "));
+    }
+    let primary = lines.join("\n");
+    let mut csv_lines = Vec::with_capacity(t.rows.len() + 1);
+    csv_lines.push(t.headers.join(","));
+    for row in &grid {
+        csv_lines.push(row.join(","));
+    }
+    let copy_csv = csv_lines.join("\n");
+    FormattedValue {
+        primary,
+        copy_ascii: copy_csv.clone(),
+        copy_scalar: copy_csv,
+        secondary: t.summary.clone(),
+        secondary_copy: t.summary.clone(),
+        tertiary: None,
+        tertiary_copy: None,
+        secondary_is_exact: false,
+        echo_summary: Some(
+            t.summary
+                .clone()
+                .unwrap_or_else(|| format!("[{}×{} table]", t.rows.len(), ncols)),
+        ),
     }
 }
 

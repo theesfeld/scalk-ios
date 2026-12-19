@@ -26,6 +26,8 @@ public struct UnitConverterSheet: View {
     @State private var copyFeedbackTask: Task<Void, Never>?
     @State private var swapRotationDegrees: Double = 0
     @State private var didInitializePrefill: Bool = false
+    @State private var isRefreshingFX: Bool = false
+    @State private var fxRefreshTask: Task<Void, Never>?
 
     @FocusState private var focusedField: FocusField?
 
@@ -57,6 +59,7 @@ public struct UnitConverterSheet: View {
     }
 
     private enum UnitCategory: String, CaseIterable, Identifiable, Sendable {
+        case currency = "Currency"
         case velocity = "Velocity"
         case flow = "Flow"
         case temperature = "Temp"
@@ -72,6 +75,7 @@ public struct UnitConverterSheet: View {
 
         var icon: String {
             switch self {
+            case .currency: "banknote"
             case .velocity: "wind"
             case .flow: "drop.degreesign"
             case .temperature: "thermometer.medium"
@@ -87,6 +91,39 @@ public struct UnitConverterSheet: View {
 
         var options: [UnitOption] {
             switch self {
+            case .currency:
+                return [
+                    UnitOption(code: "USD", label: "USD"),
+                    UnitOption(code: "EUR", label: "EUR"),
+                    UnitOption(code: "GBP", label: "GBP"),
+                    UnitOption(code: "JPY", label: "JPY"),
+                    UnitOption(code: "CAD", label: "CAD"),
+                    UnitOption(code: "CHF", label: "CHF"),
+                    UnitOption(code: "AUD", label: "AUD"),
+                    UnitOption(code: "NZD", label: "NZD"),
+                    UnitOption(code: "CNY", label: "CNY"),
+                    UnitOption(code: "HKD", label: "HKD"),
+                    UnitOption(code: "SGD", label: "SGD"),
+                    UnitOption(code: "SEK", label: "SEK"),
+                    UnitOption(code: "NOK", label: "NOK"),
+                    UnitOption(code: "DKK", label: "DKK"),
+                    UnitOption(code: "MXN", label: "MXN"),
+                    UnitOption(code: "BRL", label: "BRL"),
+                    UnitOption(code: "INR", label: "INR"),
+                    UnitOption(code: "KRW", label: "KRW"),
+                    UnitOption(code: "PLN", label: "PLN"),
+                    UnitOption(code: "CZK", label: "CZK"),
+                    UnitOption(code: "ZAR", label: "ZAR"),
+                    UnitOption(code: "TRY", label: "TRY"),
+                    UnitOption(code: "ILS", label: "ILS"),
+                    UnitOption(code: "AED", label: "AED"),
+                    UnitOption(code: "SAR", label: "SAR"),
+                    UnitOption(code: "THB", label: "THB"),
+                    UnitOption(code: "TWD", label: "TWD"),
+                    UnitOption(code: "PHP", label: "PHP"),
+                    UnitOption(code: "IDR", label: "IDR"),
+                    UnitOption(code: "MYR", label: "MYR"),
+                ]
             case .velocity:
                 return [
                     UnitOption(code: "fpm", label: "ft/min"),
@@ -228,6 +265,9 @@ public struct UnitConverterSheet: View {
                     livePreviewCard
                     valueInputSection
                     categoryStrip
+                    if selectedCategory == .currency {
+                        currencyFXStatusStrip
+                    }
                     if !preferences.recentUnitPairs.isEmpty {
                         recentPairsStrip
                     }
@@ -282,8 +322,14 @@ public struct UnitConverterSheet: View {
         .onChange(of: isPartialNumberEntry) { _, _ in
             refreshLivePreview()
         }
+        .onChange(of: preferences.fxRatesUpdatedAt) { _, _ in
+            if selectedCategory == .currency {
+                refreshLivePreview()
+            }
+        }
         .onDisappear {
             copyFeedbackTask?.cancel()
+            fxRefreshTask?.cancel()
         }
     }
 
@@ -345,11 +391,15 @@ public struct UnitConverterSheet: View {
             } else if let preview = livePreview, preview.ok {
                 HStack(alignment: .firstTextBaseline, spacing: 10) {
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(preview.primary)
+                        let formattedPrimary = ScalkNumberDisplayFormatter.format(
+                            preview.primary,
+                            style: preferences.thousandsSeparator
+                        )
+                        Text(formattedPrimary)
                             .scalkMonoFont(preferences.fontChoice, size: 26, weight: .bold, relativeTo: .title2)
                             .monospacedDigit()
                             .contentTransition(.numericText())
-                            .animation(.snappy(duration: 0.2), value: preview.primary)
+                            .animation(.snappy(duration: 0.2), value: formattedPrimary)
                             .foregroundStyle(palette.ok)
                             .minimumScaleFactor(0.65)
                             .lineLimit(2)
@@ -535,6 +585,126 @@ public struct UnitConverterSheet: View {
                     }
                     .buttonStyle(ConverterTapButtonStyle())
                 }
+            }
+        }
+    }
+
+    // MARK: - Currency FX Status Strip
+
+    private var currencyFXStatusStrip: some View {
+        let isLiveWithTimestamp = preferences.liveFXEnabled && preferences.fxRatesUpdatedAt != nil
+        return HStack(spacing: 8) {
+            Image(systemName: preferences.liveFXEnabled ? "globe" : "internaldrive")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(isLiveWithTimestamp ? palette.ok : (preferences.liveFXEnabled ? palette.accent : palette.fgMuted))
+
+            if preferences.liveFXEnabled, let updatedAt = preferences.fxRatesUpdatedAt {
+                HStack(spacing: 0) {
+                    Text("ECB rates · ")
+                    Text(updatedAt, style: .relative)
+                    Text(" ago")
+                }
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(palette.fgMuted)
+                .lineLimit(1)
+            } else if preferences.liveFXEnabled {
+                Text(isRefreshingFX ? "Fetching ECB rates…" : "Live ECB rates enabled")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(palette.fgMuted)
+                    .lineLimit(1)
+            } else {
+                Text("Offline reference rates")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(palette.fgMuted)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 4)
+
+            if preferences.liveFXEnabled {
+                Button {
+                    triggerFXRefresh()
+                } label: {
+                    Group {
+                        if isRefreshingFX {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .tint(palette.accent)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(palette.accent)
+                        }
+                    }
+                    .frame(width: 32, height: 28)
+                    .background(
+                        Capsule()
+                            .fill(palette.accent.opacity(0.14))
+                    )
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(palette.accent.opacity(0.35), lineWidth: 1)
+                    )
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(ConverterTapButtonStyle())
+                .disabled(isRefreshingFX)
+                .accessibilityLabel("Refresh ECB currency exchange rates")
+            } else {
+                Button {
+                    preferences.liveFXEnabled = true
+                    triggerFXRefresh()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "globe")
+                            .font(.caption2.weight(.semibold))
+                        Text("Use Live ECB")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .foregroundStyle(palette.accent)
+                    .padding(.horizontal, 10)
+                    .frame(minHeight: 28)
+                    .background(
+                        Capsule()
+                            .fill(palette.accent.opacity(0.14))
+                    )
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(palette.accent.opacity(0.35), lineWidth: 1)
+                    )
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(ConverterTapButtonStyle())
+                .accessibilityLabel("Enable live ECB currency exchange rates")
+                .accessibilityHint("Opts in to anonymous ECB exchange rates from frankfurter.app")
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(palette.bgSurface.opacity(0.75))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(palette.borderSubtle, lineWidth: 1)
+        )
+    }
+
+    private func triggerFXRefresh() {
+        guard !isRefreshingFX else { return }
+        haptics.utilityTap()
+        isRefreshingFX = true
+        fxRefreshTask?.cancel()
+        fxRefreshTask = Task { @MainActor in
+            let ok = await CurrencyFXService.refreshNow(preferences: preferences, store: store)
+            guard !Task.isCancelled else { return }
+            isRefreshingFX = false
+            if ok {
+                haptics.evalSuccess()
+                refreshLivePreview()
+            } else {
+                haptics.evalError()
             }
         }
     }
@@ -782,8 +952,7 @@ public struct UnitConverterSheet: View {
                 Button {
                     haptics.utilityTap()
                     preferences.recordUnitPair(from: fromUnit, to: toUnit, category: selectedCategory.rawValue)
-                    let needsSpace = store.inputText.last.map { !$0.isWhitespace && $0 != "(" } ?? false
-                    store.appendToken(needsSpace ? " \(commandString)" : commandString)
+                    store.insertSnippet(commandString)
                     dismiss()
                 } label: {
                     Text("Insert")
@@ -982,6 +1151,10 @@ public struct UnitConverterSheet: View {
         case "m³/s": return "m^3/s"
         case "m³/h": return "m^3/h"
         case "BTU/hr", "btu/hr", "btu/h": return "BTU/h"
+        case "$", "US$": return "USD"
+        case "€": return "EUR"
+        case "£": return "GBP"
+        case "¥": return "JPY"
         default: return trimmed
         }
     }
