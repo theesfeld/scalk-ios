@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
-// 🄯 COPYLEFT 2027 william@theesfeld.net — scalk for iOS & iPadOS
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2026 TJ Theesfeld <william@theesfeld.net> — scalk for iOS & iPadOS
 
 import SwiftUI
 import UniformTypeIdentifiers
@@ -1408,14 +1408,9 @@ public struct AppearanceSheet: View {
                 Text("\(ScalkBranding.glyph) \(ScalkBranding.appName) for iOS & iPadOS")
                     .scalkMonoFont(preferences.fontChoice, size: 12, weight: .semibold, relativeTo: .caption)
                     .foregroundStyle(palette.fgMuted)
-                HStack(spacing: 4) {
-                    ScalkCopyleftSymbol()
-                    Text(ScalkBranding.copyleftNoticeText)
-                }
-                .font(.caption2)
-                .foregroundStyle(palette.fgMuted)
-                .accessibilityElement(children: .combine)
-                .accessibilityLabel("Copyleft 2027 william@theesfeld.net")
+                Text(ScalkBranding.copyrightNotice)
+                    .font(.caption2)
+                    .foregroundStyle(palette.fgMuted)
                 Text(ScalkBranding.licenseName)
                     .font(.caption2)
                     .foregroundStyle(palette.fgMuted.opacity(0.8))

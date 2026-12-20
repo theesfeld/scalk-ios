@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.92"
 authors = ["William Theesfeld <william@theesfeld.net>"]
 description = "Pure-Rust arbitrary-precision math, CAS, dimensional analysis, and Lisp-1 engine for scalk-ios"
-license = "GPL-3.0-or-later"
+license-file = "../../LICENSE"
 
 [lib]
 name = "scalk_core"

@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
-// 🄯 COPYLEFT 2027 william@theesfeld.net — scalk for iOS & iPadOS
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2026 TJ Theesfeld <william@theesfeld.net> — scalk for iOS & iPadOS
 
 import SwiftUI
 
@@ -382,15 +382,9 @@ public struct HelpReferenceSheet: View {
 
     private var copyleftFooter: some View {
         VStack(spacing: 3) {
-            HStack(spacing: 4) {
-                Text("\(ScalkBranding.glyph) \(ScalkBranding.appName) ·")
-                ScalkCopyleftSymbol()
-                Text(ScalkBranding.copyleftNoticeText)
-            }
-            .font(.caption2)
-            .foregroundStyle(palette.fgMuted)
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel("scalk Copyleft 2027 william@theesfeld.net")
+            Text("\(ScalkBranding.glyph) \(ScalkBranding.appName) · \(ScalkBranding.copyrightNotice)")
+                .font(.caption2)
+                .foregroundStyle(palette.fgMuted)
             Text(ScalkBranding.licenseName)
                 .font(.caption2)
                 .foregroundStyle(palette.fgMuted.opacity(0.75))

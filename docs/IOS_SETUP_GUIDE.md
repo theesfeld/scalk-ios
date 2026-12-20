@@ -97,7 +97,7 @@ gh secret set ASC_PRIVATE_KEY_P8 -R theesfeld/scalk-ios < AuthKey_XXXXXXXXXX.p8
 2. In **Pricing and Availability** → set Price to **`\$0.00 (Free)`**.
 3. In **App Information**:
    - **Category**: `Utilities` (secondary: `Productivity` or `Education`)
-   - **Attribution / Copyright field (required by App Store Connect)**: `🄯 COPYLEFT 2027 william@theesfeld.net (GNU GPLv3)`
+   - **Attribution / Copyright field (required by App Store Connect)**: `© 2026 TJ Theesfeld <william@theesfeld.net> (MITNC-1.0)`
    - **Support URL**: `https://github.com/theesfeld/scalk-ios/issues`
    - **Privacy Policy URL**: `https://github.com/theesfeld/scalk-ios/blob/main/PRIVACY.md`
 4. Attach your TestFlight build, upload iPhone & iPad screenshots, and click **Add for Review**!

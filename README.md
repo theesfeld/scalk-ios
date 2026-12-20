@@ -12,9 +12,9 @@
 [![iOS 26+](https://img.shields.io/badge/iOS%20%2F%20iPadOS-26.0%2B-0A84FF?logo=apple&logoColor=white)](https://developer.apple.com/ios/)
 [![Swift 6](https://img.shields.io/badge/Swift-6.0%20Strict%20Concurrency-F05138?logo=swift&logoColor=white)](https://swift.org/)
 [![Rust Core](https://img.shields.io/badge/Core-Pure%20Rust%20XCFramework-orange?logo=rust&logoColor=white)](Core/scalk-core)
-[![License: GPLv3](https://img.shields.io/badge/Copyleft-GPLv3--or--later-blue.svg)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)
 
-`🄯 COPYLEFT 2027 william@theesfeld.net`
+`Copyright (c) 2026 TJ Theesfeld <william@theesfeld.net>`
 
 </div>
 
@@ -58,4 +58,4 @@ flowchart LR
 
 - [Setup & TestFlight Guide](docs/IOS_SETUP_GUIDE.md) · [Privacy Policy](PRIVACY.md)
 - [SRS](docs/SRS.md) · [SDD](docs/SDD.md) · [Verification Matrix](docs/VERIFICATION.md) · [Changelog](CHANGELOG.md)
-- **License**: `🄯 COPYLEFT 2027 william@theesfeld.net` — [GNU GPLv3-or-later](LICENSE) with Section 7 Attribution & Apple App Store Permission ([NOTICE](NOTICE)).
+- **License**: `Copyright (c) 2026 TJ Theesfeld <william@theesfeld.net>` — Source-Available under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`, upstream spec: [the-shop/mitnc](https://github.com/the-shop/mitnc); see [NOTICE](NOTICE)).

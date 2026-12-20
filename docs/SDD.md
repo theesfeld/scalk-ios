@@ -12,4 +12,4 @@
 ## 2. Governing Standards & Verified Versions
 - **Swift**: Swift 6.0 strict concurrency (`SWIFT_STRICT_CONCURRENCY = complete`), iOS/iPadOS 26.0 SDK (`macos-26` GitHub Actions runner).
 - **Rust**: Rust 2024 edition (`#![forbid(unsafe_code)]` on `src/engine/`), `dashu` pure-Rust arbitrary-precision arithmetic.
-- **Formats & Accessibility**: RFC 8259 (JSON), RFC 4180 (CSV), RFC 3339 UTC, WCAG 2.1 AA/AAA, Apple iOS 26 Liquid Glass HIG, SemVer 2.0.0, Keep a Changelog 1.1.0, GNU GPLv3-or-later (`🄯 COPYLEFT 2027 william@theesfeld.net`).
+- **Formats & Accessibility**: RFC 8259 (JSON), RFC 4180 (CSV), RFC 3339 UTC, WCAG 2.1 AA/AAA, Apple iOS 26 Liquid Glass HIG, SemVer 2.0.0, Keep a Changelog 1.1.0, MITNC-1.0 (`LicenseRef-MITNC-1.0`, `Copyright (c) 2026 TJ Theesfeld <william@theesfeld.net>`).

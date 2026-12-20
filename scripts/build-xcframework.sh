@@ -2,7 +2,7 @@
 # Build Core/ScalkCore.xcframework for iOS (aarch64-apple-ios) and
 # iOS Simulator (aarch64-apple-ios-sim) from pure-Rust Core/scalk-core.
 # Pure POSIX sh — zero Python dependencies.
-# 🄯 COPYLEFT 2027 william@theesfeld.net
+# Copyright (c) 2026 TJ Theesfeld <william@theesfeld.net>
 
 set -eu
 

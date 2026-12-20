@@ -21,7 +21,7 @@ public enum ScalkAppConstants: Sendable {
     public static let handoffActivityType = "com.theesfeld.scalk.notebook"
     public static let islandUserDismissedKey = "scalk.island.userDismissedAt"
     public static let pinDynamicIslandPrefKey = "scalk.pref.pinDynamicIsland"
-    public static let copyleftNotice = "🄯 COPYLEFT 2027 william@theesfeld.net"
+    public static let copyleftNotice = "Copyright (c) 2026 TJ Theesfeld <william@theesfeld.net>"
 }
 
 /// User-selectable display-only thousands grouping separator for formatted numeric results.

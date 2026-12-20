@@ -1,9 +1,9 @@
 # Privacy Policy — `scalk` for iOS & iPadOS
 
 **Effective Date:** December 19, 2026  
-**Notice:** 🄯 COPYLEFT 2027 william@theesfeld.net
+**Copyright & License:** Copyright (c) 2026 TJ Theesfeld <william@theesfeld.net> · MITNC-1.0 (`LicenseRef-MITNC-1.0`)
 
-`scalk` is offline-first, copyleft open-source (GNU GPLv3-or-later), and collects **zero user data**.
+`scalk` is offline-first, source-available ([MITNC-1.0](LICENSE)), and collects **zero user data**.
 
 - **No Data Collection:** `scalk` does not collect, transmit, sell, or share any personal information, usage telemetry, analytics, crash reports, advertising identifiers, or calculation history.
 - **No Third-Party Tracking or Ads:** `scalk` contains zero third-party analytics SDKs and zero advertising networks. By default, `scalk` makes **zero network requests**.

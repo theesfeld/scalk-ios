@@ -1,12 +1,12 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
-// 🄯 COPYLEFT 2027 william@theesfeld.net — scalk for iOS & iPadOS
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2026 TJ Theesfeld <william@theesfeld.net> — scalk for iOS & iPadOS
 
 import SwiftUI
 #if canImport(UIKit)
 import UIKit
 #endif
 
-/// Dedicated About, Copyleft / GNU GPLv3-or-later License, GitHub & Community, Privacy,
+/// Dedicated About, MITNC-1.0 Source-Available License, GitHub & Community, Privacy,
 /// and Open-Source Typography credits sheet matching `AppearanceSheet` styling.
 public struct AboutSheet: View {
     let preferences: AppPreferences
@@ -17,8 +17,8 @@ public struct AboutSheet: View {
     @State private var didCopyVersionInfo = false
     @State private var copyResetTask: Task<Void, Never>?
 
-    private static let gplLicenseURL = URL(string: "https://www.gnu.org/licenses/gpl-3.0.en.html")!
-    private static let copyleftInfoURL = URL(string: "https://en.wikipedia.org/wiki/Copyleft")!
+    private static let mitncLicenseURL = URL(string: "https://github.com/the-shop/mitnc/blob/main/LICENSE")!
+    private static let mitncRepoURL = URL(string: "https://github.com/the-shop/mitnc")!
     private static let githubRepoURL = URL(string: "https://github.com/theesfeld/scalk-ios")!
     private static let githubIssuesURL = URL(string: "https://github.com/theesfeld/scalk-ios/issues")!
 
@@ -170,28 +170,23 @@ public struct AboutSheet: View {
         .overlay(cardBorder)
     }
 
-    // MARK: - Copyleft & Open Source License
+    // MARK: - MITNC-1.0 Source-Available License
 
     private var copyleftLicenseSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            sectionHeader("COPYLEFT & OPEN SOURCE LICENSE")
+            sectionHeader("SOURCE-AVAILABLE LICENSE")
 
             VStack(alignment: .leading, spacing: 12) {
                 VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 5) {
-                        ScalkCopyleftSymbol()
-                        Text(ScalkBranding.copyleftNoticeText)
-                    }
-                    .scalkMonoFont(preferences.fontChoice, size: 14, weight: .bold, relativeTo: .subheadline)
-                    .foregroundStyle(palette.fgPrimary)
-                    .accessibilityElement(children: .combine)
-                    .accessibilityLabel("Copyleft 2027 william@theesfeld.net")
+                    Text(ScalkBranding.copyrightNotice)
+                        .scalkMonoFont(preferences.fontChoice, size: 13.5, weight: .bold, relativeTo: .subheadline)
+                        .foregroundStyle(palette.fgPrimary)
 
                     HStack(spacing: 6) {
                         Image(systemName: "checkmark.seal.fill")
                             .font(.caption)
                             .foregroundStyle(palette.accent)
-                        Text("GNU GPLv3-or-later")
+                        Text(ScalkBranding.licenseName)
                             .font(.caption.weight(.bold))
                             .foregroundStyle(palette.accent)
                     }
@@ -200,7 +195,7 @@ public struct AboutSheet: View {
                     .background(Capsule().fill(palette.accent.opacity(0.14)))
                 }
 
-                Text("scalk is free, copyleft software. You have the freedom to run, study, inspect, modify, and share this calculator and its source code—provided any distributed changes preserve the same freedoms for every user.")
+                Text("scalk is source-available software licensed under the MIT + NO CLAUDE License (MITNC-1.0 · SPDX: \(ScalkBranding.licenseSPDX)). Anyone except Excluded Parties may freely use, inspect, modify, and redistribute the source code with attribution.")
                     .font(.caption)
                     .foregroundStyle(palette.fgMuted)
                     .fixedSize(horizontal: false, vertical: true)
@@ -208,19 +203,19 @@ public struct AboutSheet: View {
                 Divider().overlay(palette.borderSubtle.opacity(0.75))
 
                 externalLinkRow(
-                    title: "GNU General Public License v3.0",
-                    subtitle: "gnu.org/licenses/gpl-3.0.en.html",
+                    title: "MIT + NO CLAUDE License (MITNC-1.0)",
+                    subtitle: "github.com/the-shop/mitnc/blob/main/LICENSE",
                     icon: "doc.text",
-                    url: Self.gplLicenseURL
+                    url: Self.mitncLicenseURL
                 )
 
                 Divider().overlay(palette.borderSubtle.opacity(0.5))
 
                 externalLinkRow(
-                    title: "What is Copyleft?",
-                    subtitle: "en.wikipedia.org/wiki/Copyleft",
-                    icon: "arrow.triangle.2.circlepath",
-                    url: Self.copyleftInfoURL
+                    title: "About MITNC-1.0",
+                    subtitle: "github.com/the-shop/mitnc",
+                    icon: "shield.lefthalf.filled",
+                    url: Self.mitncRepoURL
                 )
             }
             .padding(14)

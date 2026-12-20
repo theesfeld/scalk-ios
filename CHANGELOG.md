@@ -3,6 +3,11 @@
 All notable changes to `scalk-ios` are documented here.
 Format: [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/) · [SemVer 2.0.0](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+- **License Migration (`MITNC-1.0`)**: Relicensed `scalk-ios` to the MIT + NO CLAUDE License (`MITNC-1.0`, `SPDX-License-Identifier: LicenseRef-MITNC-1.0`, `Copyright (c) 2026 TJ Theesfeld <william@theesfeld.net>`) across `LICENSE`, `NOTICE`, `Core/scalk-core/Cargo.toml` (`license-file = "../../LICENSE"`), source SPDX headers, in-app About/Settings/Guide views, and repository documentation.
+
 ## [1.2.2] - 2026-12-19
 
 ### Fixed
