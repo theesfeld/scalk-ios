@@ -1,0 +1,47 @@
+name: Bug Report
+description: Report a bug, crash, or calculation issue in scalk
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue in **scalk**! Please include the exact expression or steps so we can reproduce and fix it quickly.
+  - type: input
+    id: version
+    attributes:
+      label: App Version & Build
+      description: Found in scalk Menu → About scalk (e.g., 1.2.2)
+      placeholder: "1.2.2"
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: Device & iOS / iPadOS Version
+      placeholder: "iPhone 16 Pro / iOS 26.0 or iPad Pro 13-inch / iPadOS 26.0"
+    validations:
+      required: true
+  - type: textarea
+    id: expression
+    attributes:
+      label: Expression / Steps to Reproduce
+      description: Paste the exact expression(s) or step-by-step actions that trigger the issue.
+      placeholder: |
+        1. Open scalk
+        2. Enter: ...
+        3. Tap =
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs. Actual Behavior
+      description: What did you expect to happen, and what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: screenshots
+    attributes:
+      label: Screenshots or Extra Context (Optional)
+      description: Drag and drop screenshots or mention theme/accessibility settings if relevant.

@@ -1,0 +1,28 @@
+name: Feature Request
+description: Suggest a math function, unit, or UX improvement for scalk
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Have an idea for **scalk**? Describe the workflow or math capability you'd like to see.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem does this solve?
+      description: Explain how you use scalk and what's currently missing or awkward.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Example syntax, UI behavior, or unit/function signature.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Additional Context (Optional)
+      description: Any references, standards, or screenshots.
