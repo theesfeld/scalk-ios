@@ -1,61 +1,82 @@
 <div align="center">
 
-<img src="ScalkApp/Assets.xcassets/AppIcon.appiconset/AppIcon-Light.png" alt="scalk iOS 26 Liquid Glass App Icon" width="128" />
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="ScalkApp/Assets.xcassets/AppIcon.appiconset/AppIcon-Dark.png">
+  <img src="ScalkApp/Assets.xcassets/AppIcon.appiconset/AppIcon-Light.png" alt="scalk app icon" width="112" />
+</picture>
 
-# 𝛌 `scalk` for iOS & iPadOS
+# scalk
 
-**A flagship 2027 iOS 26 / iPadOS 26 prefix Lisp math, science & engineering calculator — pure-Rust arbitrary-precision engine + native Swift 6 & SwiftUI Liquid Glass.**
+operator-first prefix & algebraic calculator for iOS & iPadOS
 
-*Tactile Prefix Keypad (`× 5 ␣ 6 =`) · Live Scratchpad Tape · PEMDAS · Algebraic Equations (`f(x) = x^2 + 2*x + 1`) · Full Lisp-1 · Widgets & Dynamic Island*
-
-[![iOS 26 CI](https://github.com/theesfeld/scalk-ios/actions/workflows/ci.yml/badge.svg)](https://github.com/theesfeld/scalk-ios/actions/workflows/ci.yml)
-[![iOS 26+](https://img.shields.io/badge/iOS%20%2F%20iPadOS-26.0%2B-0A84FF?logo=apple&logoColor=white)](https://developer.apple.com/ios/)
-[![Swift 6](https://img.shields.io/badge/Swift-6.0%20Strict%20Concurrency-F05138?logo=swift&logoColor=white)](https://swift.org/)
-[![Rust Core](https://img.shields.io/badge/Core-Pure%20Rust%20XCFramework-orange?logo=rust&logoColor=white)](Core/scalk-core)
+[![CI](https://github.com/theesfeld/scalk-ios/actions/workflows/ci.yml/badge.svg)](https://github.com/theesfeld/scalk-ios/actions/workflows/ci.yml)
+[![iOS & iPadOS 26+](https://img.shields.io/badge/iOS%20%2F%20iPadOS-26%2B-0A84FF?logo=apple&logoColor=white)](https://developer.apple.com/ios/)
+[![Swift 6](https://img.shields.io/badge/Swift-6-F05138?logo=swift&logoColor=white)](https://swift.org/)
+[![Rust Core](https://img.shields.io/badge/Core-Rust-orange?logo=rust&logoColor=white)](Core/scalk-core)
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-theesfeld-FFDD00?logo=buymeacoffee&logoColor=111111)](https://buymeacoffee.com/theesfeld)
+[![GitHub Sponsors](https://img.shields.io/badge/Sponsor-theesfeld-ea4aaa?logo=githubsponsors&logoColor=white)](https://github.com/sponsors/theesfeld)
 
-`Copyright (c) 2026 TJ Theesfeld <william@theesfeld.net>`
+[theesfeld.net](https://theesfeld.net)
 
 </div>
 
 ---
 
-## Why `scalk` on iPhone & iPad?
+i built `scalk` because i wanted a calculator where i can hit the operator first and then the numbers — like `* 5 6` → `30` — without fighting parentheses on quick one-off math, while still being able to write normal algebra, functions like `f(x) = x^2 + 2*x + 1`, unit conversions, and multi-line scratchpad work when i need it.
 
-Desktop [`scalk`](https://github.com/theesfeld/scalk) brought Emacs `*scratch*` operator-first math (`* 5 6` → `30`) to Linux. **`scalk-ios`** reimagines that workflow natively for **iOS 26 & iPadOS 26**:
+it's free forever, runs 100% offline on device (zero tracking, zero accounts, zero ads), and uses a pure-Rust arbitrary-precision math core under a native SwiftUI interface for iPhone and iPad.
 
-- **Zero-Clutter Hybrid Prefix Keypad + Live Scratchpad Tape**:
-  - Tap **`×`** (auto-inserts `* `), **`5`**, thumb **`␣`** (Space), **`6`**, **`=`** → **`30`**.
-  - Top live tape shows exact rationals with clickable Liquid Glass dual-preview chips (`355/226` `[≈ 1.57079646017699]` `[0x...]` `[0b...]`), italic `;`/`#`/`//` comments, and tap-to-insert `ans`.
-  - Swipe down on the keypad (or tap `⌨`) to expand into full multi-line **Scratchpad Editor Mode** with a Liquid Glass keyboard accessory bar (`(`, `)`, `␣`, `cv`, `f(x)=`, `;`, `Eval`).
-- **2027 iOS 26 / iPadOS 26 Native Craft**:
-  - Native **Liquid Glass** (`.glassEffect`, `GlassEffectContainer`) with automatic Reduce Transparency & High Contrast fallbacks.
-  - **10 WCAG 2.1 AA/AAA Themes** (`Auto`, `Noctalia`, `Daylight`, `Catppuccin`, `Gruvbox`, `Nord`, `Dracula`, `Sol Dark`, `Sol Light`, `High Contrast`) + **8 Adaptive Output Color Swatches** + custom `#RRGGBB` with live WCAG contrast badge + bundled **Intel One Mono** font.
-  - **Universal iPhone & iPad Multitasking**: iPhone Portrait & Landscape (expanded scientific bank), iPad Split View, Slide Over, Stage Manager dual-pane notebooks, and full **hardware keyboard Emacs parity** (`Ctrl+J`, `Cmd+Return`, `Option+;`, `Cmd+,`).
-  - **Widgets, Control Center & Dynamic Island**: Home Screen & Lock Screen `WidgetKit` widgets, Control Center / Lock Screen / Action Button `ControlWidget` quick-launch, and **Dynamic Island Live Activity** pinning live calculations (`λ  355/226`).
-  - **100% Offline, Zero Tracking, Multi-Notebook iCloud & Files I/O**: Import/Export `.scalk`, Markdown `.md` notebooks, RFC 8259 `.json`, and RFC 4180 `.csv`.
+## screenshots
 
-## Pure-Rust Core Architecture
+<table>
+  <tr>
+    <td align="center"><img src="docs/screenshots/01-prefix-tape.png" alt="Prefix keypad and live tape" width="220" /><br /><sub>prefix keypad &amp; tape</sub></td>
+    <td align="center"><img src="docs/screenshots/02-unit-converter.png" alt="Unit converter" width="220" /><br /><sub>unit conversions (cv)</sub></td>
+    <td align="center"><img src="docs/screenshots/03-calculus-plot.png" alt="Symbolic math and inline plot" width="220" /><br /><sub>symbolic math &amp; plots</sub></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/screenshots/04-amortization-table.png" alt="Amortization schedule table" width="220" /><br /><sub>schedules &amp; tables</sub></td>
+    <td align="center"><img src="docs/screenshots/05-scratchpad-editor.png" alt="Full scratchpad editor" width="220" /><br /><sub>multi-line scratchpad</sub></td>
+    <td align="center"></td>
+  </tr>
+</table>
 
-```mermaid
-flowchart LR
-    UI["Swift 6 / SwiftUI Liquid Glass<br/>iPhone · iPad · Widgets · Dynamic Island"] --> Bridge["ScalkBridge (Sendable C ABI)<br/>Core/ScalkCore.xcframework"]
-    Bridge --> Parser["Hybrid Lexer & Parser<br/>Prefix · PEMDAS · f(x) · Lisp · ;/#///"]
-    Parser --> Eval["Iterative CEK Evaluator<br/>dashu Exact Int/Rat/Float + Complex + GUM"]
-    Eval --> Sci["SI Units (cv/conv) · CODATA 2022 · IUPAC 118<br/>Symbolic CAS · LinAlg · FFT · ODE · Stats · Export"]
+## what it does
+
+- **prefix, algebra, or lisp**: type `* 5 6`, `(2 + 3) * 4`, `f(x) = x^2 + 1`, or full s-expressions on the same tape.
+- **exact math**: arbitrary-precision integers & rationals via `dashu`, with optional decimal, hex, binary, and octal readouts toggled in settings.
+- **unit conversions**: `cv 100 fpm m/s`, `conv`, `convert`, or the converter sheet — length, velocity, pressure, power, temperature, currencies, and custom units.
+- **scientific & engineering stuff**: symbolic derivatives/integrals, equation solving, matrices, FFT, stats, amortization/investment schedules, bitwise ops, and inline plots.
+- **built for iOS & iPadOS**: home & lock screen widgets, control center launch, automatic dynamic island handoff for your last answer when you switch apps, share sheet extension, multi-notebook iCloud/Files sync, themes, and bundled `Intel One Mono`.
+
+## building locally
+
+you can lint and run the entire Rust math engine on Linux or macOS without Xcode:
+
+```sh
+make lint
+make test
+make man-lint
 ```
 
-## Build, CI & TestFlight
+to build the iOS/iPadOS app on macOS (Xcode 26 + XcodeGen + Rust iOS targets):
 
-- **Rust Core Verification (Linux or macOS)**:
-  ```bash
-  make core-lint && make core-test
-  ```
-- **iOS 26 XCFramework + XcodeGen + Simulator CI**: Runs automatically on GitHub Actions **`macos-26`** ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
-- **TestFlight Release**: See [docs/IOS_SETUP_GUIDE.md](docs/IOS_SETUP_GUIDE.md) and [`.github/workflows/testflight.yml`](.github/workflows/testflight.yml).
+```sh
+./scripts/build-xcframework.sh
+xcodegen generate
+open scalk.xcodeproj
+```
 
-## Documentation & License
+## docs & privacy
 
-- [Setup & TestFlight Guide](docs/IOS_SETUP_GUIDE.md) · [Privacy Policy](PRIVACY.md)
-- [SRS](docs/SRS.md) · [SDD](docs/SDD.md) · [Verification Matrix](docs/VERIFICATION.md) · [Changelog](CHANGELOG.md)
-- **License**: `Copyright (c) 2026 TJ Theesfeld <william@theesfeld.net>` — Source-Available under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`, upstream spec: [the-shop/mitnc](https://github.com/the-shop/mitnc); see [NOTICE](NOTICE)).
+- [privacy policy](PRIVACY.md) (collects zero user data)
+- [setup & TestFlight notes](docs/IOS_SETUP_GUIDE.md)
+- [SRS](docs/SRS.md) · [SDD](docs/SDD.md) · [verification](docs/VERIFICATION.md) · [changelog](CHANGELOG.md)
+- [contributing](CONTRIBUTING.md) · [security](SECURITY.md)
+
+## license
+
+`Copyright (c) 2026 TJ Theesfeld <william@theesfeld.net>`
+
+source-available under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`, see [the-shop/mitnc](https://github.com/the-shop/mitnc) and [NOTICE](NOTICE)).
