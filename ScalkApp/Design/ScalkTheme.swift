@@ -2,6 +2,7 @@
 // Copyright (c) 2026 TJ Theesfeld <william@theesfeld.net> — scalk for iOS & iPadOS
 
 import Foundation
+import os
 import SwiftUI
 #if canImport(UIKit)
 import UIKit
@@ -204,6 +205,31 @@ public struct ScalkPalette: Sendable, Equatable {
     /// Default output hex of the underlying theme before output-accent or custom overrides.
     public let themeDefaultOkHex: String
 
+    private enum BasePresetID: UInt8, Hashable, Sendable {
+        case noctaliaDark
+        case daylightLight
+        case catppuccinMocha
+        case gruvboxDark
+        case nordPolar
+        case dracula
+        case solarizedDark
+        case solarizedLight
+        case highContrastDark
+        case highContrastLight
+    }
+
+    private struct ResolveKey: Hashable, Sendable {
+        let baseID: BasePresetID
+        let pureBlackOLED: Bool
+        let resolvedOkHex: String
+    }
+
+    private let canonicalKey: ResolveKey
+
+    public static func == (lhs: ScalkPalette, rhs: ScalkPalette) -> Bool {
+        lhs.canonicalKey == rhs.canonicalKey
+    }
+
     public var outputContrastRatio: Double {
         Self.wcagContrastRatio(fgHex: okHex, bgHex: bgCanvasHex)
     }
@@ -279,7 +305,12 @@ public struct ScalkPalette: Sendable, Equatable {
         }
     }
 
-    private init(raw: RawHexPalette, resolvedOkHex: String) {
+    private init(
+        baseID: BasePresetID,
+        raw: RawHexPalette,
+        pureBlackOLED: Bool,
+        resolvedOkHex: String
+    ) {
         self.bgCanvas = Color(scalkHex: raw.bgCanvas)
         self.bgChrome = Color(scalkHex: raw.bgChrome)
         self.bgSurface = Color(scalkHex: raw.bgSurface)
@@ -313,6 +344,11 @@ public struct ScalkPalette: Sendable, Equatable {
         self.warnHex = raw.warn
         self.tokUnitHex = raw.tokUnit
         self.themeDefaultOkHex = raw.ok
+        self.canonicalKey = ResolveKey(
+            baseID: baseID,
+            pureBlackOLED: pureBlackOLED,
+            resolvedOkHex: resolvedOkHex
+        )
     }
 
     // MARK: Built-In Base Palettes (Exact 1:1 Desktop Hex Match)
@@ -567,16 +603,39 @@ public struct ScalkPalette: Sendable, Equatable {
         isHighContrast: true
     )
 
-    public static let noctaliaDark = ScalkPalette(raw: rawNoctaliaDark, resolvedOkHex: rawNoctaliaDark.ok)
-    public static let daylightLight = ScalkPalette(raw: rawDaylightLight, resolvedOkHex: rawDaylightLight.ok)
-    public static let catppuccinMocha = ScalkPalette(raw: rawCatppuccinMocha, resolvedOkHex: rawCatppuccinMocha.ok)
-    public static let gruvboxDark = ScalkPalette(raw: rawGruvboxDark, resolvedOkHex: rawGruvboxDark.ok)
-    public static let nordPolar = ScalkPalette(raw: rawNordPolar, resolvedOkHex: rawNordPolar.ok)
-    public static let dracula = ScalkPalette(raw: rawDracula, resolvedOkHex: rawDracula.ok)
-    public static let solarizedDark = ScalkPalette(raw: rawSolarizedDark, resolvedOkHex: rawSolarizedDark.ok)
-    public static let solarizedLight = ScalkPalette(raw: rawSolarizedLight, resolvedOkHex: rawSolarizedLight.ok)
-    public static let highContrastDark = ScalkPalette(raw: rawHighContrastDark, resolvedOkHex: rawHighContrastDark.ok)
-    public static let highContrastLight = ScalkPalette(raw: rawHighContrastLight, resolvedOkHex: rawHighContrastLight.ok)
+    public static let noctaliaDark = ScalkPalette(
+        baseID: .noctaliaDark, raw: rawNoctaliaDark, pureBlackOLED: false, resolvedOkHex: rawNoctaliaDark.ok
+    )
+    public static let daylightLight = ScalkPalette(
+        baseID: .daylightLight, raw: rawDaylightLight, pureBlackOLED: false, resolvedOkHex: rawDaylightLight.ok
+    )
+    public static let catppuccinMocha = ScalkPalette(
+        baseID: .catppuccinMocha, raw: rawCatppuccinMocha, pureBlackOLED: false, resolvedOkHex: rawCatppuccinMocha.ok
+    )
+    public static let gruvboxDark = ScalkPalette(
+        baseID: .gruvboxDark, raw: rawGruvboxDark, pureBlackOLED: false, resolvedOkHex: rawGruvboxDark.ok
+    )
+    public static let nordPolar = ScalkPalette(
+        baseID: .nordPolar, raw: rawNordPolar, pureBlackOLED: false, resolvedOkHex: rawNordPolar.ok
+    )
+    public static let dracula = ScalkPalette(
+        baseID: .dracula, raw: rawDracula, pureBlackOLED: false, resolvedOkHex: rawDracula.ok
+    )
+    public static let solarizedDark = ScalkPalette(
+        baseID: .solarizedDark, raw: rawSolarizedDark, pureBlackOLED: false, resolvedOkHex: rawSolarizedDark.ok
+    )
+    public static let solarizedLight = ScalkPalette(
+        baseID: .solarizedLight, raw: rawSolarizedLight, pureBlackOLED: false, resolvedOkHex: rawSolarizedLight.ok
+    )
+    public static let highContrastDark = ScalkPalette(
+        baseID: .highContrastDark, raw: rawHighContrastDark, pureBlackOLED: false, resolvedOkHex: rawHighContrastDark.ok
+    )
+    public static let highContrastLight = ScalkPalette(
+        baseID: .highContrastLight, raw: rawHighContrastLight, pureBlackOLED: false, resolvedOkHex: rawHighContrastLight.ok
+    )
+
+    private static let resolveCache = OSAllocatedUnfairLock<[ResolveKey: ScalkPalette]>(initialState: [:])
+    private static let maxResolveCacheEntries = 64
 
     // MARK: Resolution
 
@@ -588,45 +647,73 @@ public struct ScalkPalette: Sendable, Equatable {
         customOutputHex: String?,
         pureBlackOLED: Bool = false
     ) -> ScalkPalette {
+        let baseID: BasePresetID
         let base: RawHexPalette
+        let defaultPreset: ScalkPalette
         switch theme {
         case .auto:
             let increasedContrast = (contrast == .increased)
             switch (increasedContrast, colorScheme) {
             case (true, .light):
+                baseID = .highContrastLight
                 base = rawHighContrastLight
+                defaultPreset = highContrastLight
             case (true, .dark):
+                baseID = .highContrastDark
                 base = rawHighContrastDark
+                defaultPreset = highContrastDark
             case (false, .light):
+                baseID = .daylightLight
                 base = rawDaylightLight
+                defaultPreset = daylightLight
             case (false, .dark):
+                baseID = .noctaliaDark
                 base = rawNoctaliaDark
+                defaultPreset = noctaliaDark
             @unknown default:
+                baseID = .noctaliaDark
                 base = rawNoctaliaDark
+                defaultPreset = noctaliaDark
             }
         case .noctalia:
+            baseID = .noctaliaDark
             base = rawNoctaliaDark
+            defaultPreset = noctaliaDark
         case .daylight:
+            baseID = .daylightLight
             base = rawDaylightLight
+            defaultPreset = daylightLight
         case .catppuccin:
+            baseID = .catppuccinMocha
             base = rawCatppuccinMocha
+            defaultPreset = catppuccinMocha
         case .gruvbox:
+            baseID = .gruvboxDark
             base = rawGruvboxDark
+            defaultPreset = gruvboxDark
         case .nord:
+            baseID = .nordPolar
             base = rawNordPolar
+            defaultPreset = nordPolar
         case .dracula:
+            baseID = .dracula
             base = rawDracula
+            defaultPreset = dracula
         case .solarizedDark:
+            baseID = .solarizedDark
             base = rawSolarizedDark
+            defaultPreset = solarizedDark
         case .solarizedLight:
+            baseID = .solarizedLight
             base = rawSolarizedLight
+            defaultPreset = solarizedLight
         case .highContrast:
+            baseID = .highContrastDark
             base = rawHighContrastDark
+            defaultPreset = highContrastDark
         }
 
-        let resolvedBase = (pureBlackOLED && base.isDark && !base.isHighContrast)
-            ? base.withPureBlackOLED()
-            : base
+        let effectiveOLED = pureBlackOLED && base.isDark && !base.isHighContrast
 
         let resolvedOkHex: String
         if let custom = customOutputHex?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -634,13 +721,40 @@ public struct ScalkPalette: Sendable, Equatable {
             resolvedOkHex = custom.uppercased()
         } else {
             resolvedOkHex = outputAccent.resolveHex(
-                isDark: resolvedBase.isDark,
-                isHighContrast: resolvedBase.isHighContrast,
-                defaultHex: resolvedBase.ok
+                isDark: base.isDark,
+                isHighContrast: base.isHighContrast,
+                defaultHex: base.ok
             )
         }
 
-        return ScalkPalette(raw: resolvedBase, resolvedOkHex: resolvedOkHex)
+        // Lock-free fast path for built-in default presets (0 hex parses, 0 allocations).
+        if !effectiveOLED && resolvedOkHex == base.ok {
+            return defaultPreset
+        }
+
+        let key = ResolveKey(
+            baseID: baseID,
+            pureBlackOLED: effectiveOLED,
+            resolvedOkHex: resolvedOkHex
+        )
+        if let cached = resolveCache.withLock({ $0[key] }) {
+            return cached
+        }
+
+        let resolvedBase = effectiveOLED ? base.withPureBlackOLED() : base
+        let built = ScalkPalette(
+            baseID: baseID,
+            raw: resolvedBase,
+            pureBlackOLED: effectiveOLED,
+            resolvedOkHex: resolvedOkHex
+        )
+        resolveCache.withLock { cache in
+            if cache.count >= maxResolveCacheEntries {
+                cache.removeAll(keepingCapacity: true)
+            }
+            cache[key] = built
+        }
+        return built
     }
 
     // MARK: Hex & WCAG 2.1 Relative Luminance Utilities
@@ -833,7 +947,7 @@ public enum ScalkFonts: Sendable {
 
         case .sfMono:
             #if canImport(UIKit)
-            let scaledSize = UIFontMetrics(forTextStyle: mapTextStyle(textStyle)).scaledValue(for: size)
+            let scaledSize = fontMetrics(for: mapTextStyle(textStyle)).scaledValue(for: size)
             let base = Font.system(size: scaledSize, weight: weight, design: .monospaced).monospacedDigit()
             return italic ? base.italic() : base
             #else
@@ -953,7 +1067,29 @@ public enum ScalkFonts: Sendable {
             base = UIFont(name: psName, size: size)
                 ?? UIFont.monospacedSystemFont(ofSize: size, weight: mapUIWeight(weight))
         }
-        return UIFontMetrics(forTextStyle: textStyle).scaledFont(for: base)
+        return fontMetrics(for: textStyle).scaledFont(for: base)
+    }
+
+    private struct SendableFontMetrics: @unchecked Sendable {
+        let value: UIFontMetrics
+    }
+
+    private static let metricsByStyleRawValue: [String: SendableFontMetrics] = [
+        UIFont.TextStyle.largeTitle.rawValue: SendableFontMetrics(value: UIFontMetrics(forTextStyle: .largeTitle)),
+        UIFont.TextStyle.title1.rawValue: SendableFontMetrics(value: UIFontMetrics(forTextStyle: .title1)),
+        UIFont.TextStyle.title2.rawValue: SendableFontMetrics(value: UIFontMetrics(forTextStyle: .title2)),
+        UIFont.TextStyle.title3.rawValue: SendableFontMetrics(value: UIFontMetrics(forTextStyle: .title3)),
+        UIFont.TextStyle.headline.rawValue: SendableFontMetrics(value: UIFontMetrics(forTextStyle: .headline)),
+        UIFont.TextStyle.subheadline.rawValue: SendableFontMetrics(value: UIFontMetrics(forTextStyle: .subheadline)),
+        UIFont.TextStyle.body.rawValue: SendableFontMetrics(value: UIFontMetrics(forTextStyle: .body)),
+        UIFont.TextStyle.callout.rawValue: SendableFontMetrics(value: UIFontMetrics(forTextStyle: .callout)),
+        UIFont.TextStyle.footnote.rawValue: SendableFontMetrics(value: UIFontMetrics(forTextStyle: .footnote)),
+        UIFont.TextStyle.caption1.rawValue: SendableFontMetrics(value: UIFontMetrics(forTextStyle: .caption1)),
+        UIFont.TextStyle.caption2.rawValue: SendableFontMetrics(value: UIFontMetrics(forTextStyle: .caption2)),
+    ]
+
+    private static func fontMetrics(for style: UIFont.TextStyle) -> UIFontMetrics {
+        metricsByStyleRawValue[style.rawValue]?.value ?? UIFontMetrics(forTextStyle: style)
     }
 
     private static func mapUIWeight(_ weight: Font.Weight) -> UIFont.Weight {
@@ -1409,12 +1545,13 @@ extension View {
         )
     }
 
-    /// Docks modal sheets to the trailing edge on iPadOS 27+ while keeping the live tape interactive,
-    /// falling back cleanly to standard sheet presentation on iOS 26.
+    /// Docks modal sheets to the trailing edge on regular-width iPadOS 27+ scenes while keeping
+    /// the live tape interactive, falling back cleanly to standard sheet presentation on compact
+    /// widths (iPhone / iPad compact Split View) and iOS 26.
     @ViewBuilder
-    public func scalkTrailingSheet() -> some View {
+    public func scalkTrailingSheet(enabled: Bool = true) -> some View {
         #if os(iOS)
-        if #available(iOS 27, *) {
+        if #available(iOS 27, *), enabled {
             self
                 .presentationPlacement(.trailing)
                 .presentationBackgroundInteraction(.enabled)

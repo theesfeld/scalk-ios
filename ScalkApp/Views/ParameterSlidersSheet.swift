@@ -300,6 +300,11 @@ public struct ParameterSlidersSheet: View {
     @State private var showInlinePlot = true
     @State private var didFinalizeSession = false
     @State private var lastTickTimestamp: Date = .distantPast
+    @State private var sliderEvalTask: Task<Void, Never>?
+    @State private var lastEvalTimestamp: ContinuousClock.Instant?
+    @State private var pendingSliderUpdates: [UUID: String] = [:]
+
+    private static let evalThrottleInterval: Duration = .milliseconds(20)
 
     public init(
         store: ScalkSessionStore,
@@ -376,8 +381,13 @@ public struct ParameterSlidersSheet: View {
         }
         .onDisappear {
             if !didFinalizeSession {
+                flushPendingSliderUpdates()
                 didFinalizeSession = true
                 store.endScrubSession()
+            } else {
+                sliderEvalTask?.cancel()
+                sliderEvalTask = nil
+                pendingSliderUpdates.removeAll()
             }
         }
     }
@@ -612,7 +622,12 @@ public struct ParameterSlidersSheet: View {
                             }
                         ),
                         in: lower...upper,
-                        step: effectiveStep
+                        step: effectiveStep,
+                        onEditingChanged: { isEditing in
+                            if !isEditing {
+                                flushPendingSliderUpdates()
+                            }
+                        }
                     )
                 } else {
                     Slider(
@@ -622,7 +637,12 @@ public struct ParameterSlidersSheet: View {
                                 applySliderValue(id: current.id, newValue: newValue)
                             }
                         ),
-                        in: lower...upper
+                        in: lower...upper,
+                        onEditingChanged: { isEditing in
+                            if !isEditing {
+                                flushPendingSliderUpdates()
+                            }
+                        }
                     )
                 }
             }
@@ -775,7 +795,7 @@ public struct ParameterSlidersSheet: View {
         }
     }
 
-    private func applySliderValue(id: UUID, newValue: Double) {
+    private func applySliderValue(id: UUID, newValue: Double, immediate: Bool = false) {
         guard let idx = sliders.firstIndex(where: { $0.id == id }) else { return }
         let previous = sliders[idx].currentValue
         guard abs(newValue - previous) > 1e-12 else { return }
@@ -784,18 +804,53 @@ public struct ParameterSlidersSheet: View {
         let param = sliders[idx].param
         let formatted = param.formatValue(newValue, step: sliders[idx].step)
         let updatedExpr = param.prefix + formatted + param.suffix
-        store.updateEntryExpression(at: param.id, newExpression: updatedExpr)
 
-        let now = Date()
-        if now.timeIntervalSince(lastTickTimestamp) >= 0.045 {
-            lastTickTimestamp = now
+        let nowDate = Date()
+        if nowDate.timeIntervalSince(lastTickTimestamp) >= 0.045 {
+            lastTickTimestamp = nowDate
             haptics.scrubTick()
+        }
+
+        if immediate {
+            pendingSliderUpdates.removeValue(forKey: param.id)
+            lastEvalTimestamp = ContinuousClock.Instant.now
+            store.updateEntryExpression(at: param.id, newExpression: updatedExpr)
+            return
+        }
+
+        // Coalesce high-frequency 60-120Hz slider ticks to ~20ms cadence;
+        // guaranteed final value is flushed immediately on drag end.
+        pendingSliderUpdates[param.id] = updatedExpr
+        let nowInstant = ContinuousClock.Instant.now
+        if let lastEval = lastEvalTimestamp, lastEval.duration(to: nowInstant) < Self.evalThrottleInterval {
+            if sliderEvalTask == nil {
+                sliderEvalTask = Task { @MainActor in
+                    try? await Task.sleep(for: Self.evalThrottleInterval)
+                    guard !Task.isCancelled else { return }
+                    flushPendingSliderUpdates()
+                }
+            }
+        } else {
+            flushPendingSliderUpdates()
+        }
+    }
+
+    private func flushPendingSliderUpdates() {
+        sliderEvalTask?.cancel()
+        sliderEvalTask = nil
+        guard !pendingSliderUpdates.isEmpty else { return }
+        let updates = pendingSliderUpdates
+        pendingSliderUpdates.removeAll(keepingCapacity: true)
+        lastEvalTimestamp = ContinuousClock.Instant.now
+        for (entryID, expr) in updates {
+            store.updateEntryExpression(at: entryID, newExpression: expr)
         }
     }
 
     private func resetSlider(id: UUID) {
         guard let idx = sliders.firstIndex(where: { $0.id == id }) else { return }
         let param = sliders[idx].param
+        pendingSliderUpdates.removeValue(forKey: param.id)
         sliders[idx].currentValue = param.initialValue
         if param.initialValue < sliders[idx].minValue {
             sliders[idx].minValue = param.initialValue
@@ -819,7 +874,7 @@ public struct ParameterSlidersSheet: View {
             sliders[idx].maxValue = hi
             let clamped = min(max(sliders[idx].currentValue, lo), hi)
             if abs(clamped - sliders[idx].currentValue) > 1e-12 {
-                applySliderValue(id: id, newValue: clamped)
+                applySliderValue(id: id, newValue: clamped, immediate: true)
             }
         }
         if let st = parsedStep, st.isFinite, st > 0 {
@@ -833,6 +888,7 @@ public struct ParameterSlidersSheet: View {
     }
 
     private func keepAndDismiss() {
+        flushPendingSliderUpdates()
         haptics.evalSuccess()
         didFinalizeSession = true
         store.endScrubSession()
@@ -843,6 +899,9 @@ public struct ParameterSlidersSheet: View {
     }
 
     private func revertAndDismiss() {
+        sliderEvalTask?.cancel()
+        sliderEvalTask = nil
+        pendingSliderUpdates.removeAll()
         haptics.utilityTap()
         for item in sliders {
             if abs(item.currentValue - item.param.initialValue) > 1e-10 {

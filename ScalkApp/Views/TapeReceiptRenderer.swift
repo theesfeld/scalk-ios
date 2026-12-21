@@ -791,9 +791,8 @@ public struct TapeReceiptPreviewSheet: View {
                 return
             }
             if let renderedImage {
-                let pngData = renderedImage.pngData()
                 let url = await Task.detached(priority: .userInitiated) { () -> URL? in
-                    guard let pngData else { return nil }
+                    guard let pngData = renderedImage.pngData() else { return nil }
                     let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
                     let cleaned = title
                         .trimmingCharacters(in: .whitespacesAndNewlines)

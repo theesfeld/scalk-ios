@@ -39,6 +39,7 @@ public struct ScratchpadTapeView: View {
     let onExportFormat: @MainActor (ScalkExportFormat) -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Namespace private var tapeFocalNamespace
     @State private var isScratchpadFocused = false
     @State private var scrollToBottomTrigger: Int = 0
@@ -97,7 +98,8 @@ public struct ScratchpadTapeView: View {
     ]
 
     public var body: some View {
-        VStack(spacing: 0) {
+        let isRegularWidthSheet = horizontalSizeClass == .regular
+        return VStack(spacing: 0) {
             topUtilityBar
                 .padding(.horizontal, 12)
                 .padding(.top, 4)
@@ -218,7 +220,7 @@ public struct ScratchpadTapeView: View {
             .presentationDragIndicator(.visible)
             .presentationCornerRadius(28)
             .presentationBackground(palette.bgCanvas)
-            .scalkTrailingSheet()
+            .scalkTrailingSheet(enabled: isRegularWidthSheet)
         }
     }
 
@@ -599,17 +601,15 @@ public struct ScratchpadTapeView: View {
                     .padding(.bottom, 10)
                 }
                 .scalkSwipeActionsContainer()
-                .mask(
-                    VStack(spacing: 0) {
-                        LinearGradient(
-                            colors: [.clear, .black],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                        .frame(height: 16)
-                        Color.black
-                    }
-                )
+                .overlay(alignment: .top) {
+                    LinearGradient(
+                        colors: [palette.bgCanvas, palette.bgCanvas.opacity(0)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .frame(height: 16)
+                    .allowsHitTesting(false)
+                }
                 .onChange(of: store.entries.count) { oldCount, newCount in
                     guard newCount > oldCount else { return }
                     withAnimation(.easeOut(duration: 0.18)) {
@@ -621,8 +621,12 @@ public struct ScratchpadTapeView: View {
                 }
             }
 
-            // Ephemeral toast / auto-dismissing Undo Clear banner
-            statusAndUndoBanner
+            // Ephemeral toast / auto-dismissing Undo Clear banner (isolated child view)
+            TapeStatusAndUndoBannerView(
+                store: store,
+                haptics: haptics,
+                palette: palette
+            )
 
             // Isolated live input child view so per-digit edits never re-render the tape ForEach
             LiveInputBarView(
@@ -637,82 +641,6 @@ public struct ScratchpadTapeView: View {
             .padding(.horizontal, 14)
             .padding(.bottom, 8)
         }
-    }
-
-    private var statusAndUndoBanner: some View {
-        ZStack {
-            if store.canUndoClear {
-                HStack(spacing: 8) {
-                    Image(systemName: "arrow.uturn.backward.circle.fill")
-                        .font(.caption)
-                        .foregroundStyle(palette.warn)
-                    Text(store.lastUndoLabel ?? "Tape cleared")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(palette.fgPrimary)
-                        .lineLimit(1)
-                    Button {
-                        haptics.utilityTap()
-                        withAnimation(.easeOut(duration: 0.2)) {
-                            store.undoLastClear()
-                        }
-                    } label: {
-                        Text("Undo")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(palette.accent)
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 5)
-                            .background(Capsule().fill(palette.accent.opacity(0.16)))
-                            .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Undo \(store.lastUndoLabel ?? "last change")")
-
-                    Button {
-                        haptics.utilityTap()
-                        withAnimation(.easeOut(duration: 0.16)) {
-                            store.dismissUndo()
-                        }
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(palette.fgMuted)
-                            .frame(width: 28, height: 28)
-                            .contentShape(Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Dismiss undo banner")
-                }
-                .padding(.leading, 12)
-                .padding(.trailing, 6)
-                .padding(.vertical, 4)
-                .scalkGlassPill(palette: palette, tint: palette.warn.opacity(0.14), isActive: false, interactive: false)
-                .padding(.bottom, 6)
-                .transition(.move(edge: .bottom).combined(with: .opacity))
-            } else if let status = store.statusMessage, !status.isEmpty {
-                let isHint = status.lowercased().contains("hold")
-                HStack(spacing: 6) {
-                    Image(systemName: isHint ? "hand.tap.fill" : "checkmark.circle.fill")
-                        .font(.caption2)
-                        .foregroundStyle(isHint ? palette.warn : palette.ok)
-                    Text(status)
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(palette.fgPrimary)
-                        .lineLimit(1)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .scalkGlassPill(
-                    palette: palette,
-                    tint: (isHint ? palette.warn : palette.ok).opacity(0.18),
-                    isActive: false,
-                    interactive: false
-                )
-                .padding(.bottom, 6)
-                .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
-        }
-        .animation(.spring(duration: 0.26, bounce: 0.1), value: store.canUndoClear)
-        .animation(.easeInOut(duration: 0.2), value: store.statusMessage)
     }
 
     private var emptyTapeHints: some View {
@@ -772,8 +700,12 @@ public struct ScratchpadTapeView: View {
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            statusAndUndoBanner
-                .padding(.top, 4)
+            TapeStatusAndUndoBannerView(
+                store: store,
+                haptics: haptics,
+                palette: palette
+            )
+            .padding(.top, 4)
 
             scratchpadAccessoryBar
                 .padding(.horizontal, 10)
@@ -877,6 +809,90 @@ public struct ScratchpadTapeView: View {
                 .contentShape(Capsule())
         }
         .buttonStyle(.plain)
+    }
+}
+
+// MARK: - Isolated Status & Undo Banner (Prevents Transient Toasts From Re-diffing Whole Tape)
+
+private struct TapeStatusAndUndoBannerView: View {
+    let store: ScalkSessionStore
+    let haptics: HapticsEngine
+    let palette: ScalkPalette
+
+    var body: some View {
+        ZStack {
+            if store.canUndoClear {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.uturn.backward.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(palette.warn)
+                    Text(store.lastUndoLabel ?? "Tape cleared")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(palette.fgPrimary)
+                        .lineLimit(1)
+                    Button {
+                        haptics.utilityTap()
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            store.undoLastClear()
+                        }
+                    } label: {
+                        Text("Undo")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(palette.accent)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 5)
+                            .background(Capsule().fill(palette.accent.opacity(0.16)))
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Undo \(store.lastUndoLabel ?? "last change")")
+
+                    Button {
+                        haptics.utilityTap()
+                        withAnimation(.easeOut(duration: 0.16)) {
+                            store.dismissUndo()
+                        }
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(palette.fgMuted)
+                            .frame(width: 28, height: 28)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Dismiss undo banner")
+                }
+                .padding(.leading, 12)
+                .padding(.trailing, 6)
+                .padding(.vertical, 4)
+                .scalkGlassPill(palette: palette, tint: palette.warn.opacity(0.14), isActive: false, interactive: false)
+                .padding(.bottom, 6)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            } else if let status = store.statusMessage, !status.isEmpty {
+                let isHint = status.lowercased().contains("hold")
+                HStack(spacing: 6) {
+                    Image(systemName: isHint ? "hand.tap.fill" : "checkmark.circle.fill")
+                        .font(.caption2)
+                        .foregroundStyle(isHint ? palette.warn : palette.ok)
+                    Text(status)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(palette.fgPrimary)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .scalkGlassPill(
+                    palette: palette,
+                    tint: (isHint ? palette.warn : palette.ok).opacity(0.18),
+                    isActive: false,
+                    interactive: false
+                )
+                .padding(.bottom, 6)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(.spring(duration: 0.26, bounce: 0.1), value: store.canUndoClear)
+        .animation(.easeInOut(duration: 0.2), value: store.statusMessage)
     }
 }
 
@@ -1240,48 +1256,104 @@ private struct TapeRowCardView: View {
         let isPolarSwapChip: Bool
     }
 
-    private var plottableFunction: PlottableFunctionInfo? {
-        PlottableFunctionInfo.detect(expression: entry.expression, result: entry.result)
+    private struct RowDerivedMetadata: Sendable {
+        let plottableFunction: PlottableFunctionInfo?
+        let parsedFunctionTable: ScalkParsedFunctionTable?
+        let canPlotData: Bool
+        let isPlottable: Bool
+        let integerMagnitude: (isNegative: Bool, magnitude: UInt64)?
+        let scrubTarget: ScrubTarget?
+        let expressionHasRadixLiteral: Bool
+        let hasPolarSecondary: Bool
+
+        @MainActor
+        static func compute(for entry: TapeEntry) -> RowDerivedMetadata {
+            guard !entry.isComment else {
+                return RowDerivedMetadata(
+                    plottableFunction: nil,
+                    parsedFunctionTable: nil,
+                    canPlotData: false,
+                    isPlottable: false,
+                    integerMagnitude: nil,
+                    scrubTarget: nil,
+                    expressionHasRadixLiteral: false,
+                    hasPolarSecondary: false
+                )
+            }
+            let resOK = entry.result?.ok == true
+            let fn = PlottableFunctionInfo.detect(expression: entry.expression, result: entry.result)
+            let table = ScalkParsedFunctionTable.parse(expression: entry.expression, result: entry.result)
+            let canPlotData: Bool =
+                resOK
+                && fn == nil
+                && table == nil
+                && entry.cachedDataPlotEligible
+                && InlineDataPlotCardView.canPlot(entry: entry)
+            let isPlottable = (fn != nil && resOK) || canPlotData
+            let intMag = resOK ? entry.result.flatMap(TapeRowCardView.parseIntegerMagnitude(from:)) : nil
+            let scrub = (fn == nil) ? ScrubTarget.detect(in: entry.expression) : nil
+            let lower = entry.expression.lowercased()
+            let hasRadix = lower.contains("0x")
+                || lower.contains("0b")
+                || lower.contains("0o")
+                || lower.contains("#x")
+                || lower.contains("#b")
+                || lower.contains("#o")
+            let hasPolar = resOK && (entry.result?.secondary?.contains("∠") == true)
+            return RowDerivedMetadata(
+                plottableFunction: fn,
+                parsedFunctionTable: table,
+                canPlotData: canPlotData,
+                isPlottable: isPlottable,
+                integerMagnitude: intMag,
+                scrubTarget: scrub,
+                expressionHasRadixLiteral: hasRadix,
+                hasPolarSecondary: hasPolar
+            )
+        }
     }
 
-    private var parsedFunctionTable: ScalkParsedFunctionTable? {
-        ScalkParsedFunctionTable.parse(expression: entry.expression, result: entry.result)
+    @State private var metadata: RowDerivedMetadata
+
+    init(
+        entry: TapeEntry,
+        isLatestValid: Bool,
+        focalNamespace: Namespace.ID,
+        store: ScalkSessionStore,
+        preferences: AppPreferences,
+        haptics: HapticsEngine,
+        palette: ScalkPalette,
+        onOpenConverterWith: @escaping @MainActor (String?, String?) -> Void,
+        onInsertSectionDivider: @escaping @MainActor () -> Void,
+        onShareTapeCard: @escaping @MainActor (UUID) -> Void,
+        onOpenTypesetMath: @escaping @MainActor (TapeEntry) -> Void
+    ) {
+        self.entry = entry
+        self.isLatestValid = isLatestValid
+        self.focalNamespace = focalNamespace
+        self.store = store
+        self.preferences = preferences
+        self.haptics = haptics
+        self.palette = palette
+        self.onOpenConverterWith = onOpenConverterWith
+        self.onInsertSectionDivider = onInsertSectionDivider
+        self.onShareTapeCard = onShareTapeCard
+        self.onOpenTypesetMath = onOpenTypesetMath
+        self._metadata = State(initialValue: RowDerivedMetadata.compute(for: entry))
     }
 
-    private var integerMagnitude: (isNegative: Bool, magnitude: UInt64)? {
-        guard !entry.isComment, let res = entry.result, res.ok else { return nil }
-        return parseIntegerMagnitude(from: res)
-    }
+    private var plottableFunction: PlottableFunctionInfo? { metadata.plottableFunction }
+    private var parsedFunctionTable: ScalkParsedFunctionTable? { metadata.parsedFunctionTable }
+    private var integerMagnitude: (isNegative: Bool, magnitude: UInt64)? { metadata.integerMagnitude }
 
     private var hasProgrammerBaseActive: Bool {
         preferences.showHexPreview || preferences.showOctalPreview || preferences.showBinaryPreview
     }
 
-    private var expressionHasRadixLiteral: Bool {
-        let lower = entry.expression.lowercased()
-        return lower.contains("0x")
-            || lower.contains("0b")
-            || lower.contains("0o")
-            || lower.contains("#x")
-            || lower.contains("#b")
-            || lower.contains("#o")
-    }
-
-    private var canPlotData: Bool {
-        guard !entry.isComment, entry.result?.ok == true, plottableFunction == nil, parsedFunctionTable == nil else {
-            return false
-        }
-        return InlineDataPlotCardView.canPlot(entry: entry)
-    }
-
-    private var isPlottable: Bool {
-        (plottableFunction != nil && entry.result?.ok == true) || canPlotData
-    }
-
-    private var hasPolarSecondary: Bool {
-        guard let res = entry.result, res.ok, let sec = res.secondary else { return false }
-        return sec.contains("∠")
-    }
+    private var expressionHasRadixLiteral: Bool { metadata.expressionHasRadixLiteral }
+    private var canPlotData: Bool { metadata.canPlotData }
+    private var isPlottable: Bool { metadata.isPlottable }
+    private var hasPolarSecondary: Bool { metadata.hasPolarSecondary }
 
     private var canSwipeCopy: Bool {
         !entry.isComment && entry.result?.ok == true
@@ -1300,10 +1372,7 @@ private struct TapeRowCardView: View {
         isDeleteRevealed || isCopyRevealed
     }
 
-    private var scrubTarget: ScrubTarget? {
-        guard !entry.isComment, plottableFunction == nil else { return nil }
-        return ScrubTarget.detect(in: entry.expression)
-    }
+    private var scrubTarget: ScrubTarget? { metadata.scrubTarget }
 
     private func displayedPrimaryText(for res: ScalkEvalResult) -> String {
         if hasPolarSecondary, isPolarSwapped, let sec = res.secondary {
@@ -1414,8 +1483,10 @@ private struct TapeRowCardView: View {
             guard let oldVal, let newVal, oldVal != newVal, entry.result?.ok == true else { return }
             triggerInkBloom()
         }
-        .onChange(of: entry.expression) { _, _ in
-            if !hasPolarSecondary && isPolarSwapped {
+        .onChange(of: entry) { _, newEntry in
+            let nextMetadata = RowDerivedMetadata.compute(for: newEntry)
+            metadata = nextMetadata
+            if !nextMetadata.hasPolarSecondary && isPolarSwapped {
                 isPolarSwapped = false
             }
         }
@@ -2811,9 +2882,9 @@ private struct TapeRowCardView: View {
             }
         }
 
-        // 2. Individual programmer base chips (`0x...`, `0o...`, `0b...`) computed cleanly from integer magnitude
+        // 2. Individual programmer base chips (`0x...`, `0o...`, `0b...`) computed cleanly from cached integer magnitude
         if preferences.showHexPreview || preferences.showOctalPreview || preferences.showBinaryPreview,
-           let intVal = parseIntegerMagnitude(from: res) {
+           let intVal = metadata.integerMagnitude {
             let signPrefix = (intVal.isNegative && intVal.magnitude > 0) ? "-" : ""
 
             if preferences.showHexPreview {
@@ -2965,7 +3036,7 @@ private struct TapeRowCardView: View {
         return unsigned.hasPrefix("0x") || unsigned.hasPrefix("0b") || unsigned.hasPrefix("0o")
     }
 
-    private func parseIntegerMagnitude(from res: ScalkEvalResult) -> (isNegative: Bool, magnitude: UInt64)? {
+    private static func parseIntegerMagnitude(from res: ScalkEvalResult) -> (isNegative: Bool, magnitude: UInt64)? {
         // Never emit raw programmer base chips for unit-bearing quantities (e.g. `100 fpm`)
         guard res.typeName != "quantity" else { return nil }
 
@@ -3000,7 +3071,7 @@ private struct TapeRowCardView: View {
         return (isExact ? "= " : "≈ ") + trimmed
     }
 
-    private func stripChipPrefix(_ raw: String) -> String {
+    private static func stripChipPrefix(_ raw: String) -> String {
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         for prefix in ["≈ ", "= ", "~ "] {
             if s.hasPrefix(prefix) {
@@ -3009,6 +3080,10 @@ private struct TapeRowCardView: View {
             }
         }
         return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func stripChipPrefix(_ raw: String) -> String {
+        Self.stripChipPrefix(raw)
     }
 }
 

@@ -526,6 +526,7 @@ public struct CopyLatestResultIntent: LiveActivityIntent {
         "Copy the selected scalk calculation result to the clipboard."
     )
     public static let supportedModes: IntentModes = .background
+    public static let authenticationPolicy: IntentAuthenticationPolicy = .requiresAuthentication
 
     @Parameter(title: "Copy Mode")
     public var mode: String

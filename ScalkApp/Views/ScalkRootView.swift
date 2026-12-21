@@ -142,9 +142,6 @@ public struct ScalkRootView: View {
             .onChange(of: widgetSyncSignature) { _, _ in
                 store.syncWidgetAndLiveActivity(preferences: preferences, palette: palette)
             }
-            .onChange(of: store.lastResult) { _, _ in
-                store.syncWidgetAndLiveActivity(preferences: preferences, palette: palette)
-            }
             .onChange(of: commandContext.openConverterTrigger) { _, _ in
                 presentSheetFromMenu(.converter)
             }
@@ -157,7 +154,8 @@ public struct ScalkRootView: View {
     }
 
     private func withModalPresentations<Content: View>(_ content: Content) -> some View {
-        withFileOperations(
+        let isRegularWidthSheet = horizontalSizeClass == .regular
+        return withFileOperations(
             content
                 .sheet(isPresented: $showConverterSheet, onDismiss: {
                     converterPrefillValue = nil
@@ -175,7 +173,7 @@ public struct ScalkRootView: View {
                     .presentationDragIndicator(.visible)
                     .presentationCornerRadius(28)
                     .presentationBackground(palette.bgCanvas)
-                    .scalkTrailingSheet()
+                    .scalkTrailingSheet(enabled: isRegularWidthSheet)
                 }
                 .sheet(isPresented: $showFunctionsSheet) {
                     FunctionDrawerSheet(
@@ -188,7 +186,7 @@ public struct ScalkRootView: View {
                     .presentationDragIndicator(.visible)
                     .presentationCornerRadius(28)
                     .presentationBackground(palette.bgCanvas)
-                    .scalkTrailingSheet()
+                    .scalkTrailingSheet(enabled: isRegularWidthSheet)
                 }
                 .sheet(isPresented: $showAppearanceSheet) {
                     AppearanceSheet(
@@ -203,7 +201,7 @@ public struct ScalkRootView: View {
                     .presentationDragIndicator(.visible)
                     .presentationCornerRadius(28)
                     .presentationBackground(palette.bgCanvas)
-                    .scalkTrailingSheet()
+                    .scalkTrailingSheet(enabled: isRegularWidthSheet)
                 }
                 .sheet(isPresented: $showNotebooksSheet) {
                     NotebookSidebarView(
@@ -270,10 +268,11 @@ public struct ScalkRootView: View {
             }
             .fileExporter(
                 isPresented: $showFileExporter,
-                document: exportDocument,
-                contentType: exportFormat.contentType,
+                item: exportDocument,
+                contentTypes: [exportFormat.contentType],
                 defaultFilename: exportFilename
             ) { result in
+                exportDocument = nil
                 switch result {
                 case .success:
                     haptics.evalSuccess()
@@ -283,6 +282,8 @@ public struct ScalkRootView: View {
                     haptics.evalError()
                     ioErrorMessage = error.localizedDescription
                 }
+            } onCancellation: {
+                exportDocument = nil
             }
             .alert(
                 "File Operation Error",

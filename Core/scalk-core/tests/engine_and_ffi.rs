@@ -1735,3 +1735,243 @@ fn v4_amort_and_invest_schedule_tables_and_catalog() {
     assert_eq!(eng.eval("invest(-100, 100, 5%, 10)")["ok"], Value::Bool(false));
     assert_eq!(eng.eval("invest(1000, -10, 5%, 10)")["ok"], Value::Bool(false));
 }
+
+#[test]
+fn phase2a_toggle_comment_utf8_char_boundary_safety() {
+    use scalk_core::engine::parser::toggle_comment_lines;
+
+    // Previously caused SIGABRT (`end byte index 1 is not a char boundary`) under panic=abort.
+    let edit = toggle_comment_lines("π + 1", 1, 1);
+    assert!(edit.commented);
+    assert_eq!(edit.replacement, "; π + 1");
+    assert_eq!(edit.replace_start, 0);
+    assert_eq!(edit.replace_end, "π + 1".len());
+
+    // Exhaustive mid-codepoint offsets across multi-byte Unicode lines (π, √, θ, emoji).
+    let src = "π + 1\n√2 + θ\n; already commented π\n";
+    for i in 0..=src.len() {
+        let e1 = toggle_comment_lines(src, i, i);
+        assert!(src.is_char_boundary(e1.replace_start));
+        assert!(src.is_char_boundary(e1.replace_end));
+        assert!(e1.replace_start <= e1.replace_end);
+        let j = (i + 3).min(src.len() + 5);
+        let e2 = toggle_comment_lines(src, i, j);
+        assert!(src.is_char_boundary(e2.replace_start));
+        assert!(src.is_char_boundary(e2.replace_end));
+    }
+
+    // Verify FFI entry point `scalk_toggle_comment` handles mid-UTF-8 byte offset safely.
+    let c_src = CString::new("π + 1").unwrap();
+    // SAFETY: valid C string; returned pointer is freed immediately after decoding.
+    let raw = unsafe { scalk_toggle_comment(c_src.as_ptr(), 1, 1) };
+    assert!(!raw.is_null());
+    // SAFETY: valid NUL-terminated UTF-8 C string from `scalk_toggle_comment`.
+    let decoded: Value = serde_json::from_str(unsafe { CStr::from_ptr(raw) }.to_str().unwrap()).unwrap();
+    // SAFETY: freed once.
+    unsafe { scalk_string_free(raw) };
+    assert_eq!(decoded["commented"], Value::Bool(true));
+    assert_eq!(decoded["text"], "; π + 1");
+}
+
+#[test]
+fn phase2a_f64_base10_formatting_parity_with_dashu() {
+    use scalk_core::engine::big::{Float, Rational, const_e, float};
+    use scalk_core::engine::value::Val;
+
+    // Verify boxed Val stays compact (<= 72 bytes, down from 176 bytes).
+    assert!(
+        std::mem::size_of::<Val>() <= 72,
+        "expected compact Val <= 72 bytes, got {}",
+        std::mem::size_of::<Val>()
+    );
+
+    // Verify cached PI_256 / E_256 hit for prec <= 256 matches freshly computed values.
+    for prec in [53u32, 64, 128, 256] {
+        let e_cached = const_e(prec);
+        let e_fresh = Float::with_val(prec, 1).exp();
+        assert_eq!(e_cached, e_fresh, "const_e({prec}) mismatch");
+        let pi_cached = Float::with_val(prec, float::Constant::Pi);
+        assert!(
+            (pi_cached.to_f64() - std::f64::consts::PI).abs() < 1e-15,
+            "pi({prec}) f64 mismatch"
+        );
+    }
+
+    // Exhaustive base-10 rounding parity vs `dashu::FBig::<HalfEven, 10>` across ties,
+    // carry boundaries, extreme exponents, negative zero, and exact rationals.
+    let decimal_cases = [
+        "0.5",
+        "1.5",
+        "2.5",
+        "3.5",
+        "-2.5",
+        "1.25",
+        "1.35",
+        "-1.35",
+        "1.235",
+        "9.995",
+        "9.999999999999995",
+        "9.999999999999994",
+        "9.999999999999999",
+        "9.9999999999999999",
+        "1.000000000000005",
+        "1.0000000000000001",
+        "0.00005",
+        "0.00015",
+        "3.1415926535897932384626433832795",
+        "2.7182818284590452353602874713527",
+        "1.602176634e-19",
+        "6.62607015e-34",
+        "1e-290",
+        "1e-305",
+        "1e-315",
+        "1e290",
+        "1e305",
+        "1.234567890123456e400",
+        "-9.876543210987654e-400",
+        "123456789012345.5",
+        "0.999999999999995",
+    ];
+    for s in decimal_cases {
+        let f = Float::with_val(256, Float::parse(s).unwrap());
+        for req in 1..=16 {
+            assert_eq!(
+                f.to_sign_string_exp(10, Some(req)),
+                f.to_sign_string_exp_dashu(Some(req)),
+                "parity mismatch for {s} at req={req}"
+            );
+        }
+    }
+
+    // Negative zero, positive zero, infinities, NaN
+    let special_cases = [
+        Float::new(256),
+        Float::with_val(256, float::Special::NegZero),
+        Float::with_val(256, float::Special::Infinity),
+        Float::with_val(256, float::Special::NegInfinity),
+        Float::with_val(256, float::Special::Nan),
+        Float::with_val(256, float::Constant::Pi),
+        const_e(256),
+        Float::with_val(256, 2).sqrt(),
+    ];
+    for f in &special_cases {
+        for req in [1, 2, 6, 12, 14, 15, 16, 25] {
+            assert_eq!(
+                f.to_sign_string_exp(10, Some(req)),
+                f.to_sign_string_exp_dashu(Some(req)),
+                "special parity mismatch at req={req}"
+            );
+        }
+    }
+
+    // Exact rationals (including halfway ties and repeating decimals)
+    let rat_cases: &[(i64, i64)] = &[
+        (1, 2),
+        (1, 3),
+        (2, 3),
+        (1, 7),
+        (1, 8),
+        (5, 2),
+        (127, 250),
+        (355, 113),
+        (-7, 20),
+        (999_999, 1_000_000),
+        (1_000_000_000_000_005, 1_000_000_000_000_000),
+    ];
+    for &(n, d) in rat_cases {
+        let r = Rational::from((n, d));
+        let f = Float::with_val(256, &r);
+        for req in 1..=16 {
+            assert_eq!(
+                f.to_sign_string_exp(10, Some(req)),
+                f.to_sign_string_exp_dashu(Some(req)),
+                "rational {n}/{d} parity mismatch at req={req}"
+            );
+        }
+    }
+}
+
+#[test]
+fn phase2a_fast_f64_plot_sampling_and_analysis_accuracy() {
+    let eng = TestEngine::new();
+
+    // 1. Transcendental product `sin(pi*x) * exp(-0.1*x^2)` on [-3, 3]
+    let samples = eng.sample_fn("sin(pi*x) * exp(-0.1*x^2)", "x", -3.0, 3.0, 256);
+    assert_eq!(samples.len(), 256);
+    for (i, &y) in samples.iter().enumerate() {
+        let x = -3.0 + 6.0 * (i as f64) / 255.0;
+        let expected = (std::f64::consts::PI * x).sin() * (-0.1 * x * x).exp();
+        assert!(
+            (y - expected).abs() < 1e-12,
+            "sample[{i}] at x={x}: got {y}, expected {expected}"
+        );
+    }
+
+    let analysis = eng.analyze_fn_opts("sin(pi*x) * exp(-0.1*x^2)", "x", -3.0, 3.0, 120, true, true);
+    assert_eq!(analysis["ok"], Value::Bool(true));
+    let roots = analysis["roots"].as_array().unwrap();
+    assert!(roots.len() >= 5, "expected interior roots of sin(pi*x)*exp(-0.1*x^2), got {roots:?}");
+    for expected_root in [-2.0_f64, -1.0, 0.0, 1.0, 2.0] {
+        assert!(
+            roots.iter().any(|r| (r["x"].as_f64().unwrap() - expected_root).abs() < 1e-5),
+            "missing root near {expected_root} in {roots:?}"
+        );
+    }
+    assert!(analysis["y_intercept"].as_f64().unwrap().abs() < 1e-10);
+    // Odd function over symmetric interval [-3, 3] has integral = 0
+    assert!(analysis["integral"].as_f64().unwrap().abs() < 1e-6);
+    assert_eq!(analysis["deriv_samples"].as_array().unwrap().len(), 120);
+
+    // 2. Polynomial `x^3 - 3*x` on [-3, 3]
+    let poly_samples = eng.sample_fn("x^3 - 3*x", "x", -3.0, 3.0, 121);
+    assert_eq!(poly_samples.len(), 121);
+    for (i, &y) in poly_samples.iter().enumerate() {
+        let x = -3.0 + 6.0 * (i as f64) / 120.0;
+        let expected = x.powi(3) - 3.0 * x;
+        assert!((y - expected).abs() < 1e-11, "poly[{i}] at x={x}: got {y}, expected {expected}");
+    }
+    let poly_an = eng.analyze_fn_opts("x^3 - 3*x", "x", -3.0, 3.0, 120, true, true);
+    assert_eq!(poly_an["ok"], Value::Bool(true));
+    let p_roots = poly_an["roots"].as_array().unwrap();
+    assert_eq!(p_roots.len(), 3, "expected 3 roots for x^3 - 3x, got {p_roots:?}");
+    assert!((p_roots[0]["x"].as_f64().unwrap() + 3.0_f64.sqrt()).abs() < 1e-5);
+    assert!(p_roots[1]["x"].as_f64().unwrap().abs() < 1e-5);
+    assert!((p_roots[2]["x"].as_f64().unwrap() - 3.0_f64.sqrt()).abs() < 1e-5);
+    let p_ext = poly_an["extrema"].as_array().unwrap();
+    assert_eq!(p_ext.len(), 2, "expected 2 extrema for x^3 - 3x, got {p_ext:?}");
+    assert_eq!(p_ext[0]["kind"], "max");
+    assert!((p_ext[0]["x"].as_f64().unwrap() + 1.0).abs() < 1e-4);
+    assert!((p_ext[0]["y"].as_f64().unwrap() - 2.0).abs() < 1e-4);
+    assert_eq!(p_ext[1]["kind"], "min");
+    assert!((p_ext[1]["x"].as_f64().unwrap() - 1.0).abs() < 1e-4);
+    assert!((p_ext[1]["y"].as_f64().unwrap() + 2.0).abs() < 1e-4);
+    assert!(poly_an["integral"].as_f64().unwrap().abs() < 1e-6);
+
+    // 3. Domain errors (sqrt/ln/div-by-zero), user variables, closures, and shadowed builtins
+    let sqrt_s = eng.sample_fn("sqrt(x)", "x", -2.0, 2.0, 5);
+    assert!(sqrt_s[0].is_nan() && sqrt_s[1].is_nan());
+    assert!((sqrt_s[2] - 0.0).abs() < 1e-12 && (sqrt_s[4] - 2.0_f64.sqrt()).abs() < 1e-12);
+
+    let inv_s = eng.sample_fn("1 / x", "x", -1.0, 1.0, 3);
+    assert!((inv_s[0] + 1.0).abs() < 1e-12 && inv_s[1].is_nan() && (inv_s[2] - 1.0).abs() < 1e-12);
+
+    eng.eval_ok_primary("a = 2.5");
+    eng.eval_ok_primary("g(x) = a * x^2 + 1");
+    let g_s = eng.sample_fn("g", "x", 0.0, 2.0, 3);
+    assert!((g_s[0] - 1.0).abs() < 1e-12);
+    assert!((g_s[1] - 3.5).abs() < 1e-12);
+    assert!((g_s[2] - 11.0).abs() < 1e-12);
+
+    // Degree mode trig accuracy
+    eng.configure(true, true, 12, 0, true);
+    let deg_s = eng.sample_fn("sin(x)", "x", 0.0, 90.0, 4);
+    assert!(deg_s[0].abs() < 1e-12);
+    assert!((deg_s[1] - 0.5).abs() < 1e-12);
+    assert!((deg_s[3] - 1.0).abs() < 1e-12);
+    eng.configure(true, false, 12, 0, true);
+
+    // Shadowed builtin falls back cleanly to CEK evaluator
+    eng.eval_ok_primary("(define sin (lambda (t) (* t 2)))");
+    let shad = eng.sample_fn("sin(x)", "x", 0.0, 2.0, 3);
+    assert!((shad[1] - 2.0).abs() < 1e-12 && (shad[2] - 4.0).abs() < 1e-12);
+}

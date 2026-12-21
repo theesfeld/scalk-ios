@@ -3,6 +3,7 @@
 
 import Charts
 import Foundation
+import Observation
 import SwiftUI
 
 // MARK: - 1-Arg Function Detector
@@ -221,6 +222,54 @@ public struct PlottableFunctionInfo: Sendable, Equatable {
 
 // MARK: - Editorial Smart Inline 2D Graphing Card
 
+private struct InlinePlotPoint: Identifiable, Sendable {
+    let id: Int
+    let x: Double
+    let y: Double
+}
+
+private enum InlinePlotFeatureKind: String, Sendable {
+    case root = "Root"
+    case localMax = "Max"
+    case localMin = "Min"
+    case yIntercept = "y-int"
+    case intersection = "f=g"
+}
+
+private struct InlinePlotSnappableFeature: Identifiable, Equatable, Sendable {
+    let id: String
+    let x: Double
+    let y: Double
+    let kind: InlinePlotFeatureKind
+}
+
+/// Isolated `@Observable` crosshair state so 120Hz trace drags only invalidate the lightweight
+/// header readout and `.chartOverlay` crosshair view — never the ~660 `.catmullRom` Chart marks.
+@Observable
+@MainActor
+private final class InlinePlotCrosshairState {
+    var selectedPoint: InlinePlotPoint?
+    var snappedFeature: InlinePlotSnappableFeature?
+    @ObservationIgnored var lastCrosshairIndex: Int?
+    @ObservationIgnored var lastSnappedFeatureID: String?
+
+    func clear() {
+        selectedPoint = nil
+        snappedFeature = nil
+        lastCrosshairIndex = nil
+        lastSnappedFeatureID = nil
+    }
+}
+
+private func inlinePlotFeatureColor(for kind: InlinePlotFeatureKind, palette: ScalkPalette) -> Color {
+    switch kind {
+    case .root: palette.accent
+    case .localMax, .localMin: palette.warn
+    case .yIntercept: palette.tokUnit
+    case .intersection: palette.ok
+    }
+}
+
 /// Compact inline Swift Charts 2D function plot embedded directly inside a tape card.
 /// Supports soft editorial area fills, catmull-Rom curves, root/extremum/y-intercept markers
 /// with 3% magnetic crosshair snap, `f'(x)` derivative overlay, shaded `∫` definite integral,
@@ -234,26 +283,9 @@ public struct InlinePlotCardView: View {
     let revisionToken: String
     let onCollapse: @MainActor () -> Void
 
-    private struct PlotPoint: Identifiable, Sendable {
-        let id: Int
-        let x: Double
-        let y: Double
-    }
-
-    private enum FeatureKind: String, Sendable {
-        case root = "Root"
-        case localMax = "Max"
-        case localMin = "Min"
-        case yIntercept = "y-int"
-        case intersection = "f=g"
-    }
-
-    private struct SnappableFeature: Identifiable, Equatable, Sendable {
-        let id: String
-        let x: Double
-        let y: Double
-        let kind: FeatureKind
-    }
+    private typealias PlotPoint = InlinePlotPoint
+    private typealias FeatureKind = InlinePlotFeatureKind
+    private typealias SnappableFeature = InlinePlotSnappableFeature
 
     private static let defaultMinX: Double = -10.0
     private static let defaultMaxX: Double = 10.0
@@ -266,10 +298,7 @@ public struct InlinePlotCardView: View {
     @State private var yMax: Double = 10.0
     @State private var segments: [[PlotPoint]] = []
     @State private var allFinitePoints: [PlotPoint] = []
-    @State private var selectedPoint: PlotPoint?
-    @State private var snappedFeature: SnappableFeature?
-    @State private var lastCrosshairIndex: Int?
-    @State private var lastSnappedFeatureID: String?
+    @State private var crosshair = InlinePlotCrosshairState()
     @State private var isPanMode: Bool = false
     @State private var hasInteracted: Bool = false
 
@@ -287,9 +316,10 @@ public struct InlinePlotCardView: View {
     @State private var panStartDomain: (Double, Double)?
     @State private var isMagnifying: Bool = false
 
-    // Off-main sampling/analysis tasks & ~35ms pan/zoom throttle
+    // Off-main sampling/analysis tasks & ~35ms pan/zoom/slider throttle + trailing ~150ms analysis
     @State private var resampleTask: Task<Void, Never>?
     @State private var throttleCooldownTask: Task<Void, Never>?
+    @State private var trailingAnalysisTask: Task<Void, Never>?
     @State private var isThrottleWindowActive: Bool = false
     @State private var hasPendingThrottledResample: Bool = false
     @State private var analyzedWithDerivative: Bool = false
@@ -354,6 +384,8 @@ public struct InlinePlotCardView: View {
             resampleTask = nil
             throttleCooldownTask?.cancel()
             throttleCooldownTask = nil
+            trailingAnalysisTask?.cancel()
+            trailingAnalysisTask = nil
             isThrottleWindowActive = false
             hasPendingThrottledResample = false
         }
@@ -362,7 +394,8 @@ public struct InlinePlotCardView: View {
                !otherOneArgFunctions.contains(where: { $0.functionName == currentOverlay.functionName }) {
                 overlayFunction = nil
             }
-            requestResample(includeAnalysis: true, immediate: true)
+            requestResample(includeAnalysis: false, immediate: false)
+            scheduleTrailingAnalysis()
         }
         .onChange(of: preferences.angleDeg) { _, _ in
             requestResample(includeAnalysis: true, immediate: true)
@@ -382,132 +415,39 @@ public struct InlinePlotCardView: View {
     // MARK: - Header (Live Crosshair Readout + Compact Controls)
 
     private var plotHeader: some View {
-        let controlFill = palette.bgChrome.opacity(palette.isDark ? 0.85 : 0.96)
-        let controlBorder = palette.isHighContrast ? palette.borderControl : palette.borderSubtle
-
-        return HStack(spacing: 6) {
-            if let pt = selectedPoint {
-                Button {
-                    haptics.evalSuccess()
-                    let val = Self.formatCompact(pt.y)
-                    let xStr = Self.formatCompact(pt.x)
-                    store.copyText(val, label: "Copied \(info.functionName)(\(xStr)) = \(val)")
-                } label: {
-                    HStack(spacing: 5) {
-                        if let snapped = snappedFeature {
-                            Text(snapped.kind.rawValue)
-                                .font(.system(size: 9.5, weight: .bold))
-                                .foregroundStyle(featureColor(for: snapped.kind))
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(
-                                    Capsule()
-                                        .fill(featureColor(for: snapped.kind).opacity(palette.isDark ? 0.22 : 0.14))
-                                )
-                                .transition(.opacity.combined(with: .scale(scale: 0.9)))
-                        }
-
-                        Text("\(info.varName)=\(Self.formatCompact(pt.x))  \(info.functionName)=\(Self.formatCompact(pt.y))")
-                            .scalkMonoFont(preferences.fontChoice, size: 11, weight: .semibold, relativeTo: .caption2)
-                            .monospacedDigit()
-                            .contentTransition(.numericText())
-                            .foregroundStyle(snappedFeature.map { featureColor(for: $0.kind) } ?? palette.ok)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.75)
-                    }
-                    .padding(.vertical, 4)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .animation(.snappy(duration: 0.14), value: pt.x)
-                .accessibilityLabel("Copy traced value \(Self.formatCompact(pt.y))")
-            } else {
-                HStack(spacing: 6) {
-                    Text("\(info.functionName)(\(info.varName))")
-                        .scalkMonoFont(preferences.fontChoice, size: 12, weight: .semibold, relativeTo: .caption)
-                        .foregroundStyle(palette.accent)
-                        .lineLimit(1)
-
-                    if let overlay = overlayFunction {
-                        Text("vs \(overlay.functionName)")
-                            .scalkMonoFont(preferences.fontChoice, size: 11, weight: .semibold, relativeTo: .caption2)
-                            .foregroundStyle(palette.ok)
-                            .lineLimit(1)
-                    }
-                }
-            }
-
-            Spacer(minLength: 4)
-
-            // Crosshair vs Pan drag mode toggle
-            Button {
+        InlinePlotHeaderView(
+            store: store,
+            fontChoice: preferences.fontChoice,
+            haptics: haptics,
+            palette: palette,
+            info: info,
+            overlayFunctionName: overlayFunction?.functionName,
+            crosshair: crosshair,
+            isPanMode: isPanMode,
+            isZoomedOrPanned: isZoomedOrPanned,
+            onTogglePanMode: {
                 haptics.selectionChanged()
                 isPanMode.toggle()
                 panStartDomain = nil
                 if isPanMode {
-                    selectedPoint = nil
-                    snappedFeature = nil
-                    lastSnappedFeatureID = nil
+                    crosshair.clear()
                 }
-            } label: {
-                Image(systemName: isPanMode ? "hand.draw.fill" : "scope")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(isPanMode ? palette.accent : palette.fgPrimary.opacity(0.85))
-                    .frame(width: 34, height: 30)
-                    .background(
-                        Capsule()
-                            .fill(isPanMode ? palette.accent.opacity(palette.isDark ? 0.2 : 0.14) : controlFill)
-                    )
-                    .overlay(
-                        Capsule()
-                            .strokeBorder(isPanMode ? palette.accent.opacity(0.55) : controlBorder, lineWidth: 1)
-                    )
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(isPanMode ? "Switch to Crosshair Scrub Mode" : "Switch to Drag-to-Pan Mode")
-
-            if isZoomedOrPanned || selectedPoint != nil {
-                Button {
-                    haptics.utilityTap()
-                    xMin = Self.defaultMinX
-                    xMax = Self.defaultMaxX
-                    selectedPoint = nil
-                    snappedFeature = nil
-                    lastCrosshairIndex = nil
-                    lastSnappedFeatureID = nil
-                    panStartDomain = nil
-                    zoomStartDomain = nil
-                    isMagnifying = false
-                    requestResample(includeAnalysis: true, immediate: true)
-                } label: {
-                    Image(systemName: "arrow.counterclockwise")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(palette.fgPrimary)
-                        .frame(width: 34, height: 30)
-                        .background(Capsule().fill(controlFill))
-                        .overlay(Capsule().strokeBorder(controlBorder, lineWidth: 1))
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Reset Plot Zoom")
-            }
-
-            Button {
+            },
+            onReset: {
+                haptics.utilityTap()
+                xMin = Self.defaultMinX
+                xMax = Self.defaultMaxX
+                crosshair.clear()
+                panStartDomain = nil
+                zoomStartDomain = nil
+                isMagnifying = false
+                requestResample(includeAnalysis: true, immediate: true)
+            },
+            onCollapse: {
                 haptics.utilityTap()
                 onCollapse()
-            } label: {
-                Image(systemName: "chevron.up")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(palette.fgPrimary.opacity(0.85))
-                    .frame(width: 34, height: 30)
-                    .background(Capsule().fill(controlFill))
-                    .overlay(Capsule().strokeBorder(controlBorder, lineWidth: 1))
-                    .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Collapse Plot")
-        }
+        )
     }
 
     // MARK: - Swift Charts Canvas
@@ -517,7 +457,6 @@ public struct InlinePlotCardView: View {
         let gridOpacity: Double = palette.isHighContrast ? 0.85 : (palette.isDark ? 0.55 : 0.78)
         let plotFill: Color = palette.isDark ? palette.bgCanvas.opacity(0.65) : palette.bgChrome.opacity(0.55)
         let areaBaselineY: Double = min(max(0.0, yMin), yMax)
-        let crosshairColor: Color = snappedFeature.map { featureColor(for: $0.kind) } ?? palette.ok
 
         return ZStack {
             Chart {
@@ -639,43 +578,8 @@ public struct InlinePlotCardView: View {
                         x: .value("Feature X", feat.x),
                         y: .value("Feature Y", feat.y)
                     )
-                    .foregroundStyle(featureColor(for: feat.kind))
+                    .foregroundStyle(inlinePlotFeatureColor(for: feat.kind, palette: palette))
                     .symbolSize(24)
-                }
-
-                // Live crosshair & halo ring around active sample dot
-                if let pt = selectedPoint {
-                    RuleMark(x: .value("Selected X", pt.x))
-                        .foregroundStyle(palette.fgMuted.opacity(palette.isDark ? 0.6 : 0.75))
-                        .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
-
-                    RuleMark(y: .value("Selected Y", pt.y))
-                        .foregroundStyle(palette.fgMuted.opacity(palette.isDark ? 0.4 : 0.55))
-                        .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
-
-                    // Soft outer halo ring
-                    PointMark(
-                        x: .value("Selected X", pt.x),
-                        y: .value("Selected Y", pt.y)
-                    )
-                    .foregroundStyle(crosshairColor.opacity(palette.isHighContrast ? 0.38 : 0.24))
-                    .symbolSize(210)
-
-                    // Crisp inner cutout ring
-                    PointMark(
-                        x: .value("Selected X", pt.x),
-                        y: .value("Selected Y", pt.y)
-                    )
-                    .foregroundStyle(palette.bgSurface)
-                    .symbolSize(96)
-
-                    // Solid center crosshair dot
-                    PointMark(
-                        x: .value("Selected X", pt.x),
-                        y: .value("Selected Y", pt.y)
-                    )
-                    .foregroundStyle(crosshairColor)
-                    .symbolSize(48)
                 }
             }
             .chartXScale(domain: xMin...xMax)
@@ -720,71 +624,80 @@ public struct InlinePlotCardView: View {
             }
             .chartOverlay { proxy in
                 GeometryReader { geo in
-                    Rectangle()
-                        .fill(Color.clear)
-                        .contentShape(Rectangle())
-                        .highPriorityGesture(
-                            DragGesture(minimumDistance: 0)
-                                .onChanged { value in
-                                    markInteracted()
-                                    guard !isMagnifying, let plotFrame = proxy.plotFrame else { return }
-                                    let frame = geo[plotFrame]
-                                    let plotWidth = max(1, frame.width)
+                    ZStack {
+                        Rectangle()
+                            .fill(Color.clear)
+                            .contentShape(Rectangle())
+                            .highPriorityGesture(
+                                DragGesture(minimumDistance: 0)
+                                    .onChanged { value in
+                                        markInteracted()
+                                        guard !isMagnifying, let plotFrame = proxy.plotFrame else { return }
+                                        let frame = geo[plotFrame]
+                                        let plotWidth = max(1, frame.width)
 
-                                    if isPanMode {
-                                        if panStartDomain == nil {
-                                            panStartDomain = (xMin, xMax)
+                                        if isPanMode {
+                                            if panStartDomain == nil {
+                                                panStartDomain = (xMin, xMax)
+                                            }
+                                            if let base = panStartDomain {
+                                                let span = base.1 - base.0
+                                                let dx = -Double(value.translation.width / plotWidth) * span
+                                                xMin = base.0 + dx
+                                                xMax = base.1 + dx
+                                                requestResample(includeAnalysis: false, immediate: false)
+                                            }
+                                        } else {
+                                            let localX = min(max(0, value.location.x - frame.origin.x), frame.width)
+                                            guard let targetX: Double = proxy.value(atX: localX) else { return }
+                                            updateCrosshair(near: targetX)
                                         }
-                                        if let base = panStartDomain {
-                                            let span = base.1 - base.0
-                                            let dx = -Double(value.translation.width / plotWidth) * span
-                                            xMin = base.0 + dx
-                                            xMax = base.1 + dx
-                                            requestResample(includeAnalysis: false, immediate: false)
-                                        }
-                                    } else {
-                                        let localX = min(max(0, value.location.x - frame.origin.x), frame.width)
-                                        guard let targetX: Double = proxy.value(atX: localX) else { return }
-                                        updateCrosshair(near: targetX)
                                     }
-                                }
-                                .onEnded { _ in
-                                    let wasPanning = panStartDomain != nil
-                                    panStartDomain = nil
-                                    if wasPanning {
+                                    .onEnded { _ in
+                                        let wasPanning = panStartDomain != nil
+                                        panStartDomain = nil
+                                        if wasPanning {
+                                            requestResample(includeAnalysis: true, immediate: true)
+                                        }
+                                    }
+                            )
+                            .simultaneousGesture(
+                                MagnifyGesture()
+                                    .onChanged { value in
+                                        markInteracted()
+                                        if !isMagnifying {
+                                            isMagnifying = true
+                                            panStartDomain = nil
+                                        }
+                                        if zoomStartDomain == nil {
+                                            zoomStartDomain = (xMin, xMax)
+                                        }
+                                        guard let base = zoomStartDomain else { return }
+                                        let center = (base.0 + base.1) * 0.5
+                                        let baseHalf = (base.1 - base.0) * 0.5
+                                        let scale = max(0.05, min(20.0, Double(value.magnification)))
+                                        let newHalf = max(1e-4, min(1e6, baseHalf / scale))
+                                        xMin = center - newHalf
+                                        xMax = center + newHalf
+                                        crosshair.clear()
+                                        requestResample(includeAnalysis: false, immediate: false)
+                                    }
+                                    .onEnded { _ in
+                                        zoomStartDomain = nil
+                                        isMagnifying = false
                                         requestResample(includeAnalysis: true, immediate: true)
                                     }
-                                }
-                        )
-                        .simultaneousGesture(
-                            MagnifyGesture()
-                                .onChanged { value in
-                                    markInteracted()
-                                    if !isMagnifying {
-                                        isMagnifying = true
-                                        panStartDomain = nil
-                                    }
-                                    if zoomStartDomain == nil {
-                                        zoomStartDomain = (xMin, xMax)
-                                    }
-                                    guard let base = zoomStartDomain else { return }
-                                    let center = (base.0 + base.1) * 0.5
-                                    let baseHalf = (base.1 - base.0) * 0.5
-                                    let scale = max(0.05, min(20.0, Double(value.magnification)))
-                                    let newHalf = max(1e-4, min(1e6, baseHalf / scale))
-                                    xMin = center - newHalf
-                                    xMax = center + newHalf
-                                    selectedPoint = nil
-                                    snappedFeature = nil
-                                    lastSnappedFeatureID = nil
-                                    requestResample(includeAnalysis: false, immediate: false)
-                                }
-                                .onEnded { _ in
-                                    zoomStartDomain = nil
-                                    isMagnifying = false
-                                    requestResample(includeAnalysis: true, immediate: true)
-                                }
-                        )
+                            )
+
+                        if let plotFrame = proxy.plotFrame {
+                            InlinePlotCrosshairOverlayView(
+                                proxy: proxy,
+                                plotRect: geo[plotFrame],
+                                crosshair: crosshair,
+                                palette: palette
+                            )
+                        }
+                    }
                 }
             }
 
@@ -986,17 +899,22 @@ public struct InlinePlotCardView: View {
         }
     }
 
-    private func featureColor(for kind: FeatureKind) -> Color {
-        switch kind {
-        case .root: palette.accent
-        case .localMax, .localMin: palette.warn
-        case .yIntercept: palette.tokUnit
-        case .intersection: palette.ok
+    private func scheduleTrailingAnalysis() {
+        trailingAnalysisTask?.cancel()
+        trailingAnalysisTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(150))
+            guard !Task.isCancelled else { return }
+            trailingAnalysisTask = nil
+            requestResample(includeAnalysis: true, immediate: true)
         }
     }
 
     private func requestResample(includeAnalysis: Bool, immediate: Bool) {
         if immediate {
+            if includeAnalysis {
+                trailingAnalysisTask?.cancel()
+                trailingAnalysisTask = nil
+            }
             throttleCooldownTask?.cancel()
             throttleCooldownTask = nil
             isThrottleWindowActive = false
@@ -1094,7 +1012,7 @@ public struct InlinePlotCardView: View {
                 overlaySegments = []
             }
 
-            if let sel = selectedPoint {
+            if let sel = crosshair.selectedPoint {
                 updateCrosshair(near: sel.x, silent: true)
             }
 
@@ -1139,7 +1057,7 @@ public struct InlinePlotCardView: View {
                 ySpan: max(1e-9, fittedMax - fittedMin)
             )
 
-            if let sel = selectedPoint {
+            if let sel = crosshair.selectedPoint {
                 updateCrosshair(near: sel.x, silent: true)
             }
         }
@@ -1330,8 +1248,8 @@ public struct InlinePlotCardView: View {
 
     private func updateCrosshair(near targetX: Double, silent: Bool = false) {
         guard !allFinitePoints.isEmpty else {
-            selectedPoint = nil
-            snappedFeature = nil
+            crosshair.selectedPoint = nil
+            crosshair.snappedFeature = nil
             return
         }
 
@@ -1348,27 +1266,27 @@ public struct InlinePlotCardView: View {
         }
 
         if let feat = closestFeature {
-            if !silent, lastSnappedFeatureID != feat.id {
-                lastSnappedFeatureID = feat.id
-                lastCrosshairIndex = nil
+            if !silent, crosshair.lastSnappedFeatureID != feat.id {
+                crosshair.lastSnappedFeatureID = feat.id
+                crosshair.lastCrosshairIndex = nil
                 haptics.selectionChanged()
             }
-            snappedFeature = feat
-            selectedPoint = PlotPoint(id: -1, x: feat.x, y: feat.y)
+            crosshair.snappedFeature = feat
+            crosshair.selectedPoint = PlotPoint(id: -1, x: feat.x, y: feat.y)
             return
         }
 
-        snappedFeature = nil
-        lastSnappedFeatureID = nil
+        crosshair.snappedFeature = nil
+        crosshair.lastSnappedFeatureID = nil
 
         guard let best = Self.nearestPoint(in: allFinitePoints, to: targetX) else {
             return
         }
-        if !silent, lastCrosshairIndex != best.id {
-            lastCrosshairIndex = best.id
+        if !silent, crosshair.lastCrosshairIndex != best.id {
+            crosshair.lastCrosshairIndex = best.id
             haptics.scrubTick()
         }
-        selectedPoint = best
+        crosshair.selectedPoint = best
     }
 
     /// O(log N) binary search over `allFinitePoints` (monotonically ordered by ascending `x`).
@@ -1395,7 +1313,7 @@ public struct InlinePlotCardView: View {
         return abs(prev.x - targetX) <= abs(curr.x - targetX) ? prev : curr
     }
 
-    private static func formatCompact(_ value: Double) -> String {
+    fileprivate static func formatCompact(_ value: Double) -> String {
         if abs(value) < 1e-12 { return "0" }
         if abs(value) >= 1e5 || abs(value) < 1e-3 {
             return String(format: "%.3g", value)
@@ -1409,6 +1327,186 @@ public struct InlinePlotCardView: View {
             return String(format: "%.0f", value)
         }
         return String(format: "%.3g", value)
+    }
+}
+
+/// Isolated header child view that observes `InlinePlotCrosshairState` without invalidating the Chart canvas.
+private struct InlinePlotHeaderView: View {
+    let store: ScalkSessionStore
+    let fontChoice: ScalkFontChoice
+    let haptics: HapticsEngine
+    let palette: ScalkPalette
+    let info: PlottableFunctionInfo
+    let overlayFunctionName: String?
+    let crosshair: InlinePlotCrosshairState
+    let isPanMode: Bool
+    let isZoomedOrPanned: Bool
+    let onTogglePanMode: @MainActor () -> Void
+    let onReset: @MainActor () -> Void
+    let onCollapse: @MainActor () -> Void
+
+    var body: some View {
+        let controlFill = palette.bgChrome.opacity(palette.isDark ? 0.85 : 0.96)
+        let controlBorder = palette.isHighContrast ? palette.borderControl : palette.borderSubtle
+        let selectedPoint = crosshair.selectedPoint
+        let snappedFeature = crosshair.snappedFeature
+
+        HStack(spacing: 6) {
+            if let pt = selectedPoint {
+                Button {
+                    haptics.evalSuccess()
+                    let val = InlinePlotCardView.formatCompact(pt.y)
+                    let xStr = InlinePlotCardView.formatCompact(pt.x)
+                    store.copyText(val, label: "Copied \(info.functionName)(\(xStr)) = \(val)")
+                } label: {
+                    HStack(spacing: 5) {
+                        if let snapped = snappedFeature {
+                            let featColor = inlinePlotFeatureColor(for: snapped.kind, palette: palette)
+                            Text(snapped.kind.rawValue)
+                                .font(.system(size: 9.5, weight: .bold))
+                                .foregroundStyle(featColor)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(
+                                    Capsule()
+                                        .fill(featColor.opacity(palette.isDark ? 0.22 : 0.14))
+                                )
+                                .transition(.opacity.combined(with: .scale(scale: 0.9)))
+                        }
+
+                        Text("\(info.varName)=\(InlinePlotCardView.formatCompact(pt.x))  \(info.functionName)=\(InlinePlotCardView.formatCompact(pt.y))")
+                            .scalkMonoFont(fontChoice, size: 11, weight: .semibold, relativeTo: .caption2)
+                            .monospacedDigit()
+                            .contentTransition(.numericText())
+                            .foregroundStyle(snappedFeature.map { inlinePlotFeatureColor(for: $0.kind, palette: palette) } ?? palette.ok)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                    }
+                    .padding(.vertical, 4)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .animation(.snappy(duration: 0.14), value: pt.x)
+                .accessibilityLabel("Copy traced value \(InlinePlotCardView.formatCompact(pt.y))")
+            } else {
+                HStack(spacing: 6) {
+                    Text("\(info.functionName)(\(info.varName))")
+                        .scalkMonoFont(fontChoice, size: 12, weight: .semibold, relativeTo: .caption)
+                        .foregroundStyle(palette.accent)
+                        .lineLimit(1)
+
+                    if let overlayName = overlayFunctionName {
+                        Text("vs \(overlayName)")
+                            .scalkMonoFont(fontChoice, size: 11, weight: .semibold, relativeTo: .caption2)
+                            .foregroundStyle(palette.ok)
+                            .lineLimit(1)
+                    }
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            Button(action: onTogglePanMode) {
+                Image(systemName: isPanMode ? "hand.draw.fill" : "scope")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(isPanMode ? palette.accent : palette.fgPrimary.opacity(0.85))
+                    .frame(width: 34, height: 30)
+                    .background(
+                        Capsule()
+                            .fill(isPanMode ? palette.accent.opacity(palette.isDark ? 0.2 : 0.14) : controlFill)
+                    )
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(isPanMode ? palette.accent.opacity(0.55) : controlBorder, lineWidth: 1)
+                    )
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(isPanMode ? "Switch to Crosshair Scrub Mode" : "Switch to Drag-to-Pan Mode")
+
+            if isZoomedOrPanned || selectedPoint != nil {
+                Button(action: onReset) {
+                    Image(systemName: "arrow.counterclockwise")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(palette.fgPrimary)
+                        .frame(width: 34, height: 30)
+                        .background(Capsule().fill(controlFill))
+                        .overlay(Capsule().strokeBorder(controlBorder, lineWidth: 1))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Reset Plot Zoom")
+            }
+
+            Button(action: onCollapse) {
+                Image(systemName: "chevron.up")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(palette.fgPrimary.opacity(0.85))
+                    .frame(width: 34, height: 30)
+                    .background(Capsule().fill(controlFill))
+                    .overlay(Capsule().strokeBorder(controlBorder, lineWidth: 1))
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Collapse Plot")
+        }
+    }
+}
+
+/// Isolated `.chartOverlay` crosshair renderer using `ChartProxy.position(for:)` so dragging
+/// never re-diffs the underlying ~660 `.catmullRom` Swift Charts marks.
+private struct InlinePlotCrosshairOverlayView: View {
+    let proxy: ChartProxy
+    let plotRect: CGRect
+    let crosshair: InlinePlotCrosshairState
+    let palette: ScalkPalette
+
+    var body: some View {
+        if let pt = crosshair.selectedPoint,
+           let xPos = proxy.position(forX: pt.x),
+           let yPos = proxy.position(forY: pt.y),
+           xPos.isFinite, yPos.isFinite {
+            let crosshairColor: Color = crosshair.snappedFeature.map {
+                inlinePlotFeatureColor(for: $0.kind, palette: palette)
+            } ?? palette.ok
+
+            ZStack(alignment: .topLeading) {
+                Path { path in
+                    path.move(to: CGPoint(x: xPos, y: 0))
+                    path.addLine(to: CGPoint(x: xPos, y: plotRect.height))
+                }
+                .stroke(
+                    palette.fgMuted.opacity(palette.isDark ? 0.6 : 0.75),
+                    style: StrokeStyle(lineWidth: 1, dash: [3, 3])
+                )
+
+                Path { path in
+                    path.move(to: CGPoint(x: 0, y: yPos))
+                    path.addLine(to: CGPoint(x: plotRect.width, y: yPos))
+                }
+                .stroke(
+                    palette.fgMuted.opacity(palette.isDark ? 0.4 : 0.55),
+                    style: StrokeStyle(lineWidth: 1, dash: [3, 3])
+                )
+
+                ZStack {
+                    Circle()
+                        .fill(crosshairColor.opacity(palette.isHighContrast ? 0.38 : 0.24))
+                        .frame(width: 16, height: 16)
+                    Circle()
+                        .fill(palette.bgSurface)
+                        .frame(width: 11, height: 11)
+                    Circle()
+                        .fill(crosshairColor)
+                        .frame(width: 7.5, height: 7.5)
+                }
+                .position(x: xPos, y: yPos)
+            }
+            .frame(width: plotRect.width, height: plotRect.height)
+            .clipped()
+            .position(x: plotRect.midX, y: plotRect.midY)
+            .allowsHitTesting(false)
+        }
     }
 }
 
@@ -1449,6 +1547,47 @@ public struct InlineDataPlotCardView: View {
         case odeTable(points: [IndexedPoint])
     }
 
+    private enum CachedDataPlot: Sendable {
+        case vector(
+            values: [Double],
+            mean: Double,
+            stdev: Double,
+            minVal: Double,
+            maxVal: Double,
+            points: [IndexedPoint],
+            yLo: Double,
+            yHi: Double,
+            bins: [HistogramBin],
+            binMaxCount: Int
+        )
+        case linreg(
+            slope: Double,
+            intercept: Double,
+            r2: Double,
+            r: Double?,
+            scatter: [IndexedPoint],
+            xMin: Double,
+            xMax: Double,
+            linePoints: [IndexedPoint],
+            yLo: Double,
+            yHi: Double,
+            traceTargets: [IndexedPoint]
+        )
+        case fft(
+            bins: [IndexedPoint],
+            peakID: Int,
+            maxMag: Double
+        )
+        case odeTable(
+            points: [IndexedPoint],
+            xLo: Double,
+            xHi: Double,
+            yLo: Double,
+            yHi: Double
+        )
+    }
+
+    @State private var cachedPlot: CachedDataPlot?
     @State private var vectorStyle: VectorStyle = .sparkline
     @State private var tracedIndex: Int?
     @State private var tracedPoint: IndexedPoint?
@@ -1465,6 +1604,7 @@ public struct InlineDataPlotCardView: View {
         self.palette = palette
         self.fontChoice = fontChoice
         self.haptics = haptics
+        self._cachedPlot = State(initialValue: Self.buildCachedPlot(entry: entry))
     }
 
     /// Returns `true` for plottable numeric vectors (`[1, 2, 3, ...]`), `linreg`, `fft`, and `ode-table` rows.
@@ -1472,39 +1612,119 @@ public struct InlineDataPlotCardView: View {
         parse(entry: entry) != nil
     }
 
-    private var parsed: ParsedDataPlot? {
-        Self.parse(entry: entry)
+    private static func buildCachedPlot(entry: TapeEntry) -> CachedDataPlot? {
+        guard let parsed = parse(entry: entry) else { return nil }
+        switch parsed {
+        case .vector(let values, let mean, let stdev):
+            let minVal = values.min() ?? 0
+            let maxVal = values.max() ?? 1
+            let points: [IndexedPoint] = values.enumerated().map { idx, val in
+                IndexedPoint(id: idx, x: Double(idx), y: val, secondaryText: nil)
+            }
+            let loRaw = min(minVal, mean - stdev)
+            let hiRaw = max(maxVal, mean + stdev)
+            let (yLo, yHi) = paddedBounds(lo: loRaw, hi: hiRaw)
+            let bins = values.count >= 4 ? buildHistogramBins(values: values) : []
+            let binMaxCount = max(1, bins.map(\.count).max() ?? 1)
+            return .vector(
+                values: values,
+                mean: mean,
+                stdev: stdev,
+                minVal: minVal,
+                maxVal: maxVal,
+                points: points,
+                yLo: yLo,
+                yHi: yHi,
+                bins: bins,
+                binMaxCount: binMaxCount
+            )
+
+        case .linreg(let slope, let intercept, let r2, let r, let scatter):
+            let xMin: Double
+            let xMax: Double
+            if let lo = scatter.map(\.x).min(), let hi = scatter.map(\.x).max(), hi > lo {
+                let pad = (hi - lo) * 0.08
+                xMin = lo - pad
+                xMax = hi + pad
+            } else {
+                xMin = 0
+                xMax = 10
+            }
+            let sampleCount = 48
+            let linePoints: [IndexedPoint] = (0..<sampleCount).map { i in
+                let t = Double(i) / Double(sampleCount - 1)
+                let x = xMin + t * (xMax - xMin)
+                return IndexedPoint(id: i, x: x, y: slope * x + intercept, secondaryText: nil)
+            }
+            let allYs = linePoints.map(\.y) + scatter.map(\.y)
+            let (yLo, yHi) = paddedBounds(lo: allYs.min() ?? 0, hi: allYs.max() ?? 1)
+            let traceTargets = scatter.isEmpty ? linePoints : scatter
+            return .linreg(
+                slope: slope,
+                intercept: intercept,
+                r2: r2,
+                r: r,
+                scatter: scatter,
+                xMin: xMin,
+                xMax: xMax,
+                linePoints: linePoints,
+                yLo: yLo,
+                yHi: yHi,
+                traceTargets: traceTargets
+            )
+
+        case .fft(let bins):
+            let peakID = bins.max(by: { $0.y < $1.y })?.id ?? 0
+            let maxMag = max(1e-6, bins.map(\.y).max() ?? 1)
+            return .fft(bins: bins, peakID: peakID, maxMag: maxMag)
+
+        case .odeTable(let points):
+            let xs = points.map(\.x)
+            let ys = points.map(\.y)
+            let xLo = xs.min() ?? 0
+            let xHi = max(xLo + 1e-6, xs.max() ?? 1)
+            let (yLo, yHi) = paddedBounds(lo: ys.min() ?? 0, hi: ys.max() ?? 1)
+            return .odeTable(points: points, xLo: xLo, xHi: xHi, yLo: yLo, yHi: yHi)
+        }
     }
 
     public var body: some View {
-        if let data = parsed {
-            VStack(alignment: .leading, spacing: 8) {
-                headerView(for: data)
-                chartBody(for: data)
-                footerView(for: data)
+        Group {
+            if let data = cachedPlot {
+                VStack(alignment: .leading, spacing: 8) {
+                    headerView(for: data)
+                    chartBody(for: data)
+                    footerView(for: data)
+                }
+                .padding(10)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(palette.bgSurface)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(palette.borderSubtle, lineWidth: palette.isHighContrast ? 1.5 : 1)
+                )
             }
-            .padding(10)
-            .background(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(palette.bgSurface)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(palette.borderSubtle, lineWidth: palette.isHighContrast ? 1.5 : 1)
-            )
+        }
+        .onChange(of: entry) { _, newEntry in
+            cachedPlot = Self.buildCachedPlot(entry: newEntry)
+            tracedIndex = nil
+            tracedPoint = nil
+            tracedBin = nil
         }
     }
 
     // MARK: - Header
 
     @ViewBuilder
-    private func headerView(for data: ParsedDataPlot) -> some View {
+    private func headerView(for data: CachedDataPlot) -> some View {
         let controlFill = palette.bgChrome.opacity(palette.isDark ? 0.85 : 0.96)
         let controlBorder = palette.isHighContrast ? palette.borderControl : palette.borderSubtle
 
         HStack(spacing: 6) {
             switch data {
-            case .vector(let values, let mean, let stdev):
+            case .vector(let values, let mean, let stdev, _, _, _, _, _, _, _):
                 if vectorStyle == .histogram, let bin = tracedBin {
                     Text("[\(Self.formatCompact(bin.lo)), \(Self.formatCompact(bin.hi))]  n=\(bin.count)")
                         .scalkMonoFont(fontChoice, size: 11, weight: .semibold, relativeTo: .caption2)
@@ -1560,7 +1780,7 @@ public struct InlineDataPlotCardView: View {
                     .overlay(Capsule().strokeBorder(controlBorder, lineWidth: 1))
                 }
 
-            case .linreg(let slope, let intercept, let r2, _, _):
+            case .linreg(let slope, let intercept, let r2, _, _, _, _, _, _, _, _):
                 if let pt = tracedPoint {
                     Text("x=\(Self.formatCompact(pt.x))  ŷ=\(Self.formatCompact(pt.y))")
                         .scalkMonoFont(fontChoice, size: 11, weight: .semibold, relativeTo: .caption2)
@@ -1588,7 +1808,7 @@ public struct InlineDataPlotCardView: View {
                     .background(Capsule().fill(palette.ok.opacity(palette.isDark ? 0.20 : 0.14)))
                     .overlay(Capsule().strokeBorder(palette.ok.opacity(0.45), lineWidth: 1))
 
-            case .fft(let bins):
+            case .fft(let bins, let peakID, _):
                 if let pt = tracedPoint {
                     Text("k=\(pt.id)  |X|=\(Self.formatCompact(pt.y))")
                         .scalkMonoFont(fontChoice, size: 11, weight: .semibold, relativeTo: .caption2)
@@ -1597,15 +1817,14 @@ public struct InlineDataPlotCardView: View {
                         .foregroundStyle(palette.ok)
                         .lineLimit(1)
                 } else {
-                    let peak = bins.max(by: { $0.y < $1.y })
-                    Text("FFT · N=\(bins.count)  peak k=\(peak?.id ?? 0)")
+                    Text("FFT · N=\(bins.count)  peak k=\(peakID)")
                         .scalkMonoFont(fontChoice, size: 11, weight: .semibold, relativeTo: .caption2)
                         .foregroundStyle(palette.accent)
                         .lineLimit(1)
                 }
                 Spacer(minLength: 0)
 
-            case .odeTable(let points):
+            case .odeTable(let points, _, _, _, _):
                 if let pt = tracedPoint {
                     Text("t=\(Self.formatCompact(pt.x))  y=\(Self.formatCompact(pt.y))")
                         .scalkMonoFont(fontChoice, size: 11, weight: .semibold, relativeTo: .caption2)
@@ -1627,30 +1846,38 @@ public struct InlineDataPlotCardView: View {
     // MARK: - Chart Renderers
 
     @ViewBuilder
-    private func chartBody(for data: ParsedDataPlot) -> some View {
+    private func chartBody(for data: CachedDataPlot) -> some View {
         switch data {
-        case .vector(let values, let mean, let stdev):
-            if vectorStyle == .histogram && values.count >= 4 {
-                histogramChart(values: values, mean: mean, stdev: stdev)
+        case .vector(_, let mean, let stdev, _, _, let points, let yLo, let yHi, let bins, let binMaxCount):
+            if vectorStyle == .histogram && !bins.isEmpty {
+                histogramChart(bins: bins, maxCount: binMaxCount, mean: mean, stdev: stdev)
             } else {
-                vectorSparklineChart(values: values, mean: mean, stdev: stdev)
+                vectorSparklineChart(points: points, yLo: yLo, yHi: yHi, mean: mean, stdev: stdev)
             }
-        case .linreg(let slope, let intercept, _, _, let scatter):
-            linregChart(slope: slope, intercept: intercept, scatter: scatter)
-        case .fft(let bins):
-            fftSpectrumChart(bins: bins)
-        case .odeTable(let points):
-            odeTrajectoryChart(points: points)
+        case .linreg(_, _, _, _, let scatter, let xMin, let xMax, let linePoints, let yLo, let yHi, let traceTargets):
+            linregChart(
+                scatter: scatter,
+                xMin: xMin,
+                xMax: xMax,
+                linePoints: linePoints,
+                yLo: yLo,
+                yHi: yHi,
+                traceTargets: traceTargets
+            )
+        case .fft(let bins, _, let maxMag):
+            fftSpectrumChart(bins: bins, maxMag: maxMag)
+        case .odeTable(let points, let xLo, let xHi, let yLo, let yHi):
+            odeTrajectoryChart(points: points, xLo: xLo, xHi: xHi, yLo: yLo, yHi: yHi)
         }
     }
 
-    private func vectorSparklineChart(values: [Double], mean: Double, stdev: Double) -> some View {
-        let points: [IndexedPoint] = values.enumerated().map { idx, val in
-            IndexedPoint(id: idx, x: Double(idx), y: val, secondaryText: nil)
-        }
-        let loRaw = min(values.min() ?? 0, mean - stdev)
-        let hiRaw = max(values.max() ?? 1, mean + stdev)
-        let (yLo, yHi) = Self.paddedBounds(lo: loRaw, hi: hiRaw)
+    private func vectorSparklineChart(
+        points: [IndexedPoint],
+        yLo: Double,
+        yHi: Double,
+        mean: Double,
+        stdev: Double
+    ) -> some View {
         let baselineY = min(max(yLo, mean), yHi)
 
         return Chart {
@@ -1719,11 +1946,14 @@ public struct InlineDataPlotCardView: View {
         .clipped()
     }
 
-    private func histogramChart(values: [Double], mean: Double, stdev: Double) -> some View {
-        let bins = Self.buildHistogramBins(values: values)
+    private func histogramChart(
+        bins: [HistogramBin],
+        maxCount: Int,
+        mean: Double,
+        stdev: Double
+    ) -> some View {
         let xLo = bins.first?.lo ?? 0
         let xHi = bins.last?.hi ?? 1
-        let maxCount = max(1, bins.map(\.count).max() ?? 1)
 
         return Chart {
             ForEach(bins) { bin in
@@ -1791,28 +2021,15 @@ public struct InlineDataPlotCardView: View {
         .clipped()
     }
 
-    private func linregChart(slope: Double, intercept: Double, scatter: [IndexedPoint]) -> some View {
-        let xMin: Double
-        let xMax: Double
-        if let lo = scatter.map(\.x).min(), let hi = scatter.map(\.x).max(), hi > lo {
-            let pad = (hi - lo) * 0.08
-            xMin = lo - pad
-            xMax = hi + pad
-        } else {
-            xMin = 0
-            xMax = 10
-        }
-
-        let sampleCount = 48
-        let linePoints: [IndexedPoint] = (0..<sampleCount).map { i in
-            let t = Double(i) / Double(sampleCount - 1)
-            let x = xMin + t * (xMax - xMin)
-            return IndexedPoint(id: i, x: x, y: slope * x + intercept, secondaryText: nil)
-        }
-
-        let allYs = linePoints.map(\.y) + scatter.map(\.y)
-        let (yLo, yHi) = Self.paddedBounds(lo: allYs.min() ?? 0, hi: allYs.max() ?? 1)
-
+    private func linregChart(
+        scatter: [IndexedPoint],
+        xMin: Double,
+        xMax: Double,
+        linePoints: [IndexedPoint],
+        yLo: Double,
+        yHi: Double,
+        traceTargets: [IndexedPoint]
+    ) -> some View {
         return Chart {
             ForEach(linePoints) { pt in
                 LineMark(
@@ -1847,15 +2064,13 @@ public struct InlineDataPlotCardView: View {
         .chartYScale(domain: yLo...yHi)
         .modifier(DataChartChromeModifier(palette: palette))
         .chartOverlay { proxy in
-            dragTraceOverlay(proxy: proxy, points: scatter.isEmpty ? linePoints : scatter)
+            dragTraceOverlay(proxy: proxy, points: traceTargets)
         }
         .frame(height: 146)
         .clipped()
     }
 
-    private func fftSpectrumChart(bins: [IndexedPoint]) -> some View {
-        let maxMag = max(1e-6, bins.map(\.y).max() ?? 1)
-
+    private func fftSpectrumChart(bins: [IndexedPoint], maxMag: Double) -> some View {
         return Chart {
             ForEach(bins) { bin in
                 let isSelected = tracedPoint?.id == bin.id
@@ -1885,12 +2100,13 @@ public struct InlineDataPlotCardView: View {
         .clipped()
     }
 
-    private func odeTrajectoryChart(points: [IndexedPoint]) -> some View {
-        let xs = points.map(\.x)
-        let ys = points.map(\.y)
-        let xLo = xs.min() ?? 0
-        let xHi = max(xLo + 1e-6, xs.max() ?? 1)
-        let (yLo, yHi) = Self.paddedBounds(lo: ys.min() ?? 0, hi: ys.max() ?? 1)
+    private func odeTrajectoryChart(
+        points: [IndexedPoint],
+        xLo: Double,
+        xHi: Double,
+        yLo: Double,
+        yHi: Double
+    ) -> some View {
         let baselineY = min(max(0.0, yLo), yHi)
 
         return Chart {
@@ -2004,26 +2220,23 @@ public struct InlineDataPlotCardView: View {
 
     // MARK: - Footer
 
-    private func footerView(for data: ParsedDataPlot) -> some View {
+    private func footerView(for data: CachedDataPlot) -> some View {
         HStack {
             switch data {
-            case .vector(let values, _, _):
-                let lo = values.min() ?? 0
-                let hi = values.max() ?? 0
-                Text("min \(Self.formatCompact(lo)) · max \(Self.formatCompact(hi))")
+            case .vector(_, _, _, let minVal, let maxVal, _, _, _, _, _):
+                Text("min \(Self.formatCompact(minVal)) · max \(Self.formatCompact(maxVal))")
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundStyle(palette.fgMuted)
-            case .linreg(_, _, _, let r, let scatter):
+            case .linreg(_, _, _, let r, let scatter, _, _, _, _, _, _):
                 let rText = r.map { "r = \(Self.formatR2($0))" } ?? "OLS fit"
                 Text(scatter.isEmpty ? rText : "\(scatter.count) pts · \(rText)")
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundStyle(palette.fgMuted)
-            case .fft(let bins):
-                let maxMag = bins.map(\.y).max() ?? 0
+            case .fft(_, _, let maxMag):
                 Text("max |X| = \(Self.formatCompact(maxMag))")
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundStyle(palette.fgMuted)
-            case .odeTable(let points):
+            case .odeTable(let points, _, _, _, _):
                 let t0 = points.first?.x ?? 0
                 let t1 = points.last?.x ?? 0
                 Text("t ∈ [\(Self.formatCompact(t0)), \(Self.formatCompact(t1))]")

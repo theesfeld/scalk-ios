@@ -82,8 +82,10 @@ pub fn dot_product(u: &[Val], v: &[Val], ctx: NumCtx, span: Span) -> EvalResult<
 
 fn conj_scalar(v: &Val) -> Val {
     match v {
-        Val::Complex(ComplexVal::Exact(re, im)) => Val::complex_exact(re.clone(), -im.clone()),
-        Val::Complex(ComplexVal::Float(z)) => Val::complex_float(z.clone().conj()),
+        Val::Complex(c) => match c.as_ref() {
+            ComplexVal::Exact(re, im) => Val::complex_exact(re.clone(), -im.clone()),
+            ComplexVal::Float(z) => Val::complex_float(z.clone().conj()),
+        },
         _ => v.clone(),
     }
 }

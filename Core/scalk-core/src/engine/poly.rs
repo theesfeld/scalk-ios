@@ -185,8 +185,10 @@ fn is_zero_val(v: &Val) -> bool {
         Val::Int(n) => *n == 0,
         Val::Rat(r) => *r == 0,
         Val::Float(f) => f.is_zero(),
-        Val::Complex(crate::engine::value::ComplexVal::Exact(re, im)) => *re == 0 && *im == 0,
-        Val::Complex(crate::engine::value::ComplexVal::Float(z)) => z.real().is_zero() && z.imag().is_zero(),
+        Val::Complex(c) => match c.as_ref() {
+            crate::engine::value::ComplexVal::Exact(re, im) => *re == 0 && *im == 0,
+            crate::engine::value::ComplexVal::Float(z) => z.real().is_zero() && z.imag().is_zero(),
+        },
         _ => false,
     }
 }

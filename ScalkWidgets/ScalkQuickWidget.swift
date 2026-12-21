@@ -542,6 +542,7 @@ struct ScalkQuickWidgetView: View {
                 Text(entry.snapshot.expression)
                     .font(.scalkWidgetMono(size: 10.5, weight: .regular))
                     .lineLimit(1)
+                    .privacySensitive()
             }
             .foregroundStyle(.secondary)
 
@@ -551,12 +552,14 @@ struct ScalkQuickWidgetView: View {
                 .widgetAccentable()
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
+                .privacySensitive()
 
             if let secondary = visibleSecondaryPreview {
                 Text(secondary)
                     .font(.scalkWidgetMono(size: 10.5, weight: .regular))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                    .privacySensitive()
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -580,6 +583,7 @@ struct ScalkQuickWidgetView: View {
                     .lineLimit(1)
                     .minimumScaleFactor(0.55)
                     .padding(.horizontal, 4)
+                    .privacySensitive()
             }
         }
         .containerBackground(for: .widget) {

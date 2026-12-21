@@ -231,7 +231,7 @@ public final class ScalkSceneCommandContext {
     }
 
     public var canClearTape: Bool {
-        !store.entries.isEmpty || !store.bufferText.isEmpty || !store.inputText.isEmpty
+        store.hasInput || store.hasBuffer
     }
 
     public var isScratchpadMode: Bool {

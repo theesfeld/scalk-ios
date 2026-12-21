@@ -735,18 +735,18 @@ public enum ScalkPersonalLibraryStore: Sendable {
         if let accessGroup {
             query[kSecAttrAccessGroup as String] = accessGroup
         }
-        var insert = query
-        insert[kSecValueData as String] = data
-        insert[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        let status = SecItemAdd(insert as CFDictionary, nil)
-        if status == errSecDuplicateItem {
-            let attrs: [String: Any] = [
-                kSecValueData as String: data,
-                kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-            ]
-            return SecItemUpdate(query as CFDictionary, attrs as CFDictionary)
+        let attrs: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+        let updateStatus = SecItemUpdate(query as CFDictionary, attrs as CFDictionary)
+        if updateStatus == errSecItemNotFound {
+            var insert = query
+            insert[kSecValueData as String] = data
+            insert[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            return SecItemAdd(insert as CFDictionary, nil)
         }
-        return status
+        return updateStatus
     }
 
     private static func readKeychain(accessGroup: String?) -> Data? {
@@ -911,6 +911,24 @@ public struct ScalkWidgetSnapshot: Codable, Hashable, Sendable {
         }
     }
 
+    /// Compares all logical snapshot content fields (excluding `updatedAt`) to avoid redundant
+    /// Keychain IPC and WidgetKit daily timeline budget reloads on no-op lifecycle transitions.
+    public func isLogicallyEqual(to other: ScalkWidgetSnapshot) -> Bool {
+        expression == other.expression
+            && primaryResult == other.primaryResult
+            && secondaryPreview == other.secondaryPreview
+            && notebookName == other.notebookName
+            && themeBgHex == other.themeBgHex
+            && themeFgHex == other.themeFgHex
+            && outputAccentHex == other.outputAccentHex
+            && isDark == other.isDark
+            && exactMode == other.exactMode
+            && isError == other.isError
+            && thousandsSeparator == other.thousandsSeparator
+            && angleDeg == other.angleDeg
+            && unitTokHex == other.unitTokHex
+    }
+
     private static func upsertKeychain(_ data: Data, accessGroup: String?) -> OSStatus {
         var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -920,18 +938,18 @@ public struct ScalkWidgetSnapshot: Codable, Hashable, Sendable {
         if let accessGroup {
             query[kSecAttrAccessGroup as String] = accessGroup
         }
-        var insert = query
-        insert[kSecValueData as String] = data
-        insert[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        let status = SecItemAdd(insert as CFDictionary, nil)
-        if status == errSecDuplicateItem {
-            let attrs: [String: Any] = [
-                kSecValueData as String: data,
-                kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-            ]
-            return SecItemUpdate(query as CFDictionary, attrs as CFDictionary)
+        let attrs: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+        let updateStatus = SecItemUpdate(query as CFDictionary, attrs as CFDictionary)
+        if updateStatus == errSecItemNotFound {
+            var insert = query
+            insert[kSecValueData as String] = data
+            insert[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            return SecItemAdd(insert as CFDictionary, nil)
         }
-        return status
+        return updateStatus
     }
 
     private static func readKeychain(accessGroup: String?) -> Data? {
@@ -1143,6 +1161,27 @@ public struct ScalkActivityAttributes: ActivityAttributes {
                 return nil
             }
             return label
+        }
+
+        /// Compares logical Dynamic Island content fields (excluding `updatedAt`) for update coalescing.
+        public func isLogicallyEqual(to other: ContentState) -> Bool {
+            expression == other.expression
+                && primaryResult == other.primaryResult
+                && secondaryPreview == other.secondaryPreview
+                && compactText == other.compactText
+                && alternateCopyLabel == other.alternateCopyLabel
+                && alternateCopyValue == other.alternateCopyValue
+                && history == other.history
+                && selectedIndex == other.selectedIndex
+                && copiedFeedbackLabel == other.copiedFeedbackLabel
+                && copiedFeedbackUntil == other.copiedFeedbackUntil
+                && accentHex == other.accentHex
+                && bgHex == other.bgHex
+                && fgHex == other.fgHex
+                && isError == other.isError
+                && isAutoSession == other.isAutoSession
+                && thousandsSeparator == other.thousandsSeparator
+                && unitTokHex == other.unitTokHex
         }
 
         /// Returns a new `ContentState` stepped by `delta` (`-1` older, `+1` newer) through `history`.

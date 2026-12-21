@@ -2185,9 +2185,11 @@ pub struct CommentToggleEdit {
 /// Authentic Emacs `M-;` (`comment-dwim`) toggle for a cursor position or selection `[sel_start, sel_end)`.
 /// Never modifies managed `; => ` / `; !! ` / `;    ` result blocks; handles `;`, `#`, and `//` cleanly.
 pub fn toggle_comment_lines(src: &str, sel_start: usize, sel_end: usize) -> CommentToggleEdit {
-    let s = sel_start.min(sel_end).min(src.len());
-    let mut e = sel_start.max(sel_end).min(src.len());
-    let has_sel = s < e;
+    let raw_s = sel_start.min(sel_end).min(src.len());
+    let raw_e = sel_start.max(sel_end).min(src.len());
+    let has_sel = raw_s < raw_e;
+    let s = src.floor_char_boundary(raw_s);
+    let mut e = if has_sel { src.ceil_char_boundary(raw_e) } else { s };
     // Exclude trailing line if selection ends cleanly at column 0 of the next line
     if has_sel && e > s && src.as_bytes()[e - 1] == b'\n' {
         e -= 1;
@@ -2293,7 +2295,7 @@ pub fn find_paragraph_block(src: &str, cursor_off: usize) -> Option<ByteRange> {
     if src.trim().is_empty() {
         return None;
     }
-    let off = cursor_off.min(src.len());
+    let off = src.floor_char_boundary(cursor_off.min(src.len()));
     let mut start = src[..off].rfind('\n').map_or(0, |p| p + 1);
     while start > 0 {
         let prev_end = start - 1;

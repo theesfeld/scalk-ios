@@ -17,10 +17,19 @@ import UIKit
 public final class LiveActivityManager {
     public static let shared = LiveActivityManager()
 
+    private struct PendingUpdate: Sendable {
+        let state: ScalkActivityAttributes.ContentState
+        let staleDate: Date?
+    }
+
     public private(set) var isActive: Bool = false
 
     @ObservationIgnored public var onExternalDismiss: (@MainActor () -> Void)?
     @ObservationIgnored private var pendingOperationTask: Task<Void, Never>?
+    @ObservationIgnored private var updateDrainTask: Task<Void, Never>?
+    @ObservationIgnored private var latestPendingUpdate: PendingUpdate?
+    @ObservationIgnored private var lastDeliveredState: ScalkActivityAttributes.ContentState?
+    @ObservationIgnored private var lastDeliveredStaleDate: Date?
     @ObservationIgnored private var activityUpdatesTask: Task<Void, Never>?
     @ObservationIgnored private var stateObserverTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var isStoppingLocally = false
@@ -53,9 +62,7 @@ public final class LiveActivityManager {
 
         if Self.hasRunningActivities() {
             isActive = true
-            enqueue {
-                await Self.updateAllActivities(state: state, staleDate: staleDate)
-            }
+            scheduleCoalescedUpdate(state: state, staleDate: staleDate)
             return
         }
 
@@ -67,6 +74,9 @@ public final class LiveActivityManager {
                 content: content,
                 pushType: nil
             )
+            latestPendingUpdate = nil
+            lastDeliveredState = state
+            lastDeliveredStaleDate = staleDate
             isActive = true
             observeState(of: activity)
         } catch {
@@ -79,13 +89,12 @@ public final class LiveActivityManager {
         staleDate: Date?
     ) {
         guard Self.hasRunningActivities() else {
+            clearDeliveredState()
             isActive = false
             return
         }
         isActive = true
-        enqueue {
-            await Self.updateAllActivities(state: state, staleDate: staleDate)
-        }
+        scheduleCoalescedUpdate(state: state, staleDate: staleDate)
     }
 
     /// Flushes the latest state immediately without waiting behind debounced UI tasks (for `.inactive` flush).
@@ -94,13 +103,12 @@ public final class LiveActivityManager {
         staleDate: Date?
     ) {
         guard Self.hasRunningActivities() else {
+            clearDeliveredState()
             isActive = false
             return
         }
         isActive = true
-        enqueue {
-            await Self.updateAllActivities(state: state, staleDate: staleDate)
-        }
+        scheduleCoalescedUpdate(state: state, staleDate: staleDate)
     }
 
     /// Silently ends any activity that has already aged into `.stale` when the user returns to `scalk`.
@@ -113,7 +121,8 @@ public final class LiveActivityManager {
             return
         }
         isStoppingLocally = true
-        enqueue {
+        clearDeliveredState()
+        enqueueLifecycle {
             await Self.endStaleActivities()
         }
         refreshActiveState()
@@ -123,7 +132,8 @@ public final class LiveActivityManager {
         cancelScheduledAutoDismiss()
         isStoppingLocally = true
         isActive = false
-        enqueue {
+        clearDeliveredState()
+        enqueueLifecycle {
             await Self.endAllActivities()
         }
     }
@@ -160,6 +170,7 @@ public final class LiveActivityManager {
                 self?.endAutoDismissBackgroundTask()
                 return
             }
+            await self.updateDrainTask?.value
             await self.pendingOperationTask?.value
             guard !Task.isCancelled else {
                 self.endAutoDismissBackgroundTask()
@@ -167,6 +178,7 @@ public final class LiveActivityManager {
             }
             self.isStoppingLocally = true
             self.isActive = false
+            self.clearDeliveredState()
             await Self.endAllActivities()
             guard !Task.isCancelled else {
                 self.endAutoDismissBackgroundTask()
@@ -228,6 +240,7 @@ public final class LiveActivityManager {
                     }
                     if !self.isActive {
                         self.isStoppingLocally = false
+                        self.clearDeliveredState()
                     }
                     break
                 }
@@ -241,10 +254,70 @@ public final class LiveActivityManager {
         isActive = Self.hasRunningActivities()
     }
 
-    private func enqueue(_ operation: @escaping @Sendable () async -> Void) {
-        let previous = pendingOperationTask
+    private func clearDeliveredState() {
+        latestPendingUpdate = nil
+        lastDeliveredState = nil
+        lastDeliveredStaleDate = nil
+    }
+
+    private static func staleDatesMeaningfullyEqual(_ lhs: Date?, _ rhs: Date?) -> Bool {
+        switch (lhs, rhs) {
+        case (nil, nil):
+            return true
+        case (let a?, let b?):
+            return abs(a.timeIntervalSince(b)) < 5.0
+        default:
+            return false
+        }
+    }
+
+    private func scheduleCoalescedUpdate(
+        state: ScalkActivityAttributes.ContentState,
+        staleDate: Date?
+    ) {
+        if let pending = latestPendingUpdate {
+            if pending.state.isLogicallyEqual(to: state)
+                && Self.staleDatesMeaningfullyEqual(pending.staleDate, staleDate) {
+                return
+            }
+        } else if let delivered = lastDeliveredState,
+                  delivered.isLogicallyEqual(to: state),
+                  Self.staleDatesMeaningfullyEqual(lastDeliveredStaleDate, staleDate) {
+            return
+        }
+
+        latestPendingUpdate = PendingUpdate(state: state, staleDate: staleDate)
+        guard updateDrainTask == nil else { return }
+
+        let priorLifecycle = pendingOperationTask
+        updateDrainTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.drainCoalescedUpdates(after: priorLifecycle)
+        }
+    }
+
+    private func drainCoalescedUpdates(after priorLifecycle: Task<Void, Never>?) async {
+        await priorLifecycle?.value
+        while let next = latestPendingUpdate {
+            latestPendingUpdate = nil
+            if let delivered = lastDeliveredState,
+               delivered.isLogicallyEqual(to: next.state),
+               Self.staleDatesMeaningfullyEqual(lastDeliveredStaleDate, next.staleDate) {
+                continue
+            }
+            lastDeliveredState = next.state
+            lastDeliveredStaleDate = next.staleDate
+            await Self.updateAllActivities(state: next.state, staleDate: next.staleDate)
+        }
+        updateDrainTask = nil
+    }
+
+    private func enqueueLifecycle(_ operation: @escaping @Sendable () async -> Void) {
+        let previousLifecycle = pendingOperationTask
+        let previousUpdate = updateDrainTask
         pendingOperationTask = Task {
-            await previous?.value
+            await previousUpdate?.value
+            await previousLifecycle?.value
             await operation()
         }
     }

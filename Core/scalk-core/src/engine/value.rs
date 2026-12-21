@@ -121,9 +121,9 @@ pub enum Val {
     Int(Integer),
     Rat(Rational),
     Float(Float),
-    Complex(ComplexVal),
-    Unc(UncVal),
-    Qty(Quantity),
+    Complex(Box<ComplexVal>),
+    Unc(Box<UncVal>),
+    Qty(Box<Quantity>),
     /// Exact proleptic Gregorian calendar date stored as signed days since 1970-01-01.
     Date(i64),
     Sym(String),
@@ -131,7 +131,7 @@ pub enum Val {
     List(Vec<Val>),
     Vec(Vec<Val>),
     Matrix(MatrixVal),
-    Table(TableVal),
+    Table(Box<TableVal>),
     Builtin(&'static str),
     Closure(Arc<Closure>),
 }
@@ -171,12 +171,12 @@ impl Val {
         if im == 0 {
             Self::rat_normalized(re)
         } else {
-            Self::Complex(ComplexVal::Exact(re, im))
+            Self::Complex(Box::new(ComplexVal::Exact(re, im)))
         }
     }
 
     pub fn complex_float(c: Complex) -> Self {
-        Self::Complex(ComplexVal::Float(c))
+        Self::Complex(Box::new(ComplexVal::Float(c)))
     }
 
     pub const fn is_truthy(&self) -> bool {
@@ -191,15 +191,18 @@ impl Val {
     pub fn is_real(&self) -> bool {
         match self {
             Self::Int(_) | Self::Rat(_) | Self::Float(_) | Self::Unc(_) => true,
-            Self::Complex(ComplexVal::Exact(_, im)) => *im == 0,
-            Self::Complex(ComplexVal::Float(c)) => c.imag().is_zero(),
+            Self::Complex(c) => match c.as_ref() {
+                ComplexVal::Exact(_, im) => *im == 0,
+                ComplexVal::Float(z) => z.imag().is_zero(),
+            },
             _ => false,
         }
     }
 
     pub fn is_exact(&self) -> bool {
         match self {
-            Self::Int(_) | Self::Rat(_) | Self::Complex(ComplexVal::Exact(_, _)) | Self::Date(_) => true,
+            Self::Int(_) | Self::Rat(_) | Self::Date(_) => true,
+            Self::Complex(c) => matches!(c.as_ref(), ComplexVal::Exact(_, _)),
             Self::Qty(q) => q.mag.is_exact(),
             _ => false,
         }
@@ -240,8 +243,11 @@ impl Val {
             Self::Rat(r) => Some(Float::with_val(prec, r)),
             Self::Float(f) => Some(Float::with_val(prec, f)),
             Self::Unc(u) => Some(Float::with_val(prec, &u.val)),
-            Self::Complex(ComplexVal::Exact(re, im)) if *im == 0 => Some(Float::with_val(prec, re)),
-            Self::Complex(ComplexVal::Float(c)) if c.imag().is_zero() => Some(Float::with_val(prec, c.real())),
+            Self::Complex(c) => match c.as_ref() {
+                ComplexVal::Exact(re, im) if *im == 0 => Some(Float::with_val(prec, re)),
+                ComplexVal::Float(z) if z.imag().is_zero() => Some(Float::with_val(prec, z.real())),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -252,10 +258,12 @@ impl Val {
             Self::Rat(r) => Some(Complex::with_val(prec, r)),
             Self::Float(f) => Some(Complex::with_val(prec, f)),
             Self::Unc(u) => Some(Complex::with_val(prec, &u.val)),
-            Self::Complex(ComplexVal::Exact(re, im)) => {
-                Some(Complex::with_val(prec, (Float::with_val(prec, re), Float::with_val(prec, im))))
-            }
-            Self::Complex(ComplexVal::Float(c)) => Some(Complex::with_val(prec, c)),
+            Self::Complex(c) => match c.as_ref() {
+                ComplexVal::Exact(re, im) => {
+                    Some(Complex::with_val(prec, (Float::with_val(prec, re), Float::with_val(prec, im))))
+                }
+                ComplexVal::Float(z) => Some(Complex::with_val(prec, z)),
+            },
             _ => None,
         }
     }
@@ -291,16 +299,19 @@ impl Val {
                     format!("Exact rational exceeds {MAX_MPZ_BITS}-bit limit (use '(inexact ...)' or Float mode)"),
                 ))
             }
-            Self::Complex(ComplexVal::Exact(re, im))
-                if re.numer().significant_bits() > MAX_MPZ_BITS
-                    || re.denom().significant_bits() > MAX_MPZ_BITS
-                    || im.numer().significant_bits() > MAX_MPZ_BITS
-                    || im.denom().significant_bits() > MAX_MPZ_BITS =>
-            {
-                Err(Diagnostic::overflow(
-                    span,
-                    format!("Exact complex rational exceeds {MAX_MPZ_BITS}-bit limit"),
-                ))
+            Self::Complex(c) => {
+                if let ComplexVal::Exact(re, im) = c.as_ref()
+                    && (re.numer().significant_bits() > MAX_MPZ_BITS
+                        || re.denom().significant_bits() > MAX_MPZ_BITS
+                        || im.numer().significant_bits() > MAX_MPZ_BITS
+                        || im.denom().significant_bits() > MAX_MPZ_BITS)
+                {
+                    return Err(Diagnostic::overflow(
+                        span,
+                        format!("Exact complex rational exceeds {MAX_MPZ_BITS}-bit limit"),
+                    ));
+                }
+                Ok(())
             }
             _ => Ok(()),
         }
@@ -368,10 +379,11 @@ impl Val {
             (Self::Int(a), Self::Int(b)) => a == b,
             (Self::Rat(a), Self::Rat(b)) => a == b,
             (Self::Float(a), Self::Float(b)) => !a.is_nan() && !b.is_nan() && a == b,
-            (Self::Complex(ComplexVal::Exact(ar, ai)), Self::Complex(ComplexVal::Exact(br, bi))) => {
-                ar == br && ai == bi
-            }
-            (Self::Complex(ComplexVal::Float(a)), Self::Complex(ComplexVal::Float(b))) => a == b,
+            (Self::Complex(a), Self::Complex(b)) => match (a.as_ref(), b.as_ref()) {
+                (ComplexVal::Exact(ar, ai), ComplexVal::Exact(br, bi)) => ar == br && ai == bi,
+                (ComplexVal::Float(za), ComplexVal::Float(zb)) => za == zb,
+                _ => false,
+            },
             (Self::Sym(a), Self::Sym(b)) | (Self::Str(a), Self::Str(b)) => a == b,
             (Self::Builtin(a), Self::Builtin(b)) => a == b,
             (Self::List(a), Self::List(b)) | (Self::Vec(a), Self::Vec(b)) => {
@@ -1373,13 +1385,17 @@ pub fn scale_val_mul(v: &Val, s: &ScaleVal, prec: u32) -> Val {
     match (v, s) {
         (Val::Int(n), ScaleVal::Exact(r)) => Val::rat_normalized(Rational::from(n.clone()) * r),
         (Val::Rat(a), ScaleVal::Exact(r)) => Val::rat_normalized(Rational::from(a * r)),
-        (Val::Complex(ComplexVal::Exact(re, im)), ScaleVal::Exact(r)) => {
+        (Val::Complex(c), ScaleVal::Exact(r)) if matches!(c.as_ref(), ComplexVal::Exact(_, _)) => {
+            let ComplexVal::Exact(re, im) = c.as_ref() else { unreachable!() };
             Val::complex_exact(Rational::from(re * r), Rational::from(im * r))
         }
         (Val::Unc(u), s) => {
             let sf = s.to_float(prec);
             let abs_sf = sf.clone().abs();
-            Val::Unc(UncVal { val: Float::with_val(prec, &u.val) * sf, err: Float::with_val(prec, &u.err) * abs_sf })
+            Val::Unc(Box::new(UncVal {
+                val: Float::with_val(prec, &u.val) * sf,
+                err: Float::with_val(prec, &u.err) * abs_sf,
+            }))
         }
         (Val::Complex(_), s) => {
             let z = v.to_complex(prec).unwrap_or_else(|| Complex::new(prec));
@@ -1396,13 +1412,17 @@ pub fn scale_val_div(v: &Val, s: &ScaleVal, prec: u32) -> Val {
     match (v, s) {
         (Val::Int(n), ScaleVal::Exact(r)) => Val::rat_normalized(Rational::from(n.clone()) / r),
         (Val::Rat(a), ScaleVal::Exact(r)) => Val::rat_normalized(Rational::from(a / r)),
-        (Val::Complex(ComplexVal::Exact(re, im)), ScaleVal::Exact(r)) => {
+        (Val::Complex(c), ScaleVal::Exact(r)) if matches!(c.as_ref(), ComplexVal::Exact(_, _)) => {
+            let ComplexVal::Exact(re, im) = c.as_ref() else { unreachable!() };
             Val::complex_exact(Rational::from(re / r), Rational::from(im / r))
         }
         (Val::Unc(u), s) => {
             let sf = s.to_float(prec);
             let abs_sf = sf.clone().abs();
-            Val::Unc(UncVal { val: Float::with_val(prec, &u.val) / sf, err: Float::with_val(prec, &u.err) / abs_sf })
+            Val::Unc(Box::new(UncVal {
+                val: Float::with_val(prec, &u.val) / sf,
+                err: Float::with_val(prec, &u.err) / abs_sf,
+            }))
         }
         (Val::Complex(_), s) => {
             let z = v.to_complex(prec).unwrap_or_else(|| Complex::new(prec));
@@ -1419,10 +1439,10 @@ pub fn add_rat_to_val(v: &Val, off: &Rational, prec: u32) -> Val {
     match v {
         Val::Int(n) => Val::rat_normalized(Rational::from(n.clone()) + off),
         Val::Rat(r) => Val::rat_normalized(Rational::from(r + off)),
-        Val::Unc(u) => Val::Unc(UncVal {
+        Val::Unc(u) => Val::Unc(Box::new(UncVal {
             val: Float::with_val(prec, &u.val) + Float::with_val(prec, off),
             err: u.err.clone(),
-        }),
+        })),
         _ => {
             let f = v.to_float(prec).unwrap_or_else(|| Float::new(prec));
             Val::Float(f + Float::with_val(prec, off))
@@ -1449,7 +1469,7 @@ pub fn make_quantity_from_unit(val: Val, pu: &ParsedUnit, prec: u32) -> Val {
         };
         scale_val_mul(&shifted, &pu.scale, prec)
     };
-    Val::Qty(Quantity {
+    Val::Qty(Box::new(Quantity {
         mag: Box::new(canonical),
         dim: pu.dim,
         tag: pu.tag,
@@ -1457,14 +1477,14 @@ pub fn make_quantity_from_unit(val: Val, pu: &ParsedUnit, prec: u32) -> Val {
         disp_offset: pu.offset.clone(),
         disp_ascii: pu.ascii_label.clone(),
         disp_pretty: pu.pretty_label.clone(),
-    })
+    }))
 }
 
 pub fn make_si_quantity(mag: Val, dim: DimVec, unit_ascii: &str, unit_pretty: &str) -> Val {
     if dim.is_zero() && unit_ascii.is_empty() {
         return mag;
     }
-    Val::Qty(Quantity {
+    Val::Qty(Box::new(Quantity {
         mag: Box::new(mag),
         dim,
         tag: if dim == DimVec::TEMP && unit_ascii == "K" {
@@ -1480,7 +1500,7 @@ pub fn make_si_quantity(mag: Val, dim: DimVec, unit_ascii: &str, unit_pretty: &s
         } else {
             unit_pretty.to_string()
         },
-    })
+    }))
 }
 
 fn format_seq(items: &[Val], open: &str, close: &str, opts: FormatOpts) -> FormattedValue {
@@ -1773,22 +1793,25 @@ fn strip_radix_prefix(s: &str) -> Option<(i32, &str)> {
 
 pub fn make_exact_val(v: Val, span: Span) -> EvalResult<Val> {
     match v {
-        Val::Int(_) | Val::Rat(_) | Val::Complex(ComplexVal::Exact(_, _)) => Ok(v),
+        Val::Int(_) | Val::Rat(_) => Ok(v),
         Val::Float(f) => {
             let r = f.to_rational().ok_or_else(|| {
                 Diagnostic::domain(span, "Cannot convert non-finite float to exact rational")
             })?;
             Ok(Val::rat_normalized(r))
         }
-        Val::Complex(ComplexVal::Float(c)) => {
-            let re = c.real().to_rational().ok_or_else(|| {
-                Diagnostic::domain(span, "Cannot convert non-finite complex to exact")
-            })?;
-            let im = c.imag().to_rational().ok_or_else(|| {
-                Diagnostic::domain(span, "Cannot convert non-finite complex to exact")
-            })?;
-            Ok(Val::complex_exact(re, im))
-        }
+        Val::Complex(c) => match *c {
+            ComplexVal::Exact(_, _) => Ok(Val::Complex(c)),
+            ComplexVal::Float(z) => {
+                let re = z.real().to_rational().ok_or_else(|| {
+                    Diagnostic::domain(span, "Cannot convert non-finite complex to exact")
+                })?;
+                let im = z.imag().to_rational().ok_or_else(|| {
+                    Diagnostic::domain(span, "Cannot convert non-finite complex to exact")
+                })?;
+                Ok(Val::complex_exact(re, im))
+            }
+        },
         Val::Qty(mut q) => {
             q.mag = Box::new(make_exact_val(*q.mag, span)?);
             Ok(Val::Qty(q))
@@ -1805,11 +1828,13 @@ pub fn make_inexact_val(v: Val, prec: u32, span: Span) -> EvalResult<Val> {
         Val::Int(n) => Ok(Val::Float(Float::with_val(prec, n))),
         Val::Rat(r) => Ok(Val::Float(Float::with_val(prec, r))),
         Val::Float(f) => Ok(Val::Float(Float::with_val(prec, f))),
-        Val::Complex(ComplexVal::Exact(re, im)) => Ok(Val::complex_float(Complex::with_val(
-            prec,
-            (Float::with_val(prec, re), Float::with_val(prec, im)),
-        ))),
-        Val::Complex(ComplexVal::Float(c)) => Ok(Val::complex_float(Complex::with_val(prec, c))),
+        Val::Complex(c) => match *c {
+            ComplexVal::Exact(re, im) => Ok(Val::complex_float(Complex::with_val(
+                prec,
+                (Float::with_val(prec, re), Float::with_val(prec, im)),
+            ))),
+            ComplexVal::Float(z) => Ok(Val::complex_float(Complex::with_val(prec, z))),
+        },
         Val::Unc(_) => Ok(v),
         Val::Qty(mut q) => {
             q.mag = Box::new(make_inexact_val(*q.mag, prec, span)?);

@@ -101,6 +101,7 @@ fn cached_root_and_prelude() -> &'static (Arc<EnvFrame>, Arc<EnvFrame>) {
             env_escape_mark: 0,
             env_escaped: false,
             rng: RandState::new(),
+            cont_stack: Vec::new(),
         };
 
         // Frame 0: Immutable root builtins & constants
@@ -161,6 +162,7 @@ pub struct Engine {
     env_escape_mark: usize,
     env_escaped: bool,
     rng: RandState<'static>,
+    cont_stack: Vec<Cont>,
 }
 
 /// Result of evaluating an entire buffer (`C-c C-b`) or region (`C-c C-r`).
@@ -219,6 +221,33 @@ enum Control {
     CallFn { func: Val, args: Vec<Val>, span: Span },
 }
 
+struct LetBindState {
+    bindings: Vec<(String, Expr)>,
+    vals: Vec<Val>,
+    idx: usize,
+    sequential: bool,
+    loop_name: Option<String>,
+    body: Vec<Expr>,
+    parent_env: usize,
+    work_env: usize,
+    span: Span,
+}
+
+struct SortStepState {
+    cmp: Val,
+    items: Vec<Val>,
+    width: usize,
+    left: usize,
+    mid: usize,
+    right: usize,
+    i: usize,
+    j: usize,
+    merged: Vec<Val>,
+    next_buf: Vec<Val>,
+    is_vec: bool,
+    span: Span,
+}
+
 enum Cont {
     If { then_e: Expr, else_e: Option<Expr>, env: usize },
     Cond { clauses: Vec<Expr>, idx: usize, env: usize, span: Span },
@@ -228,17 +257,7 @@ enum Cont {
     Define { name: String, env: usize },
     Setq { pairs: Vec<(String, Expr)>, idx: usize, env: usize, span: Span },
     SetBang { name: String, env: usize, span: Span },
-    LetBind {
-        bindings: Vec<(String, Expr)>,
-        vals: Vec<Val>,
-        idx: usize,
-        sequential: bool,
-        loop_name: Option<String>,
-        body: Vec<Expr>,
-        parent_env: usize,
-        work_env: usize,
-        span: Span,
-    },
+    LetBind(Box<LetBindState>),
     EvalVec { elems: Vec<Expr>, done: Vec<Val>, idx: usize, env: usize, span: Span },
     CallHead { arg_exprs: Vec<Expr>, env: usize, span: Span },
     CallArgs { func: Val, arg_exprs: Vec<Expr>, done: Vec<Val>, idx: usize, env: usize, span: Span },
@@ -255,20 +274,7 @@ enum Cont {
     FilterLoop { pred: Val, items: Vec<Val>, is_vec: bool, idx: usize, out: Vec<Val>, span: Span },
     FoldLoop { func: Val, items: Vec<Val>, idx: usize, span: Span },
     AnyAllLoop { pred: Val, is_all: bool, items: Vec<Val>, idx: usize, span: Span },
-    SortStep {
-        cmp: Val,
-        items: Vec<Val>,
-        width: usize,
-        left: usize,
-        mid: usize,
-        right: usize,
-        i: usize,
-        j: usize,
-        merged: Vec<Val>,
-        next_buf: Vec<Val>,
-        is_vec: bool,
-        span: Span,
-    },
+    SortStep(Box<SortStepState>),
     // Numerical callback state machine (deriv, integrate, newton, root, ode-rk4, ode-solve)
     NumCallback(Box<NumCbState>),
 }
@@ -485,6 +491,7 @@ impl Engine {
             env_escape_mark: 0,
             env_escaped: false,
             rng: RandState::new(),
+            cont_stack: Vec::with_capacity(32),
         }
     }
 
@@ -789,42 +796,16 @@ impl Engine {
             return n;
         }
 
-        let overlay_mark = self.envs.len();
-        let overlay_env = self.alloc_env(self.session_env);
-        let prev_ro = self.read_only_preview;
-        let saved_prec = self.prec;
-        self.read_only_preview = true;
-        // 64-bit working precision gives >full IEEE-754 f64 accuracy (53 bits) at 4-10x higher speed.
-        self.prec = saved_prec.min(64);
-
-        self.envs[overlay_env]
-            .frame_mut()
-            .bindings
-            .insert(var.to_string(), Val::Float(Float::with_val(self.prec, x_min)));
+        let mut overlay = FastPlotOverlay::new(self, &eval_form, var);
         for (i, slot) in out_y[..n].iter_mut().enumerate() {
             let x = if n == 1 {
                 x_min
             } else {
                 x_min + (x_max - x_min) * (i as f64) / ((n - 1) as f64)
             };
-            if let Some(binding) = self.envs[overlay_env].frame_mut().bindings.get_mut(var) {
-                *binding = Val::Float(Float::with_val(self.prec, x));
-            }
-            let y = match self.eval_expr_with_budget(
-                eval_form.clone(),
-                overlay_env,
-                PREVIEW_EVAL_STEPS,
-            ) {
-                Ok(val) => val_to_sample_f64(&val, self.prec),
-                Err(_) => f64::NAN,
-            };
-            self.envs.truncate(overlay_env + 1);
-            *slot = if y.is_finite() { y } else { f64::NAN };
+            *slot = overlay.eval(self, x);
         }
-
-        self.prec = saved_prec;
-        self.read_only_preview = prev_ro;
-        self.envs.truncate(overlay_mark);
+        overlay.finish(self);
         n
     }
 
@@ -903,35 +884,7 @@ impl Engine {
         let scan_n = sample_count.clamp(96, 256);
         let span_x = x_max - x_min;
 
-        let overlay_mark = self.envs.len();
-        let overlay_env = self.alloc_env(self.session_env);
-        let prev_ro = self.read_only_preview;
-        let saved_prec = self.prec;
-        self.read_only_preview = true;
-        self.prec = saved_prec.min(64);
-
-        self.envs[overlay_env]
-            .frame_mut()
-            .bindings
-            .insert(var.to_string(), Val::Float(Float::with_val(self.prec, x_min)));
-        let eval_at = |eng: &mut Self, x: f64| -> f64 {
-            if !x.is_finite() {
-                return f64::NAN;
-            }
-            if let Some(binding) = eng.envs[overlay_env].frame_mut().bindings.get_mut(var) {
-                *binding = Val::Float(Float::with_val(eng.prec, x));
-            }
-            let y = match eng.eval_expr_with_budget(
-                eval_form.clone(),
-                overlay_env,
-                PREVIEW_EVAL_STEPS,
-            ) {
-                Ok(val) => val_to_sample_f64(&val, eng.prec),
-                Err(_) => f64::NAN,
-            };
-            eng.envs.truncate(overlay_env + 1);
-            if y.is_finite() { y } else { f64::NAN }
-        };
+        let mut overlay = FastPlotOverlay::new(self, &eval_form, var);
 
         // 1. Dense grid scan
         let mut xs = Vec::with_capacity(scan_n);
@@ -939,7 +892,7 @@ impl Engine {
         let mut any_finite = false;
         for i in 0..scan_n {
             let x = x_min + span_x * (i as f64) / ((scan_n - 1) as f64);
-            let y = eval_at(self, x);
+            let y = overlay.eval(self, x);
             if y.is_finite() {
                 any_finite = true;
             }
@@ -947,9 +900,7 @@ impl Engine {
             ys.push(y);
         }
         if !any_finite {
-            self.prec = saved_prec;
-            self.read_only_preview = prev_ro;
-            self.envs.truncate(overlay_mark);
+            overlay.finish(self);
             return FnAnalysis::empty_err();
         }
 
@@ -988,7 +939,7 @@ impl Engine {
                     } else {
                         mid
                     };
-                    let fc = eval_at(self, cand);
+                    let fc = overlay.eval(self, cand);
                     if !fc.is_finite() {
                         fa = f64::NAN;
                         break;
@@ -1010,7 +961,7 @@ impl Engine {
                 }
                 if fa.is_finite() && fb.is_finite() {
                     let rx = f64::midpoint(a, b);
-                    let ry = eval_at(self, rx);
+                    let ry = overlay.eval(self, rx);
                     // Pole guard: reject vertical asymptotes (`1/x`, `tan(x)`) where |f(r)| is large
                     if ry.is_finite() && ry.abs() <= 1e-5 * edge_scale && ry.abs() <= 1e-4 {
                         let rx_clean = snap_f64_zero(rx);
@@ -1044,8 +995,8 @@ impl Engine {
             let mut b = xs[i + 1];
             let mut c = b - inv_phi * (b - a);
             let mut d = a + inv_phi * (b - a);
-            let mut fc = eval_at(self, c);
-            let mut fd = eval_at(self, d);
+            let mut fc = overlay.eval(self, c);
+            let mut fd = overlay.eval(self, d);
             let mut valid = fc.is_finite() && fd.is_finite();
             for _ in 0..GOLDEN_ITERS {
                 if !valid || (b - a).abs() <= 1e-10 * (1.0 + a.abs().max(b.abs())) {
@@ -1057,7 +1008,7 @@ impl Engine {
                     d = c;
                     fd = fc;
                     c = b - inv_phi * (b - a);
-                    fc = eval_at(self, c);
+                    fc = overlay.eval(self, c);
                     if !fc.is_finite() {
                         valid = false;
                     }
@@ -1066,7 +1017,7 @@ impl Engine {
                     c = d;
                     fc = fd;
                     d = a + inv_phi * (b - a);
-                    fd = eval_at(self, d);
+                    fd = overlay.eval(self, d);
                     if !fd.is_finite() {
                         valid = false;
                     }
@@ -1076,7 +1027,7 @@ impl Engine {
                 continue;
             }
             let ex = f64::midpoint(a, b);
-            let ey = eval_at(self, ex);
+            let ey = overlay.eval(self, ex);
             if !ey.is_finite() {
                 continue;
             }
@@ -1107,7 +1058,7 @@ impl Engine {
                 .iter()
                 .zip(ys.iter())
                 .find(|&(&gx, _)| gx.abs() <= 1e-15)
-                .map_or_else(|| eval_at(self, 0.0), |(_, &gy)| gy);
+                .map_or_else(|| overlay.eval(self, 0.0), |(_, &gy)| gy);
             y0.is_finite().then(|| snap_f64_zero(y0))
         } else {
             None
@@ -1119,7 +1070,7 @@ impl Engine {
             let fa = ys[0];
             let fb = ys[scan_n - 1];
             let mid0 = f64::midpoint(x_min, x_max);
-            let fm0 = if scan_n % 2 == 1 { ys[scan_n / 2] } else { eval_at(self, mid0) };
+            let fm0 = if scan_n % 2 == 1 { ys[scan_n / 2] } else { overlay.eval(self, mid0) };
             if fa.is_finite() && fb.is_finite() && fm0.is_finite() {
                 let s0 = (x_max - x_min) * (fa + 4.0 * fm0 + fb) / 6.0;
                 let mut stack: Vec<SimpsonPanel> = Vec::with_capacity(32);
@@ -1145,8 +1096,8 @@ impl Engine {
                     let m = f64::midpoint(p.a, p.b);
                     let lm = f64::midpoint(p.a, m);
                     let rm = f64::midpoint(m, p.b);
-                    let flm = eval_at(self, lm);
-                    let frm = eval_at(self, rm);
+                    let flm = overlay.eval(self, lm);
+                    let frm = overlay.eval(self, rm);
                     if !flm.is_finite() || !frm.is_finite() {
                         ok_int = false;
                         break;
@@ -1197,8 +1148,8 @@ impl Engine {
             let mut out = Vec::with_capacity(n_deriv);
             for i in 0..n_deriv {
                 let x = x_min + span_x * (i as f64) / ((n_deriv - 1) as f64);
-                let fp = eval_at(self, x + h);
-                let fm = eval_at(self, x - h);
+                let fp = overlay.eval(self, x + h);
+                let fm = overlay.eval(self, x - h);
                 let dy = if fp.is_finite() && fm.is_finite() {
                     (fp - fm) / (2.0 * h)
                 } else {
@@ -1206,7 +1157,7 @@ impl Engine {
                         .get(i)
                         .copied()
                         .filter(|_| n_deriv == scan_n)
-                        .unwrap_or_else(|| eval_at(self, x));
+                        .unwrap_or_else(|| overlay.eval(self, x));
                     if fc.is_finite() && fp.is_finite() {
                         (fp - fc) / h
                     } else if fc.is_finite() && fm.is_finite() {
@@ -1227,9 +1178,7 @@ impl Engine {
             Vec::new()
         };
 
-        self.prec = saved_prec;
-        self.read_only_preview = prev_ro;
-        self.envs.truncate(overlay_mark);
+        overlay.finish(self);
 
         FnAnalysis {
             ok: true,
@@ -1546,7 +1495,8 @@ impl Engine {
         self.env_escaped = false;
 
         let mut ctrl = Control::Eval(root, start_env);
-        let mut stack: Vec<Cont> = Vec::with_capacity(64);
+        let mut stack = std::mem::take(&mut self.cont_stack);
+        stack.clear();
         let mut steps: usize = 0;
 
         let result = loop {
@@ -1580,6 +1530,11 @@ impl Engine {
                 }
             }
         };
+
+        stack.clear();
+        if stack.capacity() > self.cont_stack.capacity() && stack.capacity() <= 256 {
+            self.cont_stack = stack;
+        }
 
         let result_escaped = result
             .as_ref()
@@ -1831,7 +1786,7 @@ impl Engine {
                 }
                 let first_val_expr = bindings[0].1.clone();
                 let eval_env = if sequential { work_env } else { env };
-                stack.push(Cont::LetBind {
+                stack.push(Cont::LetBind(Box::new(LetBindState {
                     bindings,
                     vals: Vec::new(),
                     idx: 0,
@@ -1841,7 +1796,7 @@ impl Engine {
                     parent_env: env,
                     work_env,
                     span,
-                });
+                })));
                 Ok(Some(Control::Eval(first_val_expr, eval_env)))
             }
             // Dedicated Unit, Inline Suffix, Duration, Calendar, Table, Subtotal & Equation Solver Special Forms
@@ -2235,17 +2190,18 @@ impl Engine {
                     Err(Diagnostic::unbound(span, format!("Cannot mutate unbound variable '{name}' with 'set!'")))
                 }
             }
-            Cont::LetBind {
-                bindings,
-                mut vals,
-                idx,
-                sequential,
-                loop_name,
-                body,
-                parent_env,
-                work_env,
-                span,
-            } => {
+            Cont::LetBind(lb) => {
+                let LetBindState {
+                    bindings,
+                    mut vals,
+                    idx,
+                    sequential,
+                    loop_name,
+                    body,
+                    parent_env,
+                    work_env,
+                    span,
+                } = *lb;
                 if sequential {
                     self.envs[work_env].frame_mut().bindings.insert(bindings[idx].0.clone(), val);
                 } else {
@@ -2255,7 +2211,7 @@ impl Engine {
                 if next_idx < bindings.len() {
                     let next_expr = bindings[next_idx].1.clone();
                     let eval_env = if sequential { work_env } else { parent_env };
-                    stack.push(Cont::LetBind {
+                    stack.push(Cont::LetBind(Box::new(LetBindState {
                         bindings,
                         vals,
                         idx: next_idx,
@@ -2265,7 +2221,7 @@ impl Engine {
                         parent_env,
                         work_env,
                         span,
-                    });
+                    })));
                     return Ok(Control::Eval(next_expr, eval_env));
                 }
                 if !sequential {
@@ -2486,7 +2442,21 @@ impl Engine {
                 stack.push(Cont::AnyAllLoop { pred, is_all, items, idx: idx + 1, span });
                 Ok(Control::CallFn { func: p, args: vec![next_item], span })
             }
-            Cont::SortStep { cmp, items, width, left, mid, right, mut i, mut j, mut merged, next_buf, is_vec, span } => {
+            Cont::SortStep(st) => {
+                let SortStepState {
+                    cmp,
+                    items,
+                    width,
+                    left,
+                    mid,
+                    right,
+                    mut i,
+                    mut j,
+                    mut merged,
+                    next_buf,
+                    is_vec,
+                    span,
+                } = *st;
                 if val.is_truthy() {
                     merged.push(items[i].clone());
                     i += 1;
@@ -2908,7 +2878,20 @@ impl Engine {
                 let a = items[i].clone();
                 let b = items[j].clone();
                 let c = cmp.clone();
-                stack.push(Cont::SortStep { cmp, items, width, left, mid, right, i, j, merged, next_buf, is_vec, span });
+                stack.push(Cont::SortStep(Box::new(SortStepState {
+                    cmp,
+                    items,
+                    width,
+                    left,
+                    mid,
+                    right,
+                    i,
+                    j,
+                    merged,
+                    next_buf,
+                    is_vec,
+                    span,
+                })));
                 return Ok(Control::CallFn { func: c, args: vec![a, b], span });
             }
             while i < mid { merged.push(items[i].clone()); i += 1; }
@@ -3640,7 +3623,7 @@ fn convert_quantity_to(val: &Val, target: &ParsedUnit, ctx: NumCtx, span: Span) 
         ));
     }
 
-    Ok(Val::Qty(Quantity {
+    Ok(Val::Qty(Box::new(Quantity {
         mag: Box::new(mag),
         dim: target.dim,
         tag: target.tag,
@@ -3648,7 +3631,7 @@ fn convert_quantity_to(val: &Val, target: &ParsedUnit, ctx: NumCtx, span: Span) 
         disp_offset: target.offset.clone(),
         disp_ascii: target.ascii_label.clone(),
         disp_pretty: target.pretty_label.clone(),
-    }))
+    })))
 }
 
 fn unit_ast_to_str(expr: &Expr, span: Span) -> EvalResult<String> {
@@ -4021,10 +4004,12 @@ fn poly_is_zero_coeff(v: &Val) -> bool {
         Val::Int(n) => *n == 0,
         Val::Rat(r) => *r == 0,
         Val::Float(f) => f.is_zero(),
-        Val::Complex(crate::engine::value::ComplexVal::Exact(re, im)) => *re == 0 && *im == 0,
-        Val::Complex(crate::engine::value::ComplexVal::Float(z)) => {
-            z.real().is_zero() && z.imag().is_zero()
-        }
+        Val::Complex(c) => match c.as_ref() {
+            crate::engine::value::ComplexVal::Exact(re, im) => *re == 0 && *im == 0,
+            crate::engine::value::ComplexVal::Float(z) => {
+                z.real().is_zero() && z.imag().is_zero()
+            }
+        },
         Val::Qty(q) => poly_is_zero_coeff(&q.mag),
         _ => false,
     }
@@ -4260,7 +4245,7 @@ impl Engine {
             total_sec = neg_val(&total_sec, span)?;
         }
         let disp_pu = parse_unit_expr_with_custom_and_fx(last_unit, &self.custom_units, &self.fx_rates, self.prec, span)?;
-        Ok(Val::Qty(Quantity {
+        Ok(Val::Qty(Box::new(Quantity {
             mag: Box::new(total_sec),
             dim: DimVec::TIME,
             tag: UnitTag::None,
@@ -4268,7 +4253,7 @@ impl Engine {
             disp_offset: None,
             disp_ascii: disp_pu.ascii_label,
             disp_pretty: disp_pu.pretty_label,
-        }))
+        })))
     }
 
     /// Disambiguate equation `solve(lhs = rhs, x [, [lo hi]])` from matrix `(solve A b)`.
@@ -5677,12 +5662,12 @@ impl Engine {
         self.read_only_preview = prev_ro;
         self.envs.truncate(overlay_mark);
 
-        Ok(Val::Table(TableVal {
+        Ok(Val::Table(Box::new(TableVal {
             headers,
             rows,
             summary: None,
             fixed_decimals: None,
-        }))
+        })))
     }
 }
 
@@ -5806,6 +5791,621 @@ fn solve_dense_f64(a: &[f64], b: &[f64], n: usize) -> Option<Vec<f64>> {
         }
     }
     Some(x)
+}
+
+// ---------------------------------------------------------------------------
+// Iterative Pure-Real `f64` Fast Path for Plot Sampling & Analysis
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy)]
+enum FastF64Op {
+    PushVar,
+    PushConst(f64),
+    Neg,
+    Recip,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Pow,
+    Sin,
+    Cos,
+    Tan,
+    Asin,
+    Acos,
+    Atan,
+    Sinh,
+    Cosh,
+    Tanh,
+    Exp,
+    Ln,
+    Log10,
+    Log2,
+    Sqrt,
+    Abs,
+    Floor,
+    Ceil,
+    Round,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum FastEvalOut {
+    Finite(f64),
+    DomainNan,
+    Fallback,
+}
+
+struct FastF64Prog {
+    ops: Vec<FastF64Op>,
+    max_stack: usize,
+    deg_mode: bool,
+}
+
+impl FastF64Prog {
+    fn eval(&self, x: f64, stack: &mut Vec<f64>) -> FastEvalOut {
+        stack.clear();
+        for &op in &self.ops {
+            match op {
+                FastF64Op::PushVar => stack.push(x),
+                FastF64Op::PushConst(c) => stack.push(c),
+                FastF64Op::Neg => {
+                    let Some(a) = stack.last_mut() else {
+                        return FastEvalOut::Fallback;
+                    };
+                    *a = -*a;
+                }
+                FastF64Op::Recip => {
+                    let Some(a) = stack.last_mut() else {
+                        return FastEvalOut::Fallback;
+                    };
+                    if *a == 0.0 {
+                        return FastEvalOut::DomainNan;
+                    }
+                    let r = 1.0 / *a;
+                    if !r.is_finite() {
+                        return FastEvalOut::Fallback;
+                    }
+                    *a = r;
+                }
+                FastF64Op::Add => {
+                    let (Some(b), Some(a)) = (stack.pop(), stack.last_mut()) else {
+                        return FastEvalOut::Fallback;
+                    };
+                    let r = *a + b;
+                    if !r.is_finite() {
+                        return FastEvalOut::Fallback;
+                    }
+                    *a = r;
+                }
+                FastF64Op::Sub => {
+                    let (Some(b), Some(a)) = (stack.pop(), stack.last_mut()) else {
+                        return FastEvalOut::Fallback;
+                    };
+                    let r = *a - b;
+                    if !r.is_finite() {
+                        return FastEvalOut::Fallback;
+                    }
+                    *a = r;
+                }
+                FastF64Op::Mul => {
+                    let (Some(b), Some(a)) = (stack.pop(), stack.last_mut()) else {
+                        return FastEvalOut::Fallback;
+                    };
+                    let r = *a * b;
+                    if !r.is_finite() {
+                        return FastEvalOut::Fallback;
+                    }
+                    *a = r;
+                }
+                FastF64Op::Div => {
+                    let (Some(b), Some(a)) = (stack.pop(), stack.last_mut()) else {
+                        return FastEvalOut::Fallback;
+                    };
+                    if b == 0.0 {
+                        return FastEvalOut::DomainNan;
+                    }
+                    let r = *a / b;
+                    if !r.is_finite() {
+                        return FastEvalOut::Fallback;
+                    }
+                    *a = r;
+                }
+                FastF64Op::Pow => {
+                    let (Some(b), Some(a)) = (stack.pop(), stack.last_mut()) else {
+                        return FastEvalOut::Fallback;
+                    };
+                    if *a == 0.0 && b < 0.0 {
+                        return FastEvalOut::DomainNan;
+                    }
+                    if *a < 0.0 && b.fract() != 0.0 {
+                        return FastEvalOut::DomainNan;
+                    }
+                    let r = a.powf(b);
+                    if r.is_nan() {
+                        return FastEvalOut::DomainNan;
+                    }
+                    if !r.is_finite() {
+                        return FastEvalOut::Fallback;
+                    }
+                    *a = r;
+                }
+                FastF64Op::Sin => {
+                    let Some(a) = stack.last_mut() else {
+                        return FastEvalOut::Fallback;
+                    };
+                    let arg = if self.deg_mode { a.to_radians() } else { *a };
+                    *a = arg.sin();
+                }
+                FastF64Op::Cos => {
+                    let Some(a) = stack.last_mut() else {
+                        return FastEvalOut::Fallback;
+                    };
+                    let arg = if self.deg_mode { a.to_radians() } else { *a };
+                    *a = arg.cos();
+                }
+                FastF64Op::Tan => {
+                    let Some(a) = stack.last_mut() else {
+                        return FastEvalOut::Fallback;
+                    };
+                    let r = if self.deg_mode {
+                        if (*a - 90.0).rem_euclid(180.0).abs() <= 1e-12 {
+                            return FastEvalOut::DomainNan;
+                        }
+                        a.to_radians().tan()
+                    } else {
+                        a.tan()
+                    };
+                    if !r.is_finite() {
+                        return FastEvalOut::DomainNan;
+                    }
+                    *a = r;
+                }
+                FastF64Op::Asin => {
+                    let Some(a) = stack.last_mut() else {
+                        return FastEvalOut::Fallback;
+                    };
+                    if !(-1.0..=1.0).contains(a) {
+                        return FastEvalOut::DomainNan;
+                    }
+                    let r = a.asin();
+                    *a = if self.deg_mode { r.to_degrees() } else { r };
+                }
+                FastF64Op::Acos => {
+                    let Some(a) = stack.last_mut() else {
+                        return FastEvalOut::Fallback;
+                    };
+                    if !(-1.0..=1.0).contains(a) {
+                        return FastEvalOut::DomainNan;
+                    }
+                    let r = a.acos();
+                    *a = if self.deg_mode { r.to_degrees() } else { r };
+                }
+                FastF64Op::Atan => {
+                    let Some(a) = stack.last_mut() else {
+                        return FastEvalOut::Fallback;
+                    };
+                    let r = a.atan();
+                    *a = if self.deg_mode { r.to_degrees() } else { r };
+                }
+                FastF64Op::Sinh => {
+                    let Some(a) = stack.last_mut() else {
+                        return FastEvalOut::Fallback;
+                    };
+                    let r = a.sinh();
+                    if !r.is_finite() {
+                        return FastEvalOut::Fallback;
+                    }
+                    *a = r;
+                }
+                FastF64Op::Cosh => {
+                    let Some(a) = stack.last_mut() else {
+                        return FastEvalOut::Fallback;
+                    };
+                    let r = a.cosh();
+                    if !r.is_finite() {
+                        return FastEvalOut::Fallback;
+                    }
+                    *a = r;
+                }
+                FastF64Op::Tanh => {
+                    let Some(a) = stack.last_mut() else {
+                        return FastEvalOut::Fallback;
+                    };
+                    *a = a.tanh();
+                }
+                FastF64Op::Exp => {
+                    let Some(a) = stack.last_mut() else {
+                        return FastEvalOut::Fallback;
+                    };
+                    let r = a.exp();
+                    if !r.is_finite() {
+                        return FastEvalOut::Fallback;
+                    }
+                    *a = r;
+                }
+                FastF64Op::Ln => {
+                    let Some(a) = stack.last_mut() else {
+                        return FastEvalOut::Fallback;
+                    };
+                    if *a <= 0.0 {
+                        return FastEvalOut::DomainNan;
+                    }
+                    *a = a.ln();
+                }
+                FastF64Op::Log10 => {
+                    let Some(a) = stack.last_mut() else {
+                        return FastEvalOut::Fallback;
+                    };
+                    if *a <= 0.0 {
+                        return FastEvalOut::DomainNan;
+                    }
+                    *a = a.log10();
+                }
+                FastF64Op::Log2 => {
+                    let Some(a) = stack.last_mut() else {
+                        return FastEvalOut::Fallback;
+                    };
+                    if *a <= 0.0 {
+                        return FastEvalOut::DomainNan;
+                    }
+                    *a = a.log2();
+                }
+                FastF64Op::Sqrt => {
+                    let Some(a) = stack.last_mut() else {
+                        return FastEvalOut::Fallback;
+                    };
+                    if *a < 0.0 {
+                        return FastEvalOut::DomainNan;
+                    }
+                    *a = a.sqrt();
+                }
+                FastF64Op::Abs => {
+                    let Some(a) = stack.last_mut() else {
+                        return FastEvalOut::Fallback;
+                    };
+                    *a = a.abs();
+                }
+                FastF64Op::Floor => {
+                    let Some(a) = stack.last_mut() else {
+                        return FastEvalOut::Fallback;
+                    };
+                    *a = a.floor();
+                }
+                FastF64Op::Ceil => {
+                    let Some(a) = stack.last_mut() else {
+                        return FastEvalOut::Fallback;
+                    };
+                    *a = a.ceil();
+                }
+                FastF64Op::Round => {
+                    let Some(a) = stack.last_mut() else {
+                        return FastEvalOut::Fallback;
+                    };
+                    *a = a.round_ties_even();
+                }
+            }
+        }
+        match stack.as_slice() {
+            [y] if y.is_finite() => FastEvalOut::Finite(*y),
+            [_] => FastEvalOut::DomainNan,
+            _ => FastEvalOut::Fallback,
+        }
+    }
+}
+
+struct FastPlotOverlay<'a> {
+    prog: Option<FastF64Prog>,
+    vstack: Vec<f64>,
+    eval_form: &'a Expr,
+    var: &'a str,
+    cek_state: Option<(usize, usize, bool, u32)>, // (overlay_mark, overlay_env, prev_ro, saved_prec)
+}
+
+impl<'a> FastPlotOverlay<'a> {
+    fn new(eng: &Engine, eval_form: &'a Expr, var: &'a str) -> Self {
+        let prog = eng.try_compile_fast_f64(eval_form, var);
+        let cap = prog.as_ref().map_or(0, |p| p.max_stack);
+        Self {
+            prog,
+            vstack: Vec::with_capacity(cap),
+            eval_form,
+            var,
+            cek_state: None,
+        }
+    }
+
+    fn eval(&mut self, eng: &mut Engine, x: f64) -> f64 {
+        if !x.is_finite() {
+            return f64::NAN;
+        }
+        if let Some(prog) = &self.prog {
+            match prog.eval(x, &mut self.vstack) {
+                FastEvalOut::Finite(y) => return y,
+                FastEvalOut::DomainNan => return f64::NAN,
+                FastEvalOut::Fallback => {}
+            }
+        }
+        let overlay_env = if let Some((_, env, _, _)) = self.cek_state {
+            env
+        } else {
+            let overlay_mark = eng.envs.len();
+            let env = eng.alloc_env(eng.session_env);
+            let prev_ro = eng.read_only_preview;
+            let saved_prec = eng.prec;
+            eng.read_only_preview = true;
+            // 64-bit working precision gives >full IEEE-754 f64 accuracy (53 bits) at 4-10x higher speed.
+            eng.prec = saved_prec.min(64);
+            eng.envs[env]
+                .frame_mut()
+                .bindings
+                .insert(self.var.to_string(), Val::Float(Float::with_val(eng.prec, x)));
+            self.cek_state = Some((overlay_mark, env, prev_ro, saved_prec));
+            env
+        };
+        if let Some(binding) = eng.envs[overlay_env].frame_mut().bindings.get_mut(self.var) {
+            *binding = Val::Float(Float::with_val(eng.prec, x));
+        }
+        let y = match eng.eval_expr_with_budget(
+            self.eval_form.clone(),
+            overlay_env,
+            PREVIEW_EVAL_STEPS,
+        ) {
+            Ok(val) => val_to_sample_f64(&val, eng.prec),
+            Err(_) => f64::NAN,
+        };
+        eng.envs.truncate(overlay_env + 1);
+        if y.is_finite() { y } else { f64::NAN }
+    }
+
+    fn finish(self, eng: &mut Engine) {
+        if let Some((overlay_mark, _, prev_ro, saved_prec)) = self.cek_state {
+            eng.prec = saved_prec;
+            eng.read_only_preview = prev_ro;
+            eng.envs.truncate(overlay_mark);
+        }
+    }
+}
+
+impl Engine {
+    /// Iteratively compile a pure scalar real expression to flat `f64` bytecode for 50–500x faster
+    /// plot sampling and analysis. Returns `None` for any unsupported form (closures, units,
+    /// complex values, shadowed builtins, etc.) so callers fall back cleanly to the CEK evaluator.
+    fn try_compile_fast_f64(&self, root: &Expr, var: &str) -> Option<FastF64Prog> {
+        const MAX_FAST_OPS: usize = 512;
+        const MAX_COMPILE_ITERS: usize = 1024;
+
+        enum CompileTask<'a> {
+            Node(&'a Expr, usize),
+            Emit(FastF64Op),
+        }
+
+        // Unwrap top-level 1-arg user function calls like `(f x)` when `f` is a single-expr
+        // session closure so both `sample_fn("f", ...)` and `sample_fn("f(x)", ...)` use `f64`.
+        let mut owned_closure: Option<Arc<Closure>> = None;
+        let (target_expr, param_name): (&Expr, &str) = if let ExprKind::List(items) = &root.kind
+            && items.len() == 2
+            && let ExprKind::Sym(fname) = &items[0].kind
+            && let ExprKind::Sym(arg_sym) = &items[1].kind
+            && arg_sym == var
+            && let Some(Val::Closure(cl)) = self.lookup_env(self.session_env, fname)
+            && cl.env_id == self.session_env
+            && cl.params.len() == 1
+            && cl.rest_param.is_none()
+            && cl.body.len() == 1
+        {
+            let cl_ref = owned_closure.insert(cl);
+            (&cl_ref.body[0], cl_ref.params[0].as_str())
+        } else {
+            (root, var)
+        };
+
+        let mut ops: Vec<FastF64Op> = Vec::with_capacity(32);
+        let mut work: Vec<CompileTask<'_>> = Vec::with_capacity(32);
+        work.push(CompileTask::Node(target_expr, 0));
+
+        let mut iters = 0usize;
+        while let Some(task) = work.pop() {
+            iters += 1;
+            if iters > MAX_COMPILE_ITERS || ops.len() >= MAX_FAST_OPS {
+                return None;
+            }
+            match task {
+                CompileTask::Emit(op) => ops.push(op),
+                CompileTask::Node(expr, depth) => {
+                    if depth > MAX_AST_DEPTH {
+                        return None;
+                    }
+                    match &expr.kind {
+                        ExprKind::Num(raw) => {
+                            let val = if !raw.contains('_')
+                                && !raw.contains('/')
+                                && !raw.starts_with("0x")
+                                && !raw.starts_with("0X")
+                                && !raw.starts_with("0b")
+                                && !raw.starts_with("0B")
+                                && !raw.starts_with("0o")
+                                && !raw.starts_with("0O")
+                            {
+                                raw.parse::<f64>().ok()?
+                            } else {
+                                let v = crate::engine::value::parse_number_literal(
+                                    raw,
+                                    64,
+                                    expr.span,
+                                )
+                                .ok()?;
+                                v.to_float(64)?.to_f64()
+                            };
+                            if !val.is_finite() {
+                                return None;
+                            }
+                            ops.push(FastF64Op::PushConst(val));
+                        }
+                        ExprKind::Sym(sym) => {
+                            if sym == param_name {
+                                ops.push(FastF64Op::PushVar);
+                            } else if let Some(val) = self.lookup_env(self.session_env, sym) {
+                                let f = match val {
+                                    Val::Int(_) | Val::Rat(_) | Val::Float(_) => {
+                                        val.to_float(64)?.to_f64()
+                                    }
+                                    _ => return None,
+                                };
+                                if !f.is_finite() {
+                                    return None;
+                                }
+                                ops.push(FastF64Op::PushConst(f));
+                            } else {
+                                let c = match sym.as_str() {
+                                    "pi" | "π" | "math:pi" => std::f64::consts::PI,
+                                    "tau" | "τ" | "math:tau" => std::f64::consts::TAU,
+                                    "e" | "math:e" => std::f64::consts::E,
+                                    "phi" | "φ" | "math:phi" => 1.618_033_988_749_895_f64,
+                                    _ => return None,
+                                };
+                                ops.push(FastF64Op::PushConst(c));
+                            }
+                        }
+                        ExprKind::List(items) if !items.is_empty() => {
+                            let ExprKind::Sym(head) = &items[0].kind else {
+                                return None;
+                            };
+                            if !matches!(
+                                self.lookup_env(self.session_env, head),
+                                Some(Val::Builtin(_))
+                            ) {
+                                return None;
+                            }
+                            let args = &items[1..];
+                            let next_d = depth + 1;
+                            match head.as_str() {
+                                "+" => match args.len() {
+                                    0 => ops.push(FastF64Op::PushConst(0.0)),
+                                    1 => work.push(CompileTask::Node(&args[0], next_d)),
+                                    n => {
+                                        for a in args[1..n].iter().rev() {
+                                            work.push(CompileTask::Emit(FastF64Op::Add));
+                                            work.push(CompileTask::Node(a, next_d));
+                                        }
+                                        work.push(CompileTask::Node(&args[0], next_d));
+                                    }
+                                },
+                                "-" => match args.len() {
+                                    0 => return None,
+                                    1 => {
+                                        work.push(CompileTask::Emit(FastF64Op::Neg));
+                                        work.push(CompileTask::Node(&args[0], next_d));
+                                    }
+                                    n => {
+                                        for a in args[1..n].iter().rev() {
+                                            work.push(CompileTask::Emit(FastF64Op::Sub));
+                                            work.push(CompileTask::Node(a, next_d));
+                                        }
+                                        work.push(CompileTask::Node(&args[0], next_d));
+                                    }
+                                },
+                                "*" => match args.len() {
+                                    0 => ops.push(FastF64Op::PushConst(1.0)),
+                                    1 => work.push(CompileTask::Node(&args[0], next_d)),
+                                    n => {
+                                        for a in args[1..n].iter().rev() {
+                                            work.push(CompileTask::Emit(FastF64Op::Mul));
+                                            work.push(CompileTask::Node(a, next_d));
+                                        }
+                                        work.push(CompileTask::Node(&args[0], next_d));
+                                    }
+                                },
+                                "/" => match args.len() {
+                                    0 => return None,
+                                    1 => {
+                                        work.push(CompileTask::Emit(FastF64Op::Recip));
+                                        work.push(CompileTask::Node(&args[0], next_d));
+                                    }
+                                    n => {
+                                        for a in args[1..n].iter().rev() {
+                                            work.push(CompileTask::Emit(FastF64Op::Div));
+                                            work.push(CompileTask::Node(a, next_d));
+                                        }
+                                        work.push(CompileTask::Node(&args[0], next_d));
+                                    }
+                                },
+                                "^" | "pow" | "expt" => {
+                                    if args.len() != 2 {
+                                        return None;
+                                    }
+                                    work.push(CompileTask::Emit(FastF64Op::Pow));
+                                    work.push(CompileTask::Node(&args[1], next_d));
+                                    work.push(CompileTask::Node(&args[0], next_d));
+                                }
+                                unary => {
+                                    if args.len() != 1 {
+                                        return None;
+                                    }
+                                    let op = match unary {
+                                        "sin" => FastF64Op::Sin,
+                                        "cos" => FastF64Op::Cos,
+                                        "tan" => FastF64Op::Tan,
+                                        "asin" => FastF64Op::Asin,
+                                        "acos" => FastF64Op::Acos,
+                                        "atan" => FastF64Op::Atan,
+                                        "sinh" => FastF64Op::Sinh,
+                                        "cosh" => FastF64Op::Cosh,
+                                        "tanh" => FastF64Op::Tanh,
+                                        "exp" => FastF64Op::Exp,
+                                        "ln" | "log" => FastF64Op::Ln,
+                                        "log10" => FastF64Op::Log10,
+                                        "log2" => FastF64Op::Log2,
+                                        "sqrt" => FastF64Op::Sqrt,
+                                        "abs" => FastF64Op::Abs,
+                                        "floor" => FastF64Op::Floor,
+                                        "ceil" => FastF64Op::Ceil,
+                                        "round" => FastF64Op::Round,
+                                        _ => return None,
+                                    };
+                                    work.push(CompileTask::Emit(op));
+                                    work.push(CompileTask::Node(&args[0], next_d));
+                                }
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+        }
+
+        // Verify stack discipline and compute exact max stack depth.
+        let mut cur: usize = 0;
+        let mut max_stack: usize = 0;
+        for &op in &ops {
+            match op {
+                FastF64Op::PushVar | FastF64Op::PushConst(_) => {
+                    cur += 1;
+                    max_stack = max_stack.max(cur);
+                }
+                FastF64Op::Add
+                | FastF64Op::Sub
+                | FastF64Op::Mul
+                | FastF64Op::Div
+                | FastF64Op::Pow => {
+                    cur = cur.checked_sub(1)?;
+                }
+                _ => {
+                    if cur == 0 {
+                        return None;
+                    }
+                }
+            }
+        }
+        if cur != 1 {
+            return None;
+        }
+
+        Some(FastF64Prog {
+            ops,
+            max_stack,
+            deg_mode: self.angle_mode == AngleMode::Deg,
+        })
+    }
 }
 
 // Keep unused imports quiet while exposing helpers cleanly

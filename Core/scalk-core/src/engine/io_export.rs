@@ -529,7 +529,7 @@ fn write_val_iterative(jb: &mut JsonBuf, root: Val, prec: u32) -> EvalResult<()>
                     jb.close_obj(false)?;
                 }
                 Val::Complex(c) => {
-                    let (is_exact, prec_bits, re_val, im_val) = match c {
+                    let (is_exact, prec_bits, re_val, im_val) = match *c {
                         ComplexVal::Exact(re, im) => (
                             true,
                             None,

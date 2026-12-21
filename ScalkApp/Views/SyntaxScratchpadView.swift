@@ -201,14 +201,90 @@ private struct SyntaxScratchpadTextViewRepresentable: UIViewRepresentable {
 
     @MainActor
     final class Coordinator: NSObject, UITextViewDelegate {
+        private struct CachedStyle {
+            let signature: String
+            let baseFont: UIFont
+            let boldFont: UIFont
+            let italicFont: UIFont
+            let paragraph: NSParagraphStyle
+            let defaultColor: UIColor
+            let commentColor: UIColor
+            let keywordColor: UIColor
+            let builtinColor: UIColor
+            let parenColors: [UIColor]
+            let typingAttributes: [NSAttributedString.Key: Any]
+            let colorToRunStyle: [Color: (color: UIColor, font: UIFont)]
+        }
+
         var parent: SyntaxScratchpadTextViewRepresentable
         weak var container: ScalkScratchpadContainerView?
         var isApplyingInternalEdit = false
         var lastStyleSignature = ""
         var lastGutterItems: [Int: GutterLineItem] = [:]
 
+        private var cachedStyle: CachedStyle?
+        private var pendingEditedRange: NSRange?
+        private var pendingEditHadNewline = false
+
         init(parent: SyntaxScratchpadTextViewRepresentable) {
             self.parent = parent
+        }
+
+        private func resolvedStyle() -> CachedStyle {
+            let sig = parent.styleSignature
+            if let existing = cachedStyle, existing.signature == sig {
+                return existing
+            }
+            let palette = parent.palette
+            let fontChoice = parent.fontChoice
+            let fontSize = parent.fontSize
+
+            let paragraph = makeParagraphStyle()
+            let baseFont = ScalkFonts.uiFont(choice: fontChoice, size: fontSize, weight: .regular, italic: false, textStyle: .body)
+            let boldFont = ScalkFonts.uiFont(choice: fontChoice, size: fontSize, weight: .semibold, italic: false, textStyle: .body)
+            let italicFont = ScalkFonts.uiFont(choice: fontChoice, size: fontSize, weight: .regular, italic: true, textStyle: .body)
+
+            let defaultColor = UIColor(palette.fgPrimary)
+            let commentColor = UIColor(palette.tokComment)
+            let keywordColor = UIColor(palette.tokKeyword)
+            let builtinColor = UIColor(palette.tokBuiltin)
+            let parenColors = palette.parens.map { UIColor($0) }
+
+            let typingAttributes: [NSAttributedString.Key: Any] = [
+                .font: baseFont,
+                .foregroundColor: defaultColor,
+                .paragraphStyle: paragraph,
+            ]
+
+            var colorMap: [Color: (color: UIColor, font: UIFont)] = [:]
+            colorMap[palette.fgPrimary] = (defaultColor, baseFont)
+            colorMap[palette.tokNumber] = (UIColor(palette.tokNumber), baseFont)
+            colorMap[palette.tokString] = (UIColor(palette.tokString), baseFont)
+            colorMap[palette.tokUnit] = (UIColor(palette.tokUnit), baseFont)
+            colorMap[palette.accent] = (UIColor(palette.accent), baseFont)
+            for (idx, parenColor) in palette.parens.enumerated() {
+                colorMap[parenColor] = (parenColors[idx], boldFont)
+            }
+            colorMap[palette.tokKeyword] = (keywordColor, boldFont)
+            colorMap[palette.tokBuiltin] = (builtinColor, boldFont)
+            colorMap[palette.tokComment] = (commentColor, italicFont)
+
+            let style = CachedStyle(
+                signature: sig,
+                baseFont: baseFont,
+                boldFont: boldFont,
+                italicFont: italicFont,
+                paragraph: paragraph,
+                defaultColor: defaultColor,
+                commentColor: commentColor,
+                keywordColor: keywordColor,
+                builtinColor: builtinColor,
+                parenColors: parenColors,
+                typingAttributes: typingAttributes,
+                colorToRunStyle: colorMap
+            )
+            cachedStyle = style
+            return style
         }
 
         func applyStylingAndText(
@@ -219,6 +295,7 @@ private struct SyntaxScratchpadTextViewRepresentable: UIViewRepresentable {
             let textView = container.textView
             let sig = parent.styleSignature
             let styleChanged = sig != lastStyleSignature
+            let style = resolvedStyle()
 
             if styleChanged {
                 lastStyleSignature = sig
@@ -228,21 +305,8 @@ private struct SyntaxScratchpadTextViewRepresentable: UIViewRepresentable {
                 container.dividerView.backgroundColor = UIColor(
                     parent.isHighContrast ? parent.palette.borderControl : parent.palette.borderSubtle.opacity(0.42)
                 )
+                textView.typingAttributes = style.typingAttributes
             }
-
-            let paragraph = makeParagraphStyle()
-            let baseFont = ScalkFonts.uiFont(
-                choice: parent.fontChoice,
-                size: parent.fontSize,
-                weight: .regular,
-                italic: false,
-                textStyle: .body
-            )
-            textView.typingAttributes = [
-                .font: baseFont,
-                .foregroundColor: UIColor(parent.palette.fgPrimary),
-                .paragraphStyle: paragraph,
-            ]
 
             // Never clobber active IME marked text composition
             guard textView.markedTextRange == nil else { return }
@@ -250,25 +314,41 @@ private struct SyntaxScratchpadTextViewRepresentable: UIViewRepresentable {
             if forceUpdateText {
                 let savedRange = textView.selectedRange
                 let savedOffset = textView.contentOffset
-                let highlighted = buildHighlightedNSAttributedString(
-                    source: text,
-                    palette: parent.palette,
-                    fontChoice: parent.fontChoice,
-                    fontSize: parent.fontSize,
-                    paragraph: paragraph
-                )
+                let storage = textView.textStorage
+                let textDiffers = storage.string != text
 
                 isApplyingInternalEdit = true
-                textView.attributedText = highlighted
-                let maxLoc = (text as NSString).length
+                if textDiffers {
+                    storage.beginEditing()
+                    storage.replaceCharacters(
+                        in: NSRange(location: 0, length: storage.length),
+                        with: text
+                    )
+                    applyHighlightRunsInStorage(
+                        storage,
+                        targetRange: NSRange(location: 0, length: storage.length),
+                        style: style
+                    )
+                    storage.endEditing()
+                    container.rebuildLineOffsets(for: text)
+                } else if styleChanged && storage.length > 0 {
+                    storage.beginEditing()
+                    applyHighlightRunsInStorage(
+                        storage,
+                        targetRange: NSRange(location: 0, length: storage.length),
+                        style: style
+                    )
+                    storage.endEditing()
+                }
+
+                let maxLoc = storage.length
                 let clampedLoc = min(max(0, savedRange.location), maxLoc)
                 let clampedLen = min(max(0, savedRange.length), maxLoc - clampedLoc)
-                textView.selectedRange = NSRange(location: clampedLoc, length: clampedLen)
-                textView.typingAttributes = [
-                    .font: baseFont,
-                    .foregroundColor: UIColor(parent.palette.fgPrimary),
-                    .paragraphStyle: paragraph,
-                ]
+                let clampedRange = NSRange(location: clampedLoc, length: clampedLen)
+                if textView.selectedRange != clampedRange {
+                    textView.selectedRange = clampedRange
+                }
+                textView.typingAttributes = style.typingAttributes
                 if textView.contentSize.height > textView.bounds.height {
                     textView.setContentOffset(savedOffset, animated: false)
                 }
@@ -289,6 +369,21 @@ private struct SyntaxScratchpadTextViewRepresentable: UIViewRepresentable {
             }
         }
 
+        func textView(
+            _ textView: UITextView,
+            shouldChangeTextInRanges ranges: [NSValue],
+            replacementText text: String
+        ) -> Bool {
+            if ranges.count == 1, let firstRange = ranges.first?.rangeValue {
+                let replacementLen = (text as NSString).length
+                pendingEditedRange = NSRange(location: firstRange.location, length: replacementLen)
+            } else {
+                pendingEditedRange = nil
+            }
+            pendingEditHadNewline = text.contains("\n") || text.contains("\r")
+            return true
+        }
+
         func textViewDidChange(_ textView: UITextView) {
             guard !isApplyingInternalEdit else { return }
             let latestText = textView.text ?? ""
@@ -296,38 +391,50 @@ private struct SyntaxScratchpadTextViewRepresentable: UIViewRepresentable {
                 parent.text = latestText
             }
 
+            let editedRange = pendingEditedRange
+            let hadNewline = pendingEditHadNewline
+            pendingEditedRange = nil
+            pendingEditHadNewline = false
+
+            guard let container else { return }
+            container.rebuildLineOffsets(for: latestText)
+
             // Preserve IME marked text before re-highlighting
-            guard textView.markedTextRange == nil, let container else { return }
+            guard textView.markedTextRange == nil else { return }
 
-            let savedRange = textView.selectedRange
-            let paragraph = makeParagraphStyle()
-            let highlighted = buildHighlightedNSAttributedString(
-                source: latestText,
-                palette: parent.palette,
-                fontChoice: parent.fontChoice,
-                fontSize: parent.fontSize,
-                paragraph: paragraph
-            )
+            let style = resolvedStyle()
+            let storage = textView.textStorage
+            let totalLen = storage.length
 
-            isApplyingInternalEdit = true
-            textView.attributedText = highlighted
-            let maxLoc = (latestText as NSString).length
-            let clampedLoc = min(max(0, savedRange.location), maxLoc)
-            let clampedLen = min(max(0, savedRange.length), maxLoc - clampedLoc)
-            textView.selectedRange = NSRange(location: clampedLoc, length: clampedLen)
-            let baseFont = ScalkFonts.uiFont(
-                choice: parent.fontChoice,
-                size: parent.fontSize,
-                weight: .regular,
-                italic: false,
-                textStyle: .body
-            )
-            textView.typingAttributes = [
-                .font: baseFont,
-                .foregroundColor: UIColor(parent.palette.fgPrimary),
-                .paragraphStyle: paragraph,
-            ]
-            isApplyingInternalEdit = false
+            if totalLen > 0 {
+                let nsText = storage.string as NSString
+                let targetRange: NSRange
+                if let editedRange {
+                    let clampedLoc = min(max(0, editedRange.location), totalLen)
+                    let clampedEnd = min(totalLen, clampedLoc + max(0, editedRange.length))
+                    let queryEnd = (hadNewline && clampedEnd < totalLen) ? clampedEnd + 1 : clampedEnd
+                    let queryRange = NSRange(location: clampedLoc, length: queryEnd - clampedLoc)
+                    targetRange = nsText.paragraphRange(for: queryRange)
+                } else {
+                    // Fallback (e.g. Undo/Redo, dictation, or multi-range edits)
+                    targetRange = NSRange(location: 0, length: totalLen)
+                }
+
+                let savedRange = textView.selectedRange
+                isApplyingInternalEdit = true
+                storage.beginEditing()
+                applyHighlightRunsInStorage(storage, targetRange: targetRange, style: style)
+                storage.endEditing()
+                if textView.selectedRange != savedRange {
+                    let clampedLoc = min(max(0, savedRange.location), storage.length)
+                    let clampedLen = min(max(0, savedRange.length), storage.length - clampedLoc)
+                    textView.selectedRange = NSRange(location: clampedLoc, length: clampedLen)
+                }
+                textView.typingAttributes = style.typingAttributes
+                isApplyingInternalEdit = false
+            } else {
+                textView.typingAttributes = style.typingAttributes
+            }
 
             container.repositionGutterButtons()
         }
@@ -342,72 +449,99 @@ private struct SyntaxScratchpadTextViewRepresentable: UIViewRepresentable {
             return style
         }
 
-        private func buildHighlightedNSAttributedString(
-            source: String,
-            palette: ScalkPalette,
-            fontChoice: ScalkFontChoice,
-            fontSize: CGFloat,
-            paragraph: NSParagraphStyle
-        ) -> NSAttributedString {
-            let result = NSMutableAttributedString()
-            guard !source.isEmpty else { return result }
+        /// Highlights only the lines intersecting `targetRange` in-place on `NSTextStorage`
+        /// (must be called inside `storage.beginEditing()` ... `storage.endEditing()`).
+        private func applyHighlightRunsInStorage(
+            _ storage: NSTextStorage,
+            targetRange: NSRange,
+            style: CachedStyle
+        ) {
+            let totalLen = storage.length
+            guard totalLen > 0, targetRange.location < totalLen else { return }
+            let safeLen = min(targetRange.length, totalLen - targetRange.location)
+            guard safeLen > 0 else { return }
+            let safeRange = NSRange(location: targetRange.location, length: safeLen)
 
-            let baseFont = ScalkFonts.uiFont(choice: fontChoice, size: fontSize, weight: .regular, italic: false, textStyle: .body)
-            let boldFont = ScalkFonts.uiFont(choice: fontChoice, size: fontSize, weight: .semibold, italic: false, textStyle: .body)
-            let italicFont = ScalkFonts.uiFont(choice: fontChoice, size: fontSize, weight: .regular, italic: true, textStyle: .body)
+            // Reset base styling across the target range once
+            storage.setAttributes(style.typingAttributes, range: safeRange)
 
-            let commentColor = UIColor(palette.tokComment)
-            let keywordColor = UIColor(palette.tokKeyword)
-            let builtinColor = UIColor(palette.tokBuiltin)
-            let parenColors = palette.parens.map { UIColor($0) }
-            let defaultColor = UIColor(palette.fgPrimary)
+            let nsText = storage.string as NSString
+            let palette = parent.palette
+            let fontChoice = parent.fontChoice
+            let fontSize = parent.fontSize
 
-            let lines = source.components(separatedBy: "\n")
-            for (idx, line) in lines.enumerated() {
-                if !line.isEmpty {
+            var cursor = safeRange.location
+            let rangeEnd = safeRange.location + safeRange.length
+            while cursor < rangeEnd {
+                let lineRange = nsText.lineRange(for: NSRange(location: cursor, length: 0))
+                let lineEnd = min(rangeEnd, lineRange.location + lineRange.length)
+                var contentEnd = lineEnd
+                while contentEnd > lineRange.location {
+                    let ch = nsText.character(at: contentEnd - 1)
+                    if ch == 0x0A || ch == 0x0D {
+                        contentEnd -= 1
+                    } else {
+                        break
+                    }
+                }
+                let contentLen = contentEnd - lineRange.location
+                if contentLen > 0 {
+                    let lineNSRange = NSRange(location: lineRange.location, length: contentLen)
+                    let lineStr = nsText.substring(with: lineNSRange)
                     let attrLine = ScalkSyntaxHighlighter.highlight(
-                        line,
+                        lineStr,
                         palette: palette,
                         fontChoice: fontChoice,
                         fontSize: fontSize
                     )
+                    var utf16Offset = lineRange.location
                     for run in attrLine.runs {
-                        let segment = String(attrLine[run.range].characters)
-                        let fg = run.swiftUI.foregroundColor.map { UIColor($0) } ?? defaultColor
+                        let runUTF16Len = attrLine[run.range].characters.reduce(0) { $0 + $1.utf16.count }
+                        guard runUTF16Len > 0 else { continue }
+                        let runRange = NSRange(location: utf16Offset, length: runUTF16Len)
+                        utf16Offset += runUTF16Len
+                        guard runRange.location + runRange.length <= contentEnd else { break }
+
+                        let fg: UIColor
                         let resolvedFont: UIFont
-                        if fg.isEqual(commentColor) {
-                            resolvedFont = italicFont
-                        } else if fg.isEqual(keywordColor) || fg.isEqual(builtinColor) || parenColors.contains(where: { $0.isEqual(fg) }) {
-                            resolvedFont = boldFont
+                        if let swiftUIColor = run.swiftUI.foregroundColor {
+                            if let mapped = style.colorToRunStyle[swiftUIColor] {
+                                fg = mapped.color
+                                resolvedFont = mapped.font
+                            } else {
+                                let bridged = UIColor(swiftUIColor)
+                                fg = bridged
+                                if bridged.isEqual(style.commentColor) {
+                                    resolvedFont = style.italicFont
+                                } else if bridged.isEqual(style.keywordColor)
+                                    || bridged.isEqual(style.builtinColor)
+                                    || style.parenColors.contains(where: { $0.isEqual(bridged) }) {
+                                    resolvedFont = style.boldFont
+                                } else {
+                                    resolvedFont = style.baseFont
+                                }
+                            }
                         } else {
-                            resolvedFont = baseFont
+                            fg = style.defaultColor
+                            resolvedFont = style.baseFont
                         }
-                        result.append(
-                            NSAttributedString(
-                                string: segment,
-                                attributes: [
+
+                        // Skip runs that already match the base typing attributes set above
+                        if fg !== style.defaultColor || resolvedFont !== style.baseFont {
+                            storage.addAttributes(
+                                [
                                     .font: resolvedFont,
                                     .foregroundColor: fg,
-                                    .paragraphStyle: paragraph,
-                                ]
+                                ],
+                                range: runRange
                             )
-                        )
+                        }
                     }
                 }
-                if idx + 1 < lines.count {
-                    result.append(
-                        NSAttributedString(
-                            string: "\n",
-                            attributes: [
-                                .font: baseFont,
-                                .foregroundColor: defaultColor,
-                                .paragraphStyle: paragraph,
-                            ]
-                        )
-                    )
-                }
+
+                let nextCursor = lineRange.location + lineRange.length
+                cursor = nextCursor > cursor ? nextCursor : cursor + 1
             }
-            return result
         }
     }
 }
@@ -424,6 +558,11 @@ private final class ScalkScratchpadContainerView: UIView {
 
     private var itemsByLine: [Int: GutterLineItem] = [:]
     private var gutterButtons: [Int: UIButton] = [:]
+    private var sortedGutterLines: [Int] = []
+    private var visibleGutterLines: Set<Int> = []
+    /// 0-based index `(lineNumber - 1)` -> UTF-16 starting offset in `textView.text`.
+    private var cachedLineOffsets: [Int] = [0]
+    private var cachedTextLength: Int = 0
     private var currentGutterWidth: CGFloat = 132
 
     override init(frame: CGRect) {
@@ -471,6 +610,21 @@ private final class ScalkScratchpadContainerView: UIView {
         repositionGutterButtons()
     }
 
+    func rebuildLineOffsets(for text: String) {
+        let nsText = text as NSString
+        let totalLength = nsText.length
+        cachedTextLength = totalLength
+        var offsets: [Int] = [0]
+        var scanIdx = 0
+        while scanIdx < totalLength {
+            if nsText.character(at: scanIdx) == 0x0A { // '\n'
+                offsets.append(scanIdx + 1)
+            }
+            scanIdx += 1
+        }
+        cachedLineOffsets = offsets
+    }
+
     func updateGutter(
         itemsByLine: [Int: GutterLineItem],
         palette: ScalkPalette,
@@ -485,6 +639,7 @@ private final class ScalkScratchpadContainerView: UIView {
         for (lineNum, btn) in gutterButtons where !activeLines.contains(lineNum) {
             btn.removeFromSuperview()
             gutterButtons.removeValue(forKey: lineNum)
+            visibleGutterLines.remove(lineNum)
         }
 
         let gutterFont = ScalkFonts.uiFont(
@@ -506,6 +661,7 @@ private final class ScalkScratchpadContainerView: UIView {
                 created.contentHorizontalAlignment = .right
                 created.titleLabel?.lineBreakMode = .byTruncatingTail
                 created.titleLabel?.adjustsFontForContentSizeCategory = true
+                created.isHidden = true
                 created.tag = lineNum
                 created.addTarget(self, action: #selector(handleGutterTap(_:)), for: .touchUpInside)
                 gutterOverlay.addSubview(created)
@@ -522,35 +678,57 @@ private final class ScalkScratchpadContainerView: UIView {
                 : "Line \(lineNum) answer \(item.displayText), tap to copy"
         }
 
+        sortedGutterLines = itemsByLine.keys.sorted()
         repositionGutterButtons()
     }
 
     func repositionGutterButtons() {
-        guard !gutterButtons.isEmpty else { return }
-        let fullText = (textView.text ?? "") as NSString
-        let totalLength = fullText.length
+        guard !sortedGutterLines.isEmpty else { return }
 
-        // Compute UTF-16 starting offset for every 1-based line number
-        var lineOffsets: [Int: Int] = [1: 0]
-        var currentLine = 1
-        var scanIdx = 0
-        while scanIdx < totalLength {
-            let ch = fullText.character(at: scanIdx)
-            if ch == 0x0A { // '\n'
-                currentLine += 1
-                lineOffsets[currentLine] = scanIdx + 1
-            }
-            scanIdx += 1
+        let currentText = textView.text ?? ""
+        let totalLength = (currentText as NSString).length
+        if totalLength != cachedTextLength || cachedLineOffsets.isEmpty {
+            rebuildLineOffsets(for: currentText)
         }
 
         let offsetY = textView.contentOffset.y
         let gutterW = gutterOverlay.bounds.width
         let visibleHeight = gutterOverlay.bounds.height
+        guard visibleHeight > 0 else { return }
 
-        for (lineNum, button) in gutterButtons {
-            guard let startUTF16 = lineOffsets[lineNum],
-                  let pos = textView.position(from: textView.beginningOfDocument, offset: min(startUTF16, totalLength))
+        // Determine the 1-based line range intersecting the visible viewport using O(log N) binary search
+        let probeX = textView.textContainerInset.left
+        let topPoint = CGPoint(x: probeX, y: max(0, offsetY - 40))
+        let bottomPoint = CGPoint(x: probeX, y: max(0, offsetY + visibleHeight + 40))
+
+        let topUTF16 = textView.closestPosition(to: topPoint)
+            .map { textView.offset(from: textView.beginningOfDocument, to: $0) } ?? 0
+        let bottomUTF16 = textView.closestPosition(to: bottomPoint)
+            .map { textView.offset(from: textView.beginningOfDocument, to: $0) } ?? totalLength
+
+        let firstLine = max(1, lineNumber(forUTF16Offset: topUTF16) - 1)
+        let lastLine = min(cachedLineOffsets.count, lineNumber(forUTF16Offset: bottomUTF16) + 1)
+
+        // Binary-search `sortedGutterLines` for indices within `firstLine...lastLine`
+        let startIdx = lowerBound(in: sortedGutterLines, target: firstLine)
+        var nextVisible = Set<Int>()
+        let buttonWidth = max(20, gutterW - 14)
+
+        var idx = startIdx
+        while idx < sortedGutterLines.count {
+            let lineNum = sortedGutterLines[idx]
+            if lineNum > lastLine { break }
+            idx += 1
+
+            guard let button = gutterButtons[lineNum],
+                  lineNum >= 1,
+                  lineNum <= cachedLineOffsets.count
             else {
+                continue
+            }
+
+            let startUTF16 = cachedLineOffsets[lineNum - 1]
+            guard let pos = textView.position(from: textView.beginningOfDocument, offset: min(startUTF16, totalLength)) else {
                 button.isHidden = true
                 continue
             }
@@ -564,11 +742,51 @@ private final class ScalkScratchpadContainerView: UIView {
             let y = caret.minY - offsetY
             let h = max(22, caret.height + 2)
             let isVisible = (y + h >= -8) && (y <= visibleHeight + 8)
-            button.isHidden = !isVisible
             if isVisible {
-                button.frame = CGRect(x: 4, y: y, width: max(20, gutterW - 14), height: h)
+                button.isHidden = false
+                button.frame = CGRect(x: 4, y: y, width: buttonWidth, height: h)
+                nextVisible.insert(lineNum)
+            } else {
+                button.isHidden = true
             }
         }
+
+        // Hide buttons that scrolled out of the visible band
+        for previouslyVisible in visibleGutterLines where !nextVisible.contains(previouslyVisible) {
+            gutterButtons[previouslyVisible]?.isHidden = true
+        }
+        visibleGutterLines = nextVisible
+    }
+
+    /// Returns the 1-based line number containing `utf16Offset` via O(log N) binary search over `cachedLineOffsets`.
+    private func lineNumber(forUTF16Offset utf16Offset: Int) -> Int {
+        guard !cachedLineOffsets.isEmpty else { return 1 }
+        var lo = 0
+        var hi = cachedLineOffsets.count - 1
+        while lo < hi {
+            let mid = lo + (hi - lo + 1) / 2
+            if cachedLineOffsets[mid] <= utf16Offset {
+                lo = mid
+            } else {
+                hi = mid - 1
+            }
+        }
+        return lo + 1
+    }
+
+    /// Returns the first index in sorted `array` whose element is `>= target`.
+    private func lowerBound(in array: [Int], target: Int) -> Int {
+        var lo = 0
+        var hi = array.count
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if array[mid] < target {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        return lo
     }
 
     @objc private func handleGutterTap(_ sender: UIButton) {

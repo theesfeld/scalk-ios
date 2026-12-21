@@ -212,10 +212,11 @@ public struct NotebookSidebarView: View {
         }
         .fileExporter(
             isPresented: $showLocalExporter,
-            document: localExportDocument,
-            contentType: localExportFormat.contentType,
+            item: localExportDocument,
+            contentTypes: [localExportFormat.contentType],
             defaultFilename: localExportFilename
         ) { result in
+            localExportDocument = nil
             switch result {
             case .success:
                 haptics.evalSuccess()
@@ -223,6 +224,8 @@ public struct NotebookSidebarView: View {
                 haptics.evalError()
                 exportErrorMessage = error.localizedDescription
             }
+        } onCancellation: {
+            localExportDocument = nil
         }
         .alert(
             "Export Error",
@@ -753,6 +756,32 @@ private struct NotebookQRShareSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var didCopyLink = false
     @State private var copyFeedbackTask: Task<Void, Never>?
+    #if canImport(UIKit)
+    @State private var cachedQRImage: UIImage?
+    @State private var cachedQRPayload: String?
+    #endif
+
+    @MainActor
+    init(
+        notebook: ScalkNotebook,
+        shareURL: URL?,
+        store: ScalkSessionStore,
+        preferences: AppPreferences,
+        haptics: HapticsEngine,
+        palette: ScalkPalette
+    ) {
+        self.notebook = notebook
+        self.shareURL = shareURL
+        self.store = store
+        self.preferences = preferences
+        self.haptics = haptics
+        self.palette = palette
+        #if canImport(UIKit)
+        let payload = shareURL?.absoluteString
+        self._cachedQRPayload = State(initialValue: payload)
+        self._cachedQRImage = State(initialValue: payload.flatMap { Self.generateQRCode(for: $0) })
+        #endif
+    }
 
     private var nonEmptyLineCount: Int {
         notebook.bufferText
@@ -777,7 +806,7 @@ private struct NotebookQRShareSheet: View {
 
                     if let url = shareURL {
                         #if canImport(UIKit)
-                        if let qrImage = Self.generateQRCode(for: url.absoluteString) {
+                        if let qrImage = cachedQRImage {
                             VStack(spacing: 10) {
                                 Image(uiImage: qrImage)
                                     .interpolation(.none)
@@ -917,9 +946,20 @@ private struct NotebookQRShareSheet: View {
         .onDisappear {
             copyFeedbackTask?.cancel()
         }
+        #if canImport(UIKit)
+        .onChange(of: shareURL?.absoluteString) { _, newPayload in
+            guard newPayload != cachedQRPayload else { return }
+            cachedQRPayload = newPayload
+            cachedQRImage = newPayload.flatMap { Self.generateQRCode(for: $0) }
+        }
+        #endif
     }
 
     #if canImport(UIKit)
+    @MainActor
+    private static let qrCIContext = CIContext(options: nil)
+
+    @MainActor
     private static func generateQRCode(for payload: String) -> UIImage? {
         guard let data = payload.data(using: .utf8) else { return nil }
         let filter = CIFilter.qrCodeGenerator()
@@ -927,8 +967,7 @@ private struct NotebookQRShareSheet: View {
         filter.correctionLevel = "M"
         guard let outputImage = filter.outputImage else { return nil }
         let scaled = outputImage.transformed(by: CGAffineTransform(scaleX: 12, y: 12))
-        let context = CIContext(options: nil)
-        guard let cgImage = context.createCGImage(scaled, from: scaled.extent) else { return nil }
+        guard let cgImage = qrCIContext.createCGImage(scaled, from: scaled.extent) else { return nil }
         return UIImage(cgImage: cgImage)
     }
     #endif

@@ -5,6 +5,23 @@ Format: [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/) · [SemVe
 
 ## [Unreleased]
 
+## [1.2.4] - 2026-12-21
+
+### Changed
+- **Store, Persistence & Dynamic Island Performance**:
+  - Moved `NSFileCoordinator` iCloud Drive / Files folder sync off `@MainActor` onto `Task.detached(priority: .userInitiated)` with single-flight coalescing and edit-during-sync reconciliation (`ScalkSessionStore.syncLinkedFolder` / `syncLinkedFolderAsync`).
+  - Eliminated cold-launch duplicate `applyPersonalLibrary` evaluation and redundant Keychain writes, serialized `ScalkDocumentIO` disk writes on `saveQueue` with in-memory `[NotebookIndexRecord]` diffing, and made clean `.background` / `flushPersistence()` transitions O(1) no-ops.
+  - Flipped Keychain upserts (`ScalkWidgetSnapshot` & `ScalkPersonalLibraryStore`) to `SecItemUpdate`-first (halving `securityd` XPC), deduplicated `persistWidgetSnapshot` by logical content to protect WidgetKit's daily reload budget, and removed the dead legacy `AppGroupSharedState` write.
+  - Replaced FIFO `LiveActivityManager` update chaining with a single coalesced latest-state slot, skipped logically unchanged Dynamic Island updates, and bounded history payload strings to stay safely under ActivityKit's 4 KiB cap.
+  - Eliminated `@Observable` churn on unchanged `userBindings`, added `ScalkSessionStore.hasBuffer` for `ScalkSceneCommandContext.canClearTape`, and debounced `bufferText` -> `notebooks` syncing during scratchpad typing.
+- **Audio & Theme Engine Optimizations**:
+  - Moved `AVAudioSession` activation/deactivation and `AVAudioEngine` setup/start/stop onto a dedicated serial `.userInteractive` background queue in `SoundEngine`, eliminating main-thread XPC stalls on first touch-down and post-background resume.
+  - Added a lock-free static preset fast path, bounded `OSAllocatedUnfairLock` memoization, and canonical-key `Equatable` to `ScalkPalette.resolve`, plus a static `UIFontMetrics` cache in `ScalkFonts`.
+- **iOS 27 SDK Compliance & Privacy**:
+  - Gated `.scalkTrailingSheet(enabled:)` so iOS 27 trailing placement and background interaction apply only on regular-width layouts.
+  - Migrated `ScalkExportDocument` from deprecated `FileDocument` to `Transferable` (`DataRepresentation`, specific UTTypes before `.plainText`).
+  - Removed the `text/plain` MIME collision on `com.theesfeld.scalk.notebook` in `Info.plist`, updated `PrivacyInfo.xcprivacy` file-timestamp reason declarations across `ScalkApp` (`+3B52.1`), `ScalkWidgets`, and `ScalkActionExtension`, added `.privacySensitive()` to Lock Screen / StandBy widgets and Live Activities, set `authenticationPolicy = .requiresAuthentication` on `CopyLatestResultIntent`, and updated `project.yml` (`xcodeVersion: "27.0"`, `MARKETING_VERSION: "1.2.4"`) and `screenshots.yml` (`iOS-27`) while preserving `IPHONEOS_DEPLOYMENT_TARGET: "26.0"`.
+
 ## [1.2.3] - 2026-12-21
 
 ### Added

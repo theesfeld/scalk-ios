@@ -44,11 +44,11 @@ pub fn add_vals(a: &Val, b: &Val, ctx: NumCtx, span: Span) -> EvalResult<Val> {
         (Val::Unc(ua), Val::Unc(ub)) => {
             let val = Float::with_val(ctx.prec, &ua.val) + Float::with_val(ctx.prec, &ub.val);
             let err = Float::with_val(ctx.prec, &ua.err).hypot(&Float::with_val(ctx.prec, &ub.err));
-            Ok(Val::Unc(UncVal { val, err }))
+            Ok(Val::Unc(Box::new(UncVal { val, err })))
         }
         (Val::Unc(ua), other) => {
             let bf = other.to_float(ctx.prec).ok_or_else(|| Diagnostic::type_err(span, "Expected real number"))?;
-            Ok(Val::Unc(UncVal { val: Float::with_val(ctx.prec, &ua.val) + bf, err: ua.err.clone() }))
+            Ok(Val::Unc(Box::new(UncVal { val: Float::with_val(ctx.prec, &ua.val) + bf, err: ua.err.clone() })))
         }
         (other, Val::Unc(ub)) => add_vals(&Val::Unc(ub.clone()), other, ctx, span),
         (Val::Int(x), Val::Int(y)) => {
@@ -71,18 +71,25 @@ pub fn add_vals(a: &Val, b: &Val, ctx: NumCtx, span: Span) -> EvalResult<Val> {
             v.check_bit_guard(span)?;
             Ok(v)
         }
-        (Val::Complex(ComplexVal::Exact(ar, ai)), Val::Complex(ComplexVal::Exact(br, bi))) => {
+        (Val::Complex(ca), Val::Complex(cb))
+            if matches!((ca.as_ref(), cb.as_ref()), (ComplexVal::Exact(_, _), ComplexVal::Exact(_, _))) =>
+        {
+            let (ComplexVal::Exact(ar, ai), ComplexVal::Exact(br, bi)) = (ca.as_ref(), cb.as_ref()) else {
+                unreachable!()
+            };
             let v = Val::complex_exact(Rational::from(ar + br), Rational::from(ai + bi));
             v.check_bit_guard(span)?;
             Ok(v)
         }
-        (Val::Complex(ComplexVal::Exact(ar, ai)), b) if b.is_exact() => {
+        (Val::Complex(ca), b) if b.is_exact() && matches!(ca.as_ref(), ComplexVal::Exact(_, _)) => {
+            let ComplexVal::Exact(ar, ai) = ca.as_ref() else { unreachable!() };
             let br = b.to_rational().unwrap();
             let v = Val::complex_exact(ar + br, ai.clone());
             v.check_bit_guard(span)?;
             Ok(v)
         }
-        (a, Val::Complex(ComplexVal::Exact(br, bi))) if a.is_exact() => {
+        (a, Val::Complex(cb)) if a.is_exact() && matches!(cb.as_ref(), ComplexVal::Exact(_, _)) => {
+            let ComplexVal::Exact(br, bi) = cb.as_ref() else { unreachable!() };
             let ar = a.to_rational().unwrap();
             let v = Val::complex_exact(ar + br, bi.clone());
             v.check_bit_guard(span)?;
@@ -110,9 +117,11 @@ pub fn neg_val(a: &Val, span: Span) -> EvalResult<Val> {
         Val::Int(x) => Ok(Val::Int(-x.clone())),
         Val::Rat(r) => Ok(Val::Rat(-r.clone())),
         Val::Float(f) => Ok(Val::Float(-f.clone())),
-        Val::Complex(ComplexVal::Exact(re, im)) => Ok(Val::complex_exact(-re.clone(), -im.clone())),
-        Val::Complex(ComplexVal::Float(z)) => Ok(Val::complex_float(-z.clone())),
-        Val::Unc(u) => Ok(Val::Unc(UncVal { val: -u.val.clone(), err: u.err.clone() })),
+        Val::Complex(c) => match c.as_ref() {
+            ComplexVal::Exact(re, im) => Ok(Val::complex_exact(-re.clone(), -im.clone())),
+            ComplexVal::Float(z) => Ok(Val::complex_float(-z.clone())),
+        },
+        Val::Unc(u) => Ok(Val::Unc(Box::new(UncVal { val: -u.val.clone(), err: u.err.clone() }))),
         Val::Qty(q) => {
             if q.tag == UnitTag::TempAbs && q.disp_offset.is_some() {
                 return Err(Diagnostic::dimension(
@@ -168,7 +177,7 @@ pub fn sub_vals(a: &Val, b: &Val, ctx: NumCtx, span: Span) -> EvalResult<Val> {
 
 /// Construct an exact `Quantity` measured in days (`day`).
 pub fn make_days_qty(days: i64) -> Val {
-    Val::Qty(Quantity {
+    Val::Qty(Box::new(Quantity {
         mag: Box::new(Val::Int(Integer::from(days) * Integer::from(86_400))),
         dim: DimVec::TIME,
         tag: UnitTag::None,
@@ -176,7 +185,7 @@ pub fn make_days_qty(days: i64) -> Val {
         disp_offset: None,
         disp_ascii: "day".to_string(),
         disp_pretty: "day".to_string(),
-    })
+    }))
 }
 
 fn date_add_qty(days: i64, q: &Quantity, is_add: bool, ctx: NumCtx, span: Span) -> EvalResult<Val> {
@@ -241,13 +250,13 @@ pub fn mul_vals(a: &Val, b: &Val, ctx: NumCtx, span: Span) -> EvalResult<Val> {
             let val = Float::with_val(ctx.prec, &fa * &fb);
             let t1 = Float::with_val(ctx.prec, &fb * &ua.err);
             let t2 = Float::with_val(ctx.prec, &fa * &ub.err);
-            Ok(Val::Unc(UncVal { val, err: t1.hypot(&t2) }))
+            Ok(Val::Unc(Box::new(UncVal { val, err: t1.hypot(&t2) })))
         }
         (Val::Unc(ua), other) | (other, Val::Unc(ua)) => {
             let bf = other.to_float(ctx.prec).ok_or_else(|| Diagnostic::type_err(span, "Expected real number"))?;
             let val = Float::with_val(ctx.prec, &ua.val) * &bf;
             let err = Float::with_val(ctx.prec, &ua.err) * bf.abs();
-            Ok(Val::Unc(UncVal { val, err }))
+            Ok(Val::Unc(Box::new(UncVal { val, err })))
         }
         (Val::Int(x), Val::Int(y)) => {
             if x.significant_bits().saturating_add(y.significant_bits()) > MAX_MPZ_BITS + 1 {
@@ -270,20 +279,27 @@ pub fn mul_vals(a: &Val, b: &Val, ctx: NumCtx, span: Span) -> EvalResult<Val> {
             v.check_bit_guard(span)?;
             Ok(v)
         }
-        (Val::Complex(ComplexVal::Exact(ar, ai)), Val::Complex(ComplexVal::Exact(br, bi))) => {
+        (Val::Complex(ca), Val::Complex(cb))
+            if matches!((ca.as_ref(), cb.as_ref()), (ComplexVal::Exact(_, _), ComplexVal::Exact(_, _))) =>
+        {
+            let (ComplexVal::Exact(ar, ai), ComplexVal::Exact(br, bi)) = (ca.as_ref(), cb.as_ref()) else {
+                unreachable!()
+            };
             let re = Rational::from(ar * br) - Rational::from(ai * bi);
             let im = Rational::from(ar * bi) + Rational::from(ai * br);
             let v = Val::complex_exact(re, im);
             v.check_bit_guard(span)?;
             Ok(v)
         }
-        (Val::Complex(ComplexVal::Exact(ar, ai)), b) if b.is_exact() => {
+        (Val::Complex(ca), b) if b.is_exact() && matches!(ca.as_ref(), ComplexVal::Exact(_, _)) => {
+            let ComplexVal::Exact(ar, ai) = ca.as_ref() else { unreachable!() };
             let br = b.to_rational().unwrap();
             let v = Val::complex_exact(Rational::from(ar * &br), Rational::from(ai * &br));
             v.check_bit_guard(span)?;
             Ok(v)
         }
-        (a, Val::Complex(ComplexVal::Exact(br, bi))) if a.is_exact() => {
+        (a, Val::Complex(cb)) if a.is_exact() && matches!(cb.as_ref(), ComplexVal::Exact(_, _)) => {
+            let ComplexVal::Exact(br, bi) = cb.as_ref() else { unreachable!() };
             let ar = a.to_rational().unwrap();
             let v = Val::complex_exact(Rational::from(&ar * br), Rational::from(&ar * bi));
             v.check_bit_guard(span)?;
@@ -361,7 +377,7 @@ pub fn div_vals(a: &Val, b: &Val, ctx: NumCtx, span: Span) -> EvalResult<Val> {
             let t1 = Float::with_val(ctx.prec, &ua.err / &fb);
             let fb2 = Float::with_val(ctx.prec, &fb * &fb);
             let t2 = Float::with_val(ctx.prec, &fa * &ub.err) / fb2;
-            Ok(Val::Unc(UncVal { val, err: t1.hypot(&t2) }))
+            Ok(Val::Unc(Box::new(UncVal { val, err: t1.hypot(&t2) })))
         }
         (Val::Unc(ua), other) => {
             let bf = other.to_float(ctx.prec).ok_or_else(|| Diagnostic::type_err(span, "Expected real number"))?;
@@ -370,7 +386,7 @@ pub fn div_vals(a: &Val, b: &Val, ctx: NumCtx, span: Span) -> EvalResult<Val> {
             }
             let val = Float::with_val(ctx.prec, &ua.val) / &bf;
             let err = Float::with_val(ctx.prec, &ua.err) / bf.abs();
-            Ok(Val::Unc(UncVal { val, err }))
+            Ok(Val::Unc(Box::new(UncVal { val, err })))
         }
         (other, Val::Unc(ub)) => {
             if ub.val.is_zero() {
@@ -380,7 +396,7 @@ pub fn div_vals(a: &Val, b: &Val, ctx: NumCtx, span: Span) -> EvalResult<Val> {
             let fb = Float::with_val(ctx.prec, &ub.val);
             let val = Float::with_val(ctx.prec, &af / &fb);
             let err = (af.abs() * &ub.err) / (Float::with_val(ctx.prec, &fb * &fb));
-            Ok(Val::Unc(UncVal { val, err }))
+            Ok(Val::Unc(Box::new(UncVal { val, err })))
         }
         (Val::Int(x), Val::Int(y)) => {
             if *y == 0 {
@@ -430,9 +446,13 @@ pub fn div_vals(a: &Val, b: &Val, ctx: NumCtx, span: Span) -> EvalResult<Val> {
                 Ok(Val::Float(Float::with_val(ctx.prec, x) / Float::with_val(ctx.prec, y)))
             }
         }
-        (Val::Complex(ComplexVal::Exact(ar, ai)), Val::Complex(ComplexVal::Exact(br, bi)))
-            if ctx.exact_mode =>
+        (Val::Complex(ca), Val::Complex(cb))
+            if ctx.exact_mode
+                && matches!((ca.as_ref(), cb.as_ref()), (ComplexVal::Exact(_, _), ComplexVal::Exact(_, _))) =>
         {
+            let (ComplexVal::Exact(ar, ai), ComplexVal::Exact(br, bi)) = (ca.as_ref(), cb.as_ref()) else {
+                unreachable!()
+            };
             let norm2 = Rational::from(br * br) + Rational::from(bi * bi);
             if norm2 == 0 {
                 return Err(Diagnostic::div_zero(span));
@@ -443,7 +463,10 @@ pub fn div_vals(a: &Val, b: &Val, ctx: NumCtx, span: Span) -> EvalResult<Val> {
             v.check_bit_guard(span)?;
             Ok(v)
         }
-        (Val::Complex(ComplexVal::Exact(ar, ai)), b) if b.is_exact() && ctx.exact_mode => {
+        (Val::Complex(ca), b)
+            if b.is_exact() && ctx.exact_mode && matches!(ca.as_ref(), ComplexVal::Exact(_, _)) =>
+        {
+            let ComplexVal::Exact(ar, ai) = ca.as_ref() else { unreachable!() };
             let br = b.to_rational().unwrap();
             if br == 0 {
                 return Err(Diagnostic::div_zero(span));
@@ -452,7 +475,10 @@ pub fn div_vals(a: &Val, b: &Val, ctx: NumCtx, span: Span) -> EvalResult<Val> {
             v.check_bit_guard(span)?;
             Ok(v)
         }
-        (a, Val::Complex(ComplexVal::Exact(br, bi))) if a.is_exact() && ctx.exact_mode => {
+        (a, Val::Complex(cb))
+            if a.is_exact() && ctx.exact_mode && matches!(cb.as_ref(), ComplexVal::Exact(_, _)) =>
+        {
+            let ComplexVal::Exact(br, bi) = cb.as_ref() else { unreachable!() };
             let ar = a.to_rational().unwrap();
             let norm2 = Rational::from(br * br) + Rational::from(bi * bi);
             if norm2 == 0 {
@@ -561,7 +587,7 @@ fn qty_add_sub(qa: &Quantity, qb: &Quantity, is_add: bool, ctx: NumCtx, span: Sp
         };
         let mut out = qa.clone();
         out.mag = Box::new(mag);
-        return Ok(Val::Qty(out));
+        return Ok(Val::Qty(Box::new(out)));
     }
 
     // Affine temperature safety
@@ -580,7 +606,7 @@ fn qty_add_sub(qa: &Quantity, qb: &Quantity, is_add: bool, ctx: NumCtx, span: Sp
                 "degR" => ("dR", "Δ°R", ScaleVal::Exact(Rational::from((5, 9)))),
                 _ => ("dK", "ΔK", ScaleVal::one()),
             };
-            return Ok(Val::Qty(Quantity {
+            return Ok(Val::Qty(Box::new(Quantity {
                 mag: Box::new(diff),
                 dim: DimVec::TEMP,
                 tag: UnitTag::TempDelta,
@@ -588,7 +614,7 @@ fn qty_add_sub(qa: &Quantity, qb: &Quantity, is_add: bool, ctx: NumCtx, span: Sp
                 disp_offset: None,
                 disp_ascii: disp_ascii.to_string(),
                 disp_pretty: disp_pretty.to_string(),
-            }));
+            })));
         }
         (UnitTag::TempDelta, UnitTag::TempAbs, false) => {
             return Err(Diagnostic::dimension(
@@ -600,7 +626,7 @@ fn qty_add_sub(qa: &Quantity, qb: &Quantity, is_add: bool, ctx: NumCtx, span: Sp
             let sum = add_vals(&qa.mag, &qb.mag, ctx, span)?;
             let mut out = qb.clone();
             out.mag = Box::new(sum);
-            return Ok(Val::Qty(out));
+            return Ok(Val::Qty(Box::new(out)));
         }
         _ => {}
     }
@@ -612,7 +638,7 @@ fn qty_add_sub(qa: &Quantity, qb: &Quantity, is_add: bool, ctx: NumCtx, span: Sp
     };
     let mut out = qa.clone();
     out.mag = Box::new(mag);
-    Ok(Val::Qty(out))
+    Ok(Val::Qty(Box::new(out)))
 }
 
 /// Reinterpret an inline `<num>m` literal (stored as meters with `UnitTag::InlineMeterOrMin`)
@@ -712,7 +738,7 @@ pub fn pow_vals(base: &Val, exp: &Val, ctx: NumCtx, span: Span) -> EvalResult<Va
         let val = x.clone().pow(&e);
         let deriv = e.clone() * x.pow(Float::with_val(ctx.prec, &e - 1));
         let err = deriv.abs() * &u.err;
-        return Ok(Val::Unc(UncVal { val, err }));
+        return Ok(Val::Unc(Box::new(UncVal { val, err })));
     }
 
     // Exact exponent 0
@@ -815,7 +841,7 @@ fn pow_exact_int(base: &Val, exp: i32, ctx: NumCtx, span: Span) -> EvalResult<Va
             };
             Ok(Val::rat_normalized(Rational::from((n, d))))
         }
-        Val::Complex(ComplexVal::Exact(_, _)) => {
+        Val::Complex(c) if matches!(c.as_ref(), ComplexVal::Exact(_, _)) => {
             let mut acc = Val::Int(Integer::from(1));
             let mut b = if exp < 0 {
                 div_vals(&Val::Int(Integer::from(1)), base, ctx, span)?
@@ -885,7 +911,7 @@ pub fn sqrt_val(v: &Val, ctx: NumCtx, span: Span) -> EvalResult<Val> {
         } else {
             Float::with_val(ctx.prec, &u.err) / (Float::with_val(ctx.prec, 2) * &val)
         };
-        return Ok(Val::Unc(UncVal { val, err }));
+        return Ok(Val::Unc(Box::new(UncVal { val, err })));
     }
     if v.is_exact() && v.is_real()
         && let Some(exact) = try_exact_rat_root(v, 2)
@@ -923,16 +949,18 @@ pub fn abs_val(v: &Val, ctx: NumCtx, span: Span) -> EvalResult<Val> {
         Val::Int(n) => Ok(Val::Int(n.clone().abs())),
         Val::Rat(r) => Ok(Val::Rat(r.clone().abs())),
         Val::Float(f) => Ok(Val::Float(f.clone().abs())),
-        Val::Unc(u) => Ok(Val::Unc(UncVal { val: u.val.clone().abs(), err: u.err.clone() })),
-        Val::Complex(ComplexVal::Exact(re, im)) => {
-            let norm2 = Rational::from(re * re) + Rational::from(im * im);
-            if let Some(root) = try_exact_pos_rat_root(&norm2, 2) {
-                Ok(Val::rat_normalized(root))
-            } else {
-                Ok(Val::Float(Float::with_val(ctx.prec, norm2).sqrt()))
+        Val::Unc(u) => Ok(Val::Unc(Box::new(UncVal { val: u.val.clone().abs(), err: u.err.clone() }))),
+        Val::Complex(c) => match c.as_ref() {
+            ComplexVal::Exact(re, im) => {
+                let norm2 = Rational::from(re * re) + Rational::from(im * im);
+                if let Some(root) = try_exact_pos_rat_root(&norm2, 2) {
+                    Ok(Val::rat_normalized(root))
+                } else {
+                    Ok(Val::Float(Float::with_val(ctx.prec, norm2).sqrt()))
+                }
             }
-        }
-        Val::Complex(ComplexVal::Float(z)) => Ok(Val::Float(z.clone().abs().real().clone())),
+            ComplexVal::Float(z) => Ok(Val::Float(z.clone().abs().real().clone())),
+        },
         Val::Qty(q) => {
             let mut out = q.clone();
             out.mag = Box::new(abs_val(&q.mag, ctx, span)?);
@@ -949,7 +977,7 @@ pub fn exp_val(v: &Val, ctx: NumCtx, span: Span) -> EvalResult<Val> {
     if let Val::Unc(u) = v {
         let val = Float::with_val(ctx.prec, &u.val).exp();
         let err = Float::with_val(ctx.prec, &val) * &u.err;
-        return Ok(Val::Unc(UncVal { val, err }));
+        return Ok(Val::Unc(Box::new(UncVal { val, err })));
     }
     if matches!(v, Val::Complex(_)) {
         let z = v.to_complex(ctx.prec).unwrap();
@@ -969,7 +997,7 @@ pub fn ln_val(v: &Val, ctx: NumCtx, span: Span) -> EvalResult<Val> {
         }
         let val = Float::with_val(ctx.prec, &u.val).ln();
         let err = Float::with_val(ctx.prec, &u.err) / Float::with_val(ctx.prec, &u.val).abs();
-        return Ok(Val::Unc(UncVal { val, err }));
+        return Ok(Val::Unc(Box::new(UncVal { val, err })));
     }
     if matches!(v, Val::Complex(_))
         || v.to_float(ctx.prec).is_some_and(|f| f.is_sign_negative() && !f.is_zero())
@@ -1040,7 +1068,7 @@ pub fn trig_val(op: &str, v: &Val, force_deg: bool, ctx: NumCtx, span: Span) -> 
             }
             _ => return Err(Diagnostic::domain(span, format!("Uncertainty not supported for '{op}'"))),
         };
-        return Ok(Val::Unc(UncVal { val, err: deriv.abs() * dx }));
+        return Ok(Val::Unc(Box::new(UncVal { val, err: deriv.abs() * dx })));
     }
 
     // Complex trig via `rug::Complex`

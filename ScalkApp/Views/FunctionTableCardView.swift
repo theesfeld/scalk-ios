@@ -3,6 +3,7 @@
 
 import Charts
 import Foundation
+import Observation
 import SwiftUI
 
 // MARK: - Parsed Parametric / Financial Table Model
@@ -736,6 +737,112 @@ public struct ScalkParsedFunctionTable: Sendable, Equatable {
     }
 }
 
+// MARK: - Cached Plot Series & Isolated Trace State
+
+private struct CachedTablePlotData: Sendable {
+    let financialStackedPoints: [ScalkParsedFunctionTable.StackedAreaPoint]
+    let plotSeries: [ScalkParsedFunctionTable.PlotSeries]
+    let isPlottable: Bool
+
+    let stackedXLo: Double
+    let stackedXHi: Double
+    let stackedYHi: Double
+
+    let genericXLo: Double
+    let genericXHi: Double
+    let genericYRawLo: Double
+    let genericYRawHi: Double
+    let genericYLo: Double
+    let genericYHi: Double
+
+    static func build(from table: ScalkParsedFunctionTable) -> CachedTablePlotData {
+        let stacked: [ScalkParsedFunctionTable.StackedAreaPoint] =
+            table.kind != .generic ? table.financialStackedPoints : []
+        let series: [ScalkParsedFunctionTable.PlotSeries] =
+            stacked.isEmpty ? table.plotSeries : []
+        let plottable = !stacked.isEmpty || !series.isEmpty
+
+        let stackedXLo: Double
+        let stackedXHi: Double
+        let stackedYHi: Double
+        if !stacked.isEmpty {
+            let xLo = stacked.map(\.x).min() ?? 0
+            let xHi = max(xLo + 1e-6, stacked.map(\.x).max() ?? 1)
+            let yMax = max(
+                stacked.map(\.topEnd).max() ?? 1,
+                stacked.compactMap(\.overlayLine).max() ?? 1
+            )
+            stackedXLo = xLo
+            stackedXHi = xHi
+            stackedYHi = yMax <= 0 ? 1.0 : yMax * 1.12
+        } else {
+            stackedXLo = 0
+            stackedXHi = 1
+            stackedYHi = 1
+        }
+
+        let genericXLo: Double
+        let genericXHi: Double
+        let genericYRawLo: Double
+        let genericYRawHi: Double
+        let genericYLo: Double
+        let genericYHi: Double
+        if !series.isEmpty {
+            var xMin = Double.greatestFiniteMagnitude
+            var xMax = -Double.greatestFiniteMagnitude
+            var yMin = Double.greatestFiniteMagnitude
+            var yMax = -Double.greatestFiniteMagnitude
+            for s in series {
+                for pt in s.points {
+                    if pt.x < xMin { xMin = pt.x }
+                    if pt.x > xMax { xMax = pt.x }
+                    if pt.y < yMin { yMin = pt.y }
+                    if pt.y > yMax { yMax = pt.y }
+                }
+            }
+            genericXLo = xMin.isFinite ? xMin : 0
+            genericXHi = max(genericXLo + 1e-6, xMax.isFinite ? xMax : 1)
+            genericYRawLo = yMin.isFinite ? yMin : 0
+            genericYRawHi = yMax.isFinite ? yMax : 1
+            let yPad = abs(genericYRawHi - genericYRawLo) < 1e-9
+                ? max(1.0, abs(genericYRawLo) * 0.2)
+                : (genericYRawHi - genericYRawLo) * 0.14
+            genericYLo = genericYRawLo - yPad
+            genericYHi = genericYRawHi + yPad
+        } else {
+            genericXLo = 0
+            genericXHi = 1
+            genericYRawLo = 0
+            genericYRawHi = 1
+            genericYLo = 0
+            genericYHi = 1
+        }
+
+        return CachedTablePlotData(
+            financialStackedPoints: stacked,
+            plotSeries: series,
+            isPlottable: plottable,
+            stackedXLo: stackedXLo,
+            stackedXHi: stackedXHi,
+            stackedYHi: stackedYHi,
+            genericXLo: genericXLo,
+            genericXHi: genericXHi,
+            genericYRawLo: genericYRawLo,
+            genericYRawHi: genericYRawHi,
+            genericYLo: genericYLo,
+            genericYHi: genericYHi
+        )
+    }
+}
+
+/// Isolated `@Observable` trace state so 120Hz scrubbing only invalidates the tiny readout header
+/// and `.chartOverlay` trace line — never `FunctionTableCardView`, `tableGridBody`, or the Chart marks.
+@Observable
+@MainActor
+private final class TablePlotTraceState {
+    var tracedIndex: Int?
+}
+
 // MARK: - Parametric & Financial Schedule Table Card View
 
 /// Scrollable monospaced table card rendered inside `TapeRowCardView` for `table(...)`,
@@ -755,7 +862,7 @@ public struct FunctionTableCardView: View {
     @ScaledMetric(relativeTo: .body) private var maxTableHeight: CGFloat = 240
 
     @State private var showPlot = false
-    @State private var tracedX: Double?
+    @State private var cachedPlotData: CachedTablePlotData
 
     public init(
         table: ScalkParsedFunctionTable,
@@ -771,6 +878,7 @@ public struct FunctionTableCardView: View {
         self.thousandsSeparator = thousandsSeparator
         self.haptics = haptics
         self.onCopyValue = onCopyValue
+        self._cachedPlotData = State(initialValue: CachedTablePlotData.build(from: table))
     }
 
     private var isHighContrastActive: Bool {
@@ -808,9 +916,16 @@ public struct FunctionTableCardView: View {
                 headlineSummaryPillsRow
             }
 
-            if showPlot && table.isPlottable {
-                tablePlotView
-                    .transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .top)))
+            if showPlot && cachedPlotData.isPlottable {
+                FunctionTablePlotView(
+                    table: table,
+                    plotData: cachedPlotData,
+                    palette: palette,
+                    fontChoice: fontChoice,
+                    isHighContrastActive: isHighContrastActive,
+                    seriesPalette: seriesPalette
+                )
+                .transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .top)))
             }
 
             tableGridBody
@@ -827,6 +942,9 @@ public struct FunctionTableCardView: View {
                     lineWidth: isHighContrastActive ? 1.6 : 1
                 )
         )
+        .onChange(of: table) { _, newTable in
+            cachedPlotData = CachedTablePlotData.build(from: newTable)
+        }
     }
 
     // MARK: - Header Bar
@@ -846,12 +964,11 @@ public struct FunctionTableCardView: View {
 
             Spacer(minLength: 4)
 
-            if table.isPlottable {
+            if cachedPlotData.isPlottable {
                 Button {
                     haptics.utilityTap()
                     withAnimation(reduceMotion ? nil : .spring(duration: 0.24)) {
                         showPlot.toggle()
-                        if !showPlot { tracedX = nil }
                     }
                 } label: {
                     HStack(spacing: 4) {
@@ -1063,27 +1180,41 @@ public struct FunctionTableCardView: View {
         }
     }
 
-    // MARK: - 1-Tap Inline Plot (Stacked AreaMark for amort/invest · LineMark for generic tables)
+    fileprivate static func compactNumber(_ value: Double) -> String {
+        if abs(value) < 1e-12 { return "0" }
+        if abs(value.rounded() - value) < 1e-6 && abs(value) < 1e5 {
+            return String(format: "%.0f", value)
+        }
+        return String(format: "%.4g", value)
+    }
+}
 
-    @ViewBuilder
-    private var tablePlotView: some View {
-        let stacked = table.financialStackedPoints
-        if !stacked.isEmpty && table.kind != .generic {
-            financialStackedPlotView(points: stacked)
-        } else {
-            genericLinePlotView
+// MARK: - Isolated Table Plot Child View (Snapped Index + Overlay Trace Line)
+
+private struct FunctionTablePlotView: View {
+    let table: ScalkParsedFunctionTable
+    let plotData: CachedTablePlotData
+    let palette: ScalkPalette
+    let fontChoice: ScalkFontChoice
+    let isHighContrastActive: Bool
+    let seriesPalette: [Color]
+
+    @State private var traceState = TablePlotTraceState()
+
+    var body: some View {
+        Group {
+            if !plotData.financialStackedPoints.isEmpty && table.kind != .generic {
+                financialStackedPlotView(points: plotData.financialStackedPoints)
+            } else {
+                genericLinePlotView(seriesList: plotData.plotSeries)
+            }
+        }
+        .onChange(of: table) { _, _ in
+            traceState.tracedIndex = nil
         }
     }
 
     private func financialStackedPlotView(points: [ScalkParsedFunctionTable.StackedAreaPoint]) -> some View {
-        let xLo = points.map(\.x).min() ?? 0
-        let xHi = max(xLo + 1e-6, points.map(\.x).max() ?? 1)
-        let yMax = max(
-            points.map(\.topEnd).max() ?? 1,
-            points.compactMap(\.overlayLine).max() ?? 1
-        )
-        let yHi = yMax <= 0 ? 1.0 : yMax * 1.12
-
         let isAmort = table.kind == .amortization
         let baseName = isAmort ? "Principal Paid" : "Contributed"
         let topName = isAmort ? "Interest Paid" : "Growth"
@@ -1094,47 +1225,27 @@ public struct FunctionTableCardView: View {
         let accessibilitySummary: String = {
             if let last = points.last {
                 if isAmort {
-                    return "Stacked loan payoff area chart across \(points.count) periods. Cumulative principal \(Self.compactNumber(last.baseEnd)), cumulative interest \(Self.compactNumber(max(0, last.topEnd - last.baseEnd)))."
+                    return "Stacked loan payoff area chart across \(points.count) periods. Cumulative principal \(FunctionTableCardView.compactNumber(last.baseEnd)), cumulative interest \(FunctionTableCardView.compactNumber(max(0, last.topEnd - last.baseEnd)))."
                 } else {
-                    return "Stacked investment growth area chart across \(points.count) periods. Contributed \(Self.compactNumber(last.baseEnd)), final balance \(Self.compactNumber(last.topEnd))."
+                    return "Stacked investment growth area chart across \(points.count) periods. Contributed \(FunctionTableCardView.compactNumber(last.baseEnd)), final balance \(FunctionTableCardView.compactNumber(last.topEnd))."
                 }
             }
             return "Stacked financial schedule area chart"
         }()
 
         return VStack(alignment: .leading, spacing: 6) {
-            // Compact legend + live traced readout
-            if let tx = tracedX,
-               let nearest = points.min(by: { abs($0.x - tx) < abs($1.x - tx) }) {
-                HStack(spacing: 8) {
-                    Text("\(xUnitLabel) \(Self.compactNumber(nearest.x))")
-                        .scalkMonoFont(fontChoice, size: 10.5, weight: .bold, relativeTo: .caption2)
-                        .foregroundStyle(palette.fgPrimary)
-                    Text("\(baseName): \(Self.compactNumber(nearest.baseEnd))")
-                        .scalkMonoFont(fontChoice, size: 10.5, weight: .semibold, relativeTo: .caption2)
-                        .foregroundStyle(baseColor)
-                    Text("\(topName): \(Self.compactNumber(max(0, nearest.topEnd - nearest.baseEnd)))")
-                        .scalkMonoFont(fontChoice, size: 10.5, weight: .semibold, relativeTo: .caption2)
-                        .foregroundStyle(topColor)
-                    if isAmort, let bal = nearest.overlayLine {
-                        Text("Bal: \(Self.compactNumber(bal))")
-                            .scalkMonoFont(fontChoice, size: 10.5, weight: .semibold, relativeTo: .caption2)
-                            .foregroundStyle(palette.accent)
-                    }
-                    Spacer(minLength: 0)
-                }
-                .lineLimit(1)
-                .minimumScaleFactor(0.75)
-            } else {
-                HStack(spacing: 10) {
-                    legendDot(color: baseColor, title: baseName)
-                    legendDot(color: topColor, title: topName)
-                    if isAmort {
-                        legendDot(color: palette.accent, title: "Balance")
-                    }
-                    Spacer(minLength: 0)
-                }
-            }
+            FinancialPlotHeaderView(
+                points: points,
+                isAmort: isAmort,
+                xUnitLabel: xUnitLabel,
+                baseName: baseName,
+                topName: topName,
+                baseColor: baseColor,
+                topColor: topColor,
+                palette: palette,
+                fontChoice: fontChoice,
+                traceState: traceState
+            )
 
             Chart {
                 // Layer 1 (Bottom stacked area): Principal Paid (amort) or Contributed (invest)
@@ -1196,22 +1307,16 @@ public struct FunctionTableCardView: View {
                         }
                     }
                 }
-
-                if let tx = tracedX {
-                    RuleMark(x: .value("Trace", tx))
-                        .foregroundStyle(palette.fgMuted.opacity(0.75))
-                        .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
-                }
             }
-            .chartXScale(domain: xLo...xHi)
-            .chartYScale(domain: 0...yHi)
+            .chartXScale(domain: plotData.stackedXLo...plotData.stackedXHi)
+            .chartYScale(domain: 0...plotData.stackedYHi)
             .chartXAxis {
                 AxisMarks(values: .automatic(desiredCount: 4)) { value in
                     AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
                         .foregroundStyle(palette.borderSubtle.opacity(0.6))
                     AxisValueLabel {
                         if let d = value.as(Double.self) {
-                            Text(Self.compactNumber(d))
+                            Text(FunctionTableCardView.compactNumber(d))
                                 .scalkMonoFont(fontChoice, size: 9.5, weight: .regular, relativeTo: .caption2)
                                 .foregroundStyle(palette.fgMuted)
                         }
@@ -1224,7 +1329,7 @@ public struct FunctionTableCardView: View {
                         .foregroundStyle(palette.borderSubtle.opacity(0.6))
                     AxisValueLabel {
                         if let d = value.as(Double.self) {
-                            Text(Self.compactNumber(d))
+                            Text(FunctionTableCardView.compactNumber(d))
                                 .scalkMonoFont(fontChoice, size: 9.5, weight: .regular, relativeTo: .caption2)
                                 .foregroundStyle(palette.fgMuted)
                         }
@@ -1233,22 +1338,36 @@ public struct FunctionTableCardView: View {
             }
             .chartOverlay { proxy in
                 GeometryReader { geo in
-                    Rectangle()
-                        .fill(Color.clear)
-                        .contentShape(Rectangle())
-                        .highPriorityGesture(
-                            DragGesture(minimumDistance: 0)
-                                .onChanged { value in
-                                    guard let plotFrame = proxy.plotFrame else { return }
-                                    let frame = geo[plotFrame]
-                                    let localX = min(max(0, value.location.x - frame.origin.x), frame.width)
-                                    if let val: Double = proxy.value(atX: localX) {
-                                        if tracedX != val {
-                                            tracedX = val
+                    ZStack {
+                        Rectangle()
+                            .fill(Color.clear)
+                            .contentShape(Rectangle())
+                            .highPriorityGesture(
+                                DragGesture(minimumDistance: 0)
+                                    .onChanged { value in
+                                        guard !points.isEmpty, let plotFrame = proxy.plotFrame else { return }
+                                        let frame = geo[plotFrame]
+                                        let localX = min(max(0, value.location.x - frame.origin.x), frame.width)
+                                        if let val: Double = proxy.value(atX: localX),
+                                           let nearestIdx = Self.nearestStackedIndex(in: points, to: val),
+                                           traceState.tracedIndex != nearestIdx {
+                                            traceState.tracedIndex = nearestIdx
                                         }
                                     }
+                            )
+
+                        if let plotFrame = proxy.plotFrame {
+                            TablePlotTraceLineOverlayView(
+                                proxy: proxy,
+                                plotRect: geo[plotFrame],
+                                traceState: traceState,
+                                lineColor: palette.fgMuted.opacity(0.75),
+                                xValueForIndex: { idx in
+                                    points.indices.contains(idx) ? points[idx].x : nil
                                 }
-                        )
+                            )
+                        }
+                    }
                 }
             }
             .frame(height: 156)
@@ -1269,53 +1388,23 @@ public struct FunctionTableCardView: View {
         }
     }
 
-    private func legendDot(color: Color, title: String) -> some View {
-        HStack(spacing: 4) {
-            Circle()
-                .fill(color)
-                .frame(width: 7, height: 7)
-            Text(title)
-                .scalkMonoFont(fontChoice, size: 10, weight: .semibold, relativeTo: .caption2)
-                .foregroundStyle(palette.fgMuted)
-                .lineLimit(1)
-        }
-    }
-
-    private var genericLinePlotView: some View {
-        let seriesList = table.plotSeries
-        let allXs = seriesList.flatMap { $0.points.map(\.x) }
-        let allYs = seriesList.flatMap { $0.points.map(\.y) }
-        let xLo = allXs.min() ?? 0
-        let xHi = max(xLo + 1e-6, allXs.max() ?? 1)
-        let yRawLo = allYs.min() ?? 0
-        let yRawHi = allYs.max() ?? 1
-        let yPad = abs(yRawHi - yRawLo) < 1e-9 ? max(1.0, abs(yRawLo) * 0.2) : (yRawHi - yRawLo) * 0.14
-        let yLo = yRawLo - yPad
-        let yHi = yRawHi + yPad
-
+    private func genericLinePlotView(seriesList: [ScalkParsedFunctionTable.PlotSeries]) -> some View {
         let seriesNames = seriesList.map(\.name).joined(separator: ", ")
-        let accessibilitySummary = "Line chart of \(seriesNames) over \(table.rowCount) rows, \(table.headers.first ?? "x") from \(Self.compactNumber(xLo)) to \(Self.compactNumber(xHi)), values from \(Self.compactNumber(yRawLo)) to \(Self.compactNumber(yRawHi))."
+        let accessibilitySummary = "Line chart of \(seriesNames) over \(table.rowCount) rows, \(table.headers.first ?? "x") from \(FunctionTableCardView.compactNumber(plotData.genericXLo)) to \(FunctionTableCardView.compactNumber(plotData.genericXHi)), values from \(FunctionTableCardView.compactNumber(plotData.genericYRawLo)) to \(FunctionTableCardView.compactNumber(plotData.genericYRawHi))."
+        let firstSeriesPoints = seriesList.first?.points ?? []
 
         return VStack(alignment: .leading, spacing: 4) {
-            if let tx = tracedX, let firstSeries = seriesList.first,
-               let nearest = firstSeries.points.min(by: { abs($0.x - tx) < abs($1.x - tx) }) {
-                HStack(spacing: 8) {
-                    Text("\(table.headers.first ?? "x") = \(Self.compactNumber(nearest.x))")
-                        .scalkMonoFont(fontChoice, size: 10.5, weight: .semibold, relativeTo: .caption2)
-                        .foregroundStyle(palette.accent)
-                    ForEach(Array(seriesList.prefix(3).enumerated()), id: \.element.id) { idx, series in
-                        if let match = series.points.min(by: { abs($0.x - nearest.x) < abs($1.x - nearest.x) }) {
-                            Text("\(series.name) = \(Self.compactNumber(match.y))")
-                                .scalkMonoFont(fontChoice, size: 10.5, weight: .bold, relativeTo: .caption2)
-                                .foregroundStyle(seriesPalette[idx % seriesPalette.count])
-                        }
-                    }
-                    Spacer(minLength: 0)
-                }
-            }
+            GenericPlotHeaderView(
+                seriesList: seriesList,
+                xHeader: table.headers.first ?? "x",
+                palette: palette,
+                fontChoice: fontChoice,
+                seriesPalette: seriesPalette,
+                traceState: traceState
+            )
 
             Chart {
-                if yLo <= 0 && yHi >= 0 {
+                if plotData.genericYLo <= 0 && plotData.genericYHi >= 0 {
                     RuleMark(y: .value("Zero", 0.0))
                         .foregroundStyle(palette.borderControl.opacity(0.55))
                         .lineStyle(StrokeStyle(lineWidth: 1))
@@ -1342,22 +1431,16 @@ public struct FunctionTableCardView: View {
                         }
                     }
                 }
-
-                if let tx = tracedX {
-                    RuleMark(x: .value("Trace", tx))
-                        .foregroundStyle(palette.fgMuted.opacity(0.65))
-                        .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
-                }
             }
-            .chartXScale(domain: xLo...xHi)
-            .chartYScale(domain: yLo...yHi)
+            .chartXScale(domain: plotData.genericXLo...plotData.genericXHi)
+            .chartYScale(domain: plotData.genericYLo...plotData.genericYHi)
             .chartXAxis {
                 AxisMarks(values: .automatic(desiredCount: 4)) { value in
                     AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
                         .foregroundStyle(palette.borderSubtle.opacity(0.6))
                     AxisValueLabel {
                         if let d = value.as(Double.self) {
-                            Text(Self.compactNumber(d))
+                            Text(FunctionTableCardView.compactNumber(d))
                                 .scalkMonoFont(fontChoice, size: 9.5, weight: .regular, relativeTo: .caption2)
                                 .foregroundStyle(palette.fgMuted)
                         }
@@ -1370,7 +1453,7 @@ public struct FunctionTableCardView: View {
                         .foregroundStyle(palette.borderSubtle.opacity(0.6))
                     AxisValueLabel {
                         if let d = value.as(Double.self) {
-                            Text(Self.compactNumber(d))
+                            Text(FunctionTableCardView.compactNumber(d))
                                 .scalkMonoFont(fontChoice, size: 9.5, weight: .regular, relativeTo: .caption2)
                                 .foregroundStyle(palette.fgMuted)
                         }
@@ -1379,22 +1462,36 @@ public struct FunctionTableCardView: View {
             }
             .chartOverlay { proxy in
                 GeometryReader { geo in
-                    Rectangle()
-                        .fill(Color.clear)
-                        .contentShape(Rectangle())
-                        .highPriorityGesture(
-                            DragGesture(minimumDistance: 0)
-                                .onChanged { value in
-                                    guard let plotFrame = proxy.plotFrame else { return }
-                                    let frame = geo[plotFrame]
-                                    let localX = min(max(0, value.location.x - frame.origin.x), frame.width)
-                                    if let val: Double = proxy.value(atX: localX) {
-                                        if tracedX != val {
-                                            tracedX = val
+                    ZStack {
+                        Rectangle()
+                            .fill(Color.clear)
+                            .contentShape(Rectangle())
+                            .highPriorityGesture(
+                                DragGesture(minimumDistance: 0)
+                                    .onChanged { value in
+                                        guard !firstSeriesPoints.isEmpty, let plotFrame = proxy.plotFrame else { return }
+                                        let frame = geo[plotFrame]
+                                        let localX = min(max(0, value.location.x - frame.origin.x), frame.width)
+                                        if let val: Double = proxy.value(atX: localX),
+                                           let nearestIdx = Self.nearestPlotPointIndex(in: firstSeriesPoints, to: val),
+                                           traceState.tracedIndex != nearestIdx {
+                                            traceState.tracedIndex = nearestIdx
                                         }
                                     }
+                            )
+
+                        if let plotFrame = proxy.plotFrame {
+                            TablePlotTraceLineOverlayView(
+                                proxy: proxy,
+                                plotRect: geo[plotFrame],
+                                traceState: traceState,
+                                lineColor: palette.fgMuted.opacity(0.65),
+                                xValueForIndex: { idx in
+                                    firstSeriesPoints.indices.contains(idx) ? firstSeriesPoints[idx].x : nil
                                 }
-                        )
+                            )
+                        }
+                    }
                 }
             }
             .frame(height: 144)
@@ -1415,11 +1512,155 @@ public struct FunctionTableCardView: View {
         }
     }
 
-    private static func compactNumber(_ value: Double) -> String {
-        if abs(value) < 1e-12 { return "0" }
-        if abs(value.rounded() - value) < 1e-6 && abs(value) < 1e5 {
-            return String(format: "%.0f", value)
+    private static func nearestStackedIndex(
+        in points: [ScalkParsedFunctionTable.StackedAreaPoint],
+        to targetX: Double
+    ) -> Int? {
+        guard !points.isEmpty else { return nil }
+        var bestIdx = 0
+        var bestDist = abs(points[0].x - targetX)
+        for i in 1..<points.count {
+            let d = abs(points[i].x - targetX)
+            if d < bestDist {
+                bestDist = d
+                bestIdx = i
+            }
         }
-        return String(format: "%.4g", value)
+        return bestIdx
+    }
+
+    private static func nearestPlotPointIndex(
+        in points: [ScalkParsedFunctionTable.PlotPoint],
+        to targetX: Double
+    ) -> Int? {
+        guard !points.isEmpty else { return nil }
+        var bestIdx = 0
+        var bestDist = abs(points[0].x - targetX)
+        for i in 1..<points.count {
+            let d = abs(points[i].x - targetX)
+            if d < bestDist {
+                bestDist = d
+                bestIdx = i
+            }
+        }
+        return bestIdx
+    }
+}
+
+private struct FinancialPlotHeaderView: View {
+    let points: [ScalkParsedFunctionTable.StackedAreaPoint]
+    let isAmort: Bool
+    let xUnitLabel: String
+    let baseName: String
+    let topName: String
+    let baseColor: Color
+    let topColor: Color
+    let palette: ScalkPalette
+    let fontChoice: ScalkFontChoice
+    let traceState: TablePlotTraceState
+
+    var body: some View {
+        if let idx = traceState.tracedIndex, points.indices.contains(idx) {
+            let nearest = points[idx]
+            HStack(spacing: 8) {
+                Text("\(xUnitLabel) \(FunctionTableCardView.compactNumber(nearest.x))")
+                    .scalkMonoFont(fontChoice, size: 10.5, weight: .bold, relativeTo: .caption2)
+                    .foregroundStyle(palette.fgPrimary)
+                Text("\(baseName): \(FunctionTableCardView.compactNumber(nearest.baseEnd))")
+                    .scalkMonoFont(fontChoice, size: 10.5, weight: .semibold, relativeTo: .caption2)
+                    .foregroundStyle(baseColor)
+                Text("\(topName): \(FunctionTableCardView.compactNumber(max(0, nearest.topEnd - nearest.baseEnd)))")
+                    .scalkMonoFont(fontChoice, size: 10.5, weight: .semibold, relativeTo: .caption2)
+                    .foregroundStyle(topColor)
+                if isAmort, let bal = nearest.overlayLine {
+                    Text("Bal: \(FunctionTableCardView.compactNumber(bal))")
+                        .scalkMonoFont(fontChoice, size: 10.5, weight: .semibold, relativeTo: .caption2)
+                        .foregroundStyle(palette.accent)
+                }
+                Spacer(minLength: 0)
+            }
+            .lineLimit(1)
+            .minimumScaleFactor(0.75)
+        } else {
+            HStack(spacing: 10) {
+                legendDot(color: baseColor, title: baseName)
+                legendDot(color: topColor, title: topName)
+                if isAmort {
+                    legendDot(color: palette.accent, title: "Balance")
+                }
+                Spacer(minLength: 0)
+            }
+        }
+    }
+
+    private func legendDot(color: Color, title: String) -> some View {
+        HStack(spacing: 4) {
+            Circle()
+                .fill(color)
+                .frame(width: 7, height: 7)
+            Text(title)
+                .scalkMonoFont(fontChoice, size: 10, weight: .semibold, relativeTo: .caption2)
+                .foregroundStyle(palette.fgMuted)
+                .lineLimit(1)
+        }
+    }
+}
+
+private struct GenericPlotHeaderView: View {
+    let seriesList: [ScalkParsedFunctionTable.PlotSeries]
+    let xHeader: String
+    let palette: ScalkPalette
+    let fontChoice: ScalkFontChoice
+    let seriesPalette: [Color]
+    let traceState: TablePlotTraceState
+
+    var body: some View {
+        if let idx = traceState.tracedIndex,
+           let firstSeries = seriesList.first,
+           firstSeries.points.indices.contains(idx) {
+            let nearest = firstSeries.points[idx]
+            HStack(spacing: 8) {
+                Text("\(xHeader) = \(FunctionTableCardView.compactNumber(nearest.x))")
+                    .scalkMonoFont(fontChoice, size: 10.5, weight: .semibold, relativeTo: .caption2)
+                    .foregroundStyle(palette.accent)
+                ForEach(Array(seriesList.prefix(3).enumerated()), id: \.element.id) { sIdx, series in
+                    if series.points.indices.contains(idx) && abs(series.points[idx].x - nearest.x) < 1e-9 {
+                        Text("\(series.name) = \(FunctionTableCardView.compactNumber(series.points[idx].y))")
+                            .scalkMonoFont(fontChoice, size: 10.5, weight: .bold, relativeTo: .caption2)
+                            .foregroundStyle(seriesPalette[sIdx % seriesPalette.count])
+                    } else if let match = series.points.min(by: { abs($0.x - nearest.x) < abs($1.x - nearest.x) }) {
+                        Text("\(series.name) = \(FunctionTableCardView.compactNumber(match.y))")
+                            .scalkMonoFont(fontChoice, size: 10.5, weight: .bold, relativeTo: .caption2)
+                            .foregroundStyle(seriesPalette[sIdx % seriesPalette.count])
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+        }
+    }
+}
+
+private struct TablePlotTraceLineOverlayView: View {
+    let proxy: ChartProxy
+    let plotRect: CGRect
+    let traceState: TablePlotTraceState
+    let lineColor: Color
+    let xValueForIndex: (Int) -> Double?
+
+    var body: some View {
+        if let idx = traceState.tracedIndex,
+           let snappedX = xValueForIndex(idx),
+           let xPos = proxy.position(forX: snappedX),
+           xPos.isFinite {
+            Path { path in
+                path.move(to: CGPoint(x: xPos, y: 0))
+                path.addLine(to: CGPoint(x: xPos, y: plotRect.height))
+            }
+            .stroke(lineColor, style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
+            .frame(width: plotRect.width, height: plotRect.height)
+            .clipped()
+            .position(x: plotRect.midX, y: plotRect.midY)
+            .allowsHitTesting(false)
+        }
     }
 }

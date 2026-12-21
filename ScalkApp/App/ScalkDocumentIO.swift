@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2026 TJ Theesfeld <william@theesfeld.net> — scalk for iOS & iPadOS
 
+import CoreTransferable
 import Foundation
 import SwiftUI
 import UniformTypeIdentifiers
@@ -165,36 +166,46 @@ public enum ScalkExportFormat: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-public struct ScalkExportDocument: FileDocument, Sendable {
-    public static let readableContentTypes: [UTType] = [
+public struct ScalkExportDocument: Transferable, Sendable {
+    public static let exportableContentTypes: [UTType] = [
         .scalkNotebook,
-        .plainText,
         .scalkMarkdown,
         .json,
-        .commaSeparatedText
+        .commaSeparatedText,
+        .plainText
     ]
 
     public var content: String
     public var format: ScalkExportFormat
+
+    public var text: String { content }
 
     public init(content: String, format: ScalkExportFormat = .scalk) {
         self.content = content
         self.format = format
     }
 
-    public init(configuration: ReadConfiguration) throws {
-        guard let data = configuration.file.regularFileContents,
-              let text = String(data: data, encoding: .utf8)
-        else {
-            throw CocoaError(.fileReadCorruptFile)
-        }
+    public init(text: String, format: ScalkExportFormat = .scalk) {
         self.content = text
-        self.format = .scalk
+        self.format = format
     }
 
-    public func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
-        let data = Data(content.utf8)
-        return FileWrapper(regularFileWithContents: data)
+    public static var transferRepresentation: some TransferRepresentation {
+        DataRepresentation(exportedContentType: .scalkNotebook) { doc in
+            Data(doc.content.utf8)
+        }
+        DataRepresentation(exportedContentType: .scalkMarkdown) { doc in
+            Data(doc.content.utf8)
+        }
+        DataRepresentation(exportedContentType: .json) { doc in
+            Data(doc.content.utf8)
+        }
+        DataRepresentation(exportedContentType: .commaSeparatedText) { doc in
+            Data(doc.content.utf8)
+        }
+        DataRepresentation(exportedContentType: .plainText) { doc in
+            Data(doc.content.utf8)
+        }
     }
 }
 
@@ -284,7 +295,9 @@ public final class ScalkDocumentIO: @unchecked Sendable {
     private var managedFileNames = Set<String>()
     private var fileNamesByID: [UUID: String] = [:]
     private var savedSnapshots: [UUID: SavedNotebookSnapshot] = [:]
-    private var lastSavedIndexData: Data?
+    private var lastSavedRecords: [NotebookIndexRecord]?
+    private var hasWrittenIndex = false
+    private var isSaveInFlight = false
     private var pendingWorkItem: DispatchWorkItem?
     private var pendingNotebooks: [ScalkNotebook]?
     private var cachedBookmarkData: Data?
@@ -342,9 +355,11 @@ public final class ScalkDocumentIO: @unchecked Sendable {
         var nextFileNamesByID: [UUID: String] = [:]
         var nextSnapshots: [UUID: SavedNotebookSnapshot] = [:]
 
+        var decodedRecords: [NotebookIndexRecord]?
         let indexData = try? Data(contentsOf: indexFileURL)
         if let indexData,
            let records = try? decoder.decode([NotebookIndexRecord].self, from: indexData) {
+            decodedRecords = records
             for rec in records {
                 let fileURL = rootDirectoryURL.appendingPathComponent(rec.fileName)
                 let text = (try? String(contentsOf: fileURL, encoding: .utf8)) ?? ""
@@ -402,7 +417,8 @@ public final class ScalkDocumentIO: @unchecked Sendable {
         managedFileNames = nextManaged
         fileNamesByID = nextFileNamesByID
         savedSnapshots = nextSnapshots
-        lastSavedIndexData = indexData
+        lastSavedRecords = decodedRecords
+        hasWrittenIndex = (decodedRecords != nil)
         lock.unlock()
 
         return loaded.sorted { lhs, rhs in
@@ -423,9 +439,17 @@ public final class ScalkDocumentIO: @unchecked Sendable {
             snapshot = self.pendingNotebooks
             self.pendingNotebooks = nil
             self.pendingWorkItem = nil
+            if snapshot != nil {
+                self.isSaveInFlight = true
+            }
             self.lock.unlock()
             if let snapshot {
-                self.performSave(snapshot)
+                defer {
+                    self.lock.lock()
+                    self.isSaveInFlight = false
+                    self.lock.unlock()
+                }
+                self.performSaveOnQueue(snapshot)
             }
         }
 
@@ -438,22 +462,28 @@ public final class ScalkDocumentIO: @unchecked Sendable {
         saveQueue.asyncAfter(deadline: .now() + .milliseconds(clampedMs), execute: workItem)
     }
 
-    /// Immediately flushes any pending debounced save synchronously to disk.
+    /// Immediately flushes any pending or in-flight debounced save synchronously to disk.
+    /// O(1) no-op when no debounced save is pending or in flight.
     public func flushPendingSaves() {
         let snapshot: [ScalkNotebook]?
+        let shouldSyncQueue: Bool
         lock.lock()
         pendingWorkItem?.cancel()
         pendingWorkItem = nil
         snapshot = pendingNotebooks
         pendingNotebooks = nil
+        shouldSyncQueue = (snapshot != nil) || isSaveInFlight
         lock.unlock()
 
-        if let snapshot {
-            performSave(snapshot)
+        guard shouldSyncQueue else { return }
+        saveQueue.sync {
+            if let snapshot {
+                self.performSaveOnQueue(snapshot)
+            }
         }
     }
 
-    /// Persists notebooks synchronously, writing only dirty files and never deleting unknown external `.scalk` files.
+    /// Persists notebooks synchronously on `saveQueue`, writing only dirty files and never deleting unknown external `.scalk` files.
     public func saveNotebooks(_ notebooks: [ScalkNotebook]) {
         lock.lock()
         pendingWorkItem?.cancel()
@@ -461,10 +491,12 @@ public final class ScalkDocumentIO: @unchecked Sendable {
         pendingNotebooks = nil
         lock.unlock()
 
-        performSave(notebooks)
+        saveQueue.sync {
+            self.performSaveOnQueue(notebooks)
+        }
     }
 
-    private func performSave(_ notebooks: [ScalkNotebook]) {
+    private func performSaveOnQueue(_ notebooks: [ScalkNotebook]) {
         ensureDirectoryExists()
         let fm = FileManager.default
 
@@ -472,7 +504,8 @@ public final class ScalkDocumentIO: @unchecked Sendable {
         var previousManaged = managedFileNames
         let previousFileNamesByID = fileNamesByID
         let previousSnapshots = savedSnapshots
-        let previousIndexData = lastSavedIndexData
+        let previousRecords = lastSavedRecords
+        let indexAlreadyWritten = hasWrittenIndex
         lock.unlock()
 
         // Also seed `previousManaged` from existing index on disk if this instance hasn't loaded yet.
@@ -488,6 +521,7 @@ public final class ScalkDocumentIO: @unchecked Sendable {
         }
 
         var records: [NotebookIndexRecord] = []
+        records.reserveCapacity(notebooks.count)
         var activeFileNames = Set<String>()
         var nextFileNamesByID: [UUID: String] = [:]
         var nextSnapshots: [UUID: SavedNotebookSnapshot] = [:]
@@ -514,9 +548,9 @@ public final class ScalkDocumentIO: @unchecked Sendable {
             )
             nextSnapshots[nb.id] = newSnapshot
 
-            let fileURL = rootDirectoryURL.appendingPathComponent(fileName)
-            let isDirty = previousSnapshots[nb.id] != newSnapshot || !fm.fileExists(atPath: fileURL.path)
+            let isDirty = previousSnapshots[nb.id] != newSnapshot
             if isDirty {
+                let fileURL = rootDirectoryURL.appendingPathComponent(fileName)
                 try? nb.bufferText.write(to: fileURL, atomically: true, encoding: .utf8)
             }
 
@@ -541,22 +575,23 @@ public final class ScalkDocumentIO: @unchecked Sendable {
             }
         }
 
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let encodedIndex = try? encoder.encode(records)
-        if let encodedIndex,
-           encodedIndex != previousIndexData || !fm.fileExists(atPath: indexFileURL.path) {
-            try? encodedIndex.write(to: indexFileURL, options: [.atomic])
+        var didPersistIndex = indexAlreadyWritten
+        if records != previousRecords || !indexAlreadyWritten {
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            if let encodedIndex = try? encoder.encode(records) {
+                try? encodedIndex.write(to: indexFileURL, options: [.atomic])
+                didPersistIndex = true
+            }
         }
 
         lock.lock()
         managedFileNames = activeFileNames
         fileNamesByID = nextFileNamesByID
         savedSnapshots = nextSnapshots
-        if let encodedIndex {
-            lastSavedIndexData = encodedIndex
-        }
+        lastSavedRecords = records
+        hasWrittenIndex = didPersistIndex
         lock.unlock()
     }
 

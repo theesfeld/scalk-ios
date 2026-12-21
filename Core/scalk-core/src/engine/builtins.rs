@@ -491,7 +491,7 @@ pub fn call_builtin(
                 let val = Float::with_val(ctx.prec, &u.val).log10();
                 let ln10 = Float::with_val(ctx.prec, 10).ln();
                 let err = Float::with_val(ctx.prec, &u.err) / (Float::with_val(ctx.prec, &u.val).abs() * ln10);
-                return Ok(Val::Unc(UncVal { val, err }));
+                return Ok(Val::Unc(Box::new(UncVal { val, err })));
             }
             let f = expect_float(&args[0], ctx.prec, name, span)?;
             if f <= 0 {
@@ -1189,13 +1189,19 @@ fn eval_complex_accessor(op: &str, args: &[Val], ctx: NumCtx, span: Span) -> Eva
         return Ok(Val::Qty(out));
     }
     match (op, &args[0]) {
-        ("re", Val::Complex(ComplexVal::Exact(re, _))) => Ok(Val::rat_normalized(re.clone())),
-        ("re", Val::Complex(ComplexVal::Float(z))) => Ok(Val::Float(z.real().clone())),
-        ("im", Val::Complex(ComplexVal::Exact(_, im))) => Ok(Val::rat_normalized(im.clone())),
-        ("im", Val::Complex(ComplexVal::Float(z))) => Ok(Val::Float(z.imag().clone())),
+        ("re", Val::Complex(c)) => match c.as_ref() {
+            ComplexVal::Exact(re, _) => Ok(Val::rat_normalized(re.clone())),
+            ComplexVal::Float(z) => Ok(Val::Float(z.real().clone())),
+        },
+        ("im", Val::Complex(c)) => match c.as_ref() {
+            ComplexVal::Exact(_, im) => Ok(Val::rat_normalized(im.clone())),
+            ComplexVal::Float(z) => Ok(Val::Float(z.imag().clone())),
+        },
         ("im", v) if v.is_real() => Ok(Val::Int(Integer::from(0))),
-        ("conj", Val::Complex(ComplexVal::Exact(re, im))) => Ok(Val::complex_exact(re.clone(), -im.clone())),
-        ("conj", Val::Complex(ComplexVal::Float(z))) => Ok(Val::complex_float(z.clone().conj())),
+        ("conj", Val::Complex(c)) => match c.as_ref() {
+            ComplexVal::Exact(re, im) => Ok(Val::complex_exact(re.clone(), -im.clone())),
+            ComplexVal::Float(z) => Ok(Val::complex_float(z.clone().conj())),
+        },
         ("re" | "conj", v) if v.is_real() => Ok(v.clone()),
         ("arg", v) if v.is_number() => {
             let z = v.to_complex(ctx.prec).unwrap();
@@ -1390,12 +1396,12 @@ fn eval_science_builtins(
                 let vf = expect_float(&qa.mag, ctx.prec, "+-", span)?;
                 let ef = expect_float(&qb.mag, ctx.prec, "+-", span)?.abs();
                 let mut out = qa.clone();
-                out.mag = Box::new(Val::Unc(UncVal { val: vf, err: ef }));
+                out.mag = Box::new(Val::Unc(Box::new(UncVal { val: vf, err: ef })));
                 Ok(Val::Qty(out))
             } else {
                 let vf = expect_float(&args[0], ctx.prec, "+-", span)?;
                 let ef = expect_float(&args[1], ctx.prec, "+-", span)?.abs();
-                Ok(Val::Unc(UncVal { val: vf, err: ef }))
+                Ok(Val::Unc(Box::new(UncVal { val: vf, err: ef })))
             }
         }
         "val" | "err" | "rel-err" => {
@@ -2010,7 +2016,7 @@ fn eval_collections_and_preds(op: &str, args: &[Val], ctx: NumCtx, span: Span) -
 // ---------------------------------------------------------------------------
 
 fn make_pct_qty(scalar: Val) -> Val {
-    Val::Qty(Quantity {
+    Val::Qty(Box::new(Quantity {
         mag: Box::new(scalar),
         dim: DimVec::ZERO,
         tag: UnitTag::None,
@@ -2018,7 +2024,7 @@ fn make_pct_qty(scalar: Val) -> Val {
         disp_offset: None,
         disp_ascii: "pct".to_string(),
         disp_pretty: "%".to_string(),
-    })
+    }))
 }
 
 fn eval_pct_builtins(op: &str, args: &[Val], ctx: NumCtx, span: Span) -> EvalResult<Val> {
@@ -2045,12 +2051,12 @@ fn eval_pct_builtins(op: &str, args: &[Val], ctx: NumCtx, span: Span) -> EvalRes
                 let vf = expect_float(&q.mag, ctx.prec, "+-", span)?;
                 let ef = vf.clone().abs() * pf;
                 let mut out = q.clone();
-                out.mag = Box::new(Val::Unc(UncVal { val: vf, err: ef }));
+                out.mag = Box::new(Val::Unc(Box::new(UncVal { val: vf, err: ef })));
                 Ok(Val::Qty(out))
             } else {
                 let vf = expect_float(&args[0], ctx.prec, "+-", span)?;
                 let ef = vf.clone().abs() * pf;
-                Ok(Val::Unc(UncVal { val: vf, err: ef }))
+                Ok(Val::Unc(Box::new(UncVal { val: vf, err: ef })))
             }
         }
         "pct-change" => {
@@ -2632,7 +2638,7 @@ fn eval_finance_table_builtins(
                 return Err(Diagnostic::arity(span, "amort", "3 or 4", args.len()));
             }
             let ref_cur = match &args[0] {
-                Val::Qty(q) if q.dim == DimVec::CURRENCY => Some(q),
+                Val::Qty(q) if q.dim == DimVec::CURRENCY => Some(q.as_ref()),
                 _ => None,
             };
             let principal = extract_money_f64(&args[0], None, ctx.prec, "amort", "principal", span)?;
@@ -2722,7 +2728,7 @@ fn eval_finance_table_builtins(
                 format!("Pmt: {base_pmt:.2} · Int: {total_interest:.2}")
             };
 
-            Ok(Val::Table(TableVal {
+            Ok(Val::Table(Box::new(TableVal {
                 headers: vec![
                     "Mo".to_string(),
                     "Payment".to_string(),
@@ -2733,12 +2739,12 @@ fn eval_finance_table_builtins(
                 rows,
                 summary: Some(summary),
                 fixed_decimals: Some(2),
-            }))
+            })))
         }
         "invest" => {
             check_arity(op, args, 4, span)?;
             let ref_cur = match &args[0] {
-                Val::Qty(q) if q.dim == DimVec::CURRENCY => Some(q),
+                Val::Qty(q) if q.dim == DimVec::CURRENCY => Some(q.as_ref()),
                 _ => None,
             };
             let initial = extract_money_f64(&args[0], None, ctx.prec, "invest", "initial", span)?;
@@ -2802,7 +2808,7 @@ fn eval_finance_table_builtins(
             };
             let summary = format!("Final: {final_bal:.2} · Gain: {gain_str}");
 
-            Ok(Val::Table(TableVal {
+            Ok(Val::Table(Box::new(TableVal {
                 headers: vec![
                     "Yr".to_string(),
                     "Contributed".to_string(),
@@ -2812,7 +2818,7 @@ fn eval_finance_table_builtins(
                 rows,
                 summary: Some(summary),
                 fixed_decimals: Some(2),
-            }))
+            })))
         }
         _ => unreachable!(),
     }

@@ -622,8 +622,15 @@ public struct PrefixKeypadView: View {
                                     cornerRadius: isCompactVertical ? 12 : 16,
                                     tint: palette.bgSurface.opacity(0.22)
                                 ),
-                                haptics: haptics,
-                                isHardwareEchoed: isHardwareEchoActive(for: [item.label, item.token.trimmingCharacters(in: .whitespaces)])
+                                haptics: haptics
+                            )
+                        )
+                        .modifier(
+                            HardwareKeyEchoModifier(
+                                store: store,
+                                keys: [item.label, item.token.trimmingCharacters(in: .whitespaces)],
+                                palette: palette,
+                                cornerRadius: isCompactVertical ? 12 : 16
                             )
                         )
                         .contentShape(RoundedRectangle(cornerRadius: isCompactVertical ? 12 : 16, style: .continuous))
@@ -653,8 +660,15 @@ public struct PrefixKeypadView: View {
         .buttonStyle(
             ScalkPressButtonStyle(
                 glass: .key(palette: palette, cornerRadius: keyCornerRadius, tint: nil),
-                haptics: haptics,
-                isHardwareEchoed: isHardwareEchoActive(for: [digit])
+                haptics: haptics
+            )
+        )
+        .modifier(
+            HardwareKeyEchoModifier(
+                store: store,
+                keys: [digit],
+                palette: palette,
+                cornerRadius: keyCornerRadius
             )
         )
         .contentShape(RoundedRectangle(cornerRadius: keyCornerRadius, style: .continuous))
@@ -670,7 +684,6 @@ public struct PrefixKeypadView: View {
             palette: palette,
             haptics: haptics,
             tint: nil,
-            isHardwareEchoed: isHardwareEchoActive(for: ["0"]),
             minimumLongPressDuration: 0.35,
             longPressActionName: "Insert \(custom ?? "10^")",
             onTap: {
@@ -692,6 +705,14 @@ public struct PrefixKeypadView: View {
                     cornerBadge(corner, isBlooming: isBlooming)
                 }
         }
+        .modifier(
+            HardwareKeyEchoModifier(
+                store: store,
+                keys: ["0"],
+                palette: palette,
+                cornerRadius: keyCornerRadius
+            )
+        )
         .accessibilityLabel("0, hold for \(custom ?? "10 to the power")")
     }
 
@@ -708,7 +729,6 @@ public struct PrefixKeypadView: View {
         let resolvedAlternate = custom ?? defaultAlternate
         let corner = defaultCornerGlyph.map { cornerGlyphText(custom: custom, defaultGlyph: $0) }
             ?? custom.map { compactMacroLabel($0) }
-        let isEchoed = isHardwareEchoActive(for: [op, symbol])
 
         return Group {
             if let alternate = resolvedAlternate {
@@ -717,7 +737,6 @@ public struct PrefixKeypadView: View {
                     palette: palette,
                     haptics: haptics,
                     tint: palette.accent.opacity(0.16),
-                    isHardwareEchoed: isEchoed,
                     minimumLongPressDuration: 0.35,
                     longPressActionName: "Insert \(alternate.trimmingCharacters(in: .whitespaces))",
                     onTap: {
@@ -758,8 +777,7 @@ public struct PrefixKeypadView: View {
                 .buttonStyle(
                     ScalkPressButtonStyle(
                         glass: .key(palette: palette, cornerRadius: keyCornerRadius, tint: palette.accent.opacity(0.16)),
-                        haptics: haptics,
-                        isHardwareEchoed: isEchoed
+                        haptics: haptics
                     )
                 )
                 .contentShape(RoundedRectangle(cornerRadius: keyCornerRadius, style: .continuous))
@@ -767,6 +785,14 @@ public struct PrefixKeypadView: View {
                 .accessibilityLabel(accessibility)
             }
         }
+        .modifier(
+            HardwareKeyEchoModifier(
+                store: store,
+                keys: [op, symbol],
+                palette: palette,
+                cornerRadius: keyCornerRadius
+            )
+        )
     }
 
     private var plusSubtotalKey: some View {
@@ -775,7 +801,6 @@ public struct PrefixKeypadView: View {
             palette: palette,
             haptics: haptics,
             tint: palette.accent.opacity(0.16),
-            isHardwareEchoed: isHardwareEchoActive(for: ["+"]),
             minimumLongPressDuration: 0.35,
             longPressActionName: "Evaluate Block Subtotal",
             onTap: {
@@ -801,6 +826,14 @@ public struct PrefixKeypadView: View {
                     cornerBadge("Σ", isBlooming: isBlooming)
                 }
         }
+        .modifier(
+            HardwareKeyEchoModifier(
+                store: store,
+                keys: ["+"],
+                palette: palette,
+                cornerRadius: keyCornerRadius
+            )
+        )
         .accessibilityLabel("Add, hold for block subtotal")
     }
 
@@ -812,7 +845,6 @@ public struct PrefixKeypadView: View {
             palette: palette,
             haptics: haptics,
             tint: palette.warn.opacity(0.14),
-            isHardwareEchoed: isHardwareEchoActive(for: ["AC", "C", "escape"]),
             minimumLongPressDuration: 0.45,
             longPressActionName: "Clear Tape",
             onTap: {
@@ -844,6 +876,14 @@ public struct PrefixKeypadView: View {
                 .minimumScaleFactor(0.7)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .modifier(
+            HardwareKeyEchoModifier(
+                store: store,
+                keys: ["AC", "C", "escape"],
+                palette: palette,
+                cornerRadius: keyCornerRadius
+            )
+        )
         .accessibilityLabel(isInputEmpty ? "All Clear, hold to clear tape" : "Clear input, hold to clear tape")
     }
 
@@ -855,7 +895,6 @@ public struct PrefixKeypadView: View {
             palette: palette,
             haptics: haptics,
             tint: palette.tokKeyword.opacity(0.12),
-            isHardwareEchoed: isHardwareEchoActive(for: ["()", "(", ")"]),
             minimumLongPressDuration: 0.35,
             longPressActionName: "Insert \(custom ?? "square brackets")",
             onTap: {
@@ -881,6 +920,14 @@ public struct PrefixKeypadView: View {
                     cornerBadge(corner, isBlooming: isBlooming)
                 }
         }
+        .modifier(
+            HardwareKeyEchoModifier(
+                store: store,
+                keys: ["()", "(", ")"],
+                palette: palette,
+                cornerRadius: keyCornerRadius
+            )
+        )
         .accessibilityLabel("Smart Parentheses, hold for \(custom ?? "square brackets")")
     }
 
@@ -892,7 +939,6 @@ public struct PrefixKeypadView: View {
             palette: palette,
             haptics: haptics,
             tint: nil,
-            isHardwareEchoed: isHardwareEchoActive(for: ["."]),
             minimumLongPressDuration: 0.35,
             longPressActionName: "Insert \(custom ?? "fraction slash")",
             onTap: {
@@ -914,6 +960,14 @@ public struct PrefixKeypadView: View {
                     cornerBadge(corner, isBlooming: isBlooming)
                 }
         }
+        .modifier(
+            HardwareKeyEchoModifier(
+                store: store,
+                keys: ["."],
+                palette: palette,
+                cornerRadius: keyCornerRadius
+            )
+        )
         .accessibilityLabel("Decimal point, hold for \(custom ?? "exact fraction slash")")
     }
 
@@ -925,7 +979,6 @@ public struct PrefixKeypadView: View {
             palette: palette,
             haptics: haptics,
             tint: palette.warn.opacity(0.12),
-            isHardwareEchoed: isHardwareEchoActive(for: ["⌫", "backspace", "delete"]),
             minimumLongPressDuration: 0.38,
             longPressActionName: "Clear current input",
             onTap: {
@@ -950,6 +1003,14 @@ public struct PrefixKeypadView: View {
                 .foregroundStyle(hasInput ? palette.warn : palette.fgMuted)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .modifier(
+            HardwareKeyEchoModifier(
+                store: store,
+                keys: ["⌫", "backspace", "delete"],
+                palette: palette,
+                cornerRadius: keyCornerRadius
+            )
+        )
         .accessibilityLabel("Backspace, hold to clear current input")
     }
 
@@ -962,7 +1023,6 @@ public struct PrefixKeypadView: View {
             haptics: haptics,
             fontChoice: preferences.fontChoice,
             fontSize: isCompactVertical ? 19 : 24,
-            isHardwareEchoed: isHardwareEchoActive(for: [" ", "space", "␣"]),
             onTap: {
                 haptics.spaceTap()
                 store.insertSpace()
@@ -980,6 +1040,14 @@ public struct PrefixKeypadView: View {
                 store.isCursorScrubbing = false
             }
         )
+        .modifier(
+            HardwareKeyEchoModifier(
+                store: store,
+                keys: [" ", "space", "␣"],
+                palette: palette,
+                cornerRadius: keyCornerRadius
+            )
+        )
     }
 
     private var equalsKey: some View {
@@ -989,7 +1057,6 @@ public struct PrefixKeypadView: View {
             palette: palette,
             haptics: haptics,
             tint: palette.accent.opacity(0.82),
-            isHardwareEchoed: isHardwareEchoActive(for: ["=", "return", "enter"]),
             minimumLongPressDuration: 0.35,
             longPressActionName: "Evaluate and Copy Answer",
             onTap: {
@@ -1028,16 +1095,18 @@ public struct PrefixKeypadView: View {
                     )
                 }
         }
+        .modifier(
+            HardwareKeyEchoModifier(
+                store: store,
+                keys: ["=", "return", "enter"],
+                palette: palette,
+                cornerRadius: keyCornerRadius
+            )
+        )
         .accessibilityLabel("Evaluate, hold to evaluate and copy answer")
     }
 
     // MARK: - Helpers
-
-    private func isHardwareEchoActive(for keys: [String]) -> Bool {
-        guard let echoed = store.echoedHardwareKey else { return false }
-        let lowerEcho = echoed.lowercased()
-        return keys.contains { $0.lowercased() == lowerEcho }
-    }
 
     private var characterBeforeCursor: Character? {
         let clamped = min(max(store.cursorOffset, 0), store.inputText.count)
@@ -1139,6 +1208,41 @@ public struct PrefixKeypadView: View {
     }
 }
 
+// MARK: - Isolated Leaf Hardware Key Echo Modifier
+
+/// Observes `store.echoedHardwareKey` strictly at the leaf key level so hardware keyboard
+/// typing never invalidates `PrefixKeypadView.body` or re-diffs the 24–36 Liquid Glass keys.
+@MainActor
+private struct HardwareKeyEchoModifier: ViewModifier {
+    let store: ScalkSessionStore
+    let keys: [String]
+    let palette: ScalkPalette
+    let cornerRadius: CGFloat
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var isEchoed: Bool {
+        guard let echoed = store.echoedHardwareKey else { return false }
+        let lowerEcho = echoed.lowercased()
+        return keys.contains { $0.lowercased() == lowerEcho }
+    }
+
+    func body(content: Content) -> some View {
+        let echoed = isEchoed
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        content
+            .overlay {
+                if echoed {
+                    shape
+                        .strokeBorder(palette.accent.opacity(0.85), lineWidth: 1.6)
+                        .allowsHitTesting(false)
+                }
+            }
+            .scaleEffect(echoed && !reduceMotion ? 0.95 : 1.0)
+            .animation(reduceMotion ? nil : .spring(duration: 0.14, bounce: 0.18), value: echoed)
+    }
+}
+
 // MARK: - Zero-Lag Deterministic Dual-Action Key (Tap + Long-Press)
 
 /// Tactile keypad key supporting zero-lag rapid taps and deterministic long-press alternates.
@@ -1149,7 +1253,6 @@ private struct ScalkDualActionKey<Label: View>: View {
     let palette: ScalkPalette
     let haptics: HapticsEngine
     let tint: Color?
-    var isHardwareEchoed: Bool = false
     let minimumLongPressDuration: Double
     let longPressActionName: String
     let onTap: @MainActor () -> Void
@@ -1185,18 +1288,10 @@ private struct ScalkDualActionKey<Label: View>: View {
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        let isVisuallyDepressed = isPressed || isHardwareEchoed
         label(isAlternateBlooming)
             .scalkGlassKey(palette: palette, cornerRadius: cornerRadius, tint: tint, interactive: true)
-            .overlay {
-                if isHardwareEchoed {
-                    shape
-                        .strokeBorder(palette.accent.opacity(0.85), lineWidth: 1.6)
-                        .allowsHitTesting(false)
-                }
-            }
-            .scaleEffect(isVisuallyDepressed && !reduceMotion ? 0.95 : 1.0)
-            .animation(reduceMotion ? nil : .spring(duration: 0.14, bounce: 0.18), value: isVisuallyDepressed)
+            .scaleEffect(isPressed && !reduceMotion ? 0.95 : 1.0)
+            .animation(reduceMotion ? nil : .spring(duration: 0.14, bounce: 0.18), value: isPressed)
             .contentShape(shape)
             .hoverEffect(.lift)
             .onGeometryChange(for: CGSize.self) { proxy in
@@ -1278,7 +1373,6 @@ private struct ScalkSpacebarKey: View {
     let haptics: HapticsEngine
     let fontChoice: ScalkFontChoice
     let fontSize: CGFloat
-    var isHardwareEchoed: Bool = false
     let onTap: @MainActor () -> Void
     let onBeginScrubbing: @MainActor () -> Void
     let onMoveCursor: @MainActor (Int) -> Void
@@ -1305,7 +1399,7 @@ private struct ScalkSpacebarKey: View {
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        let isVisuallyDepressed = (isPressed && !isScrubbing) || isHardwareEchoed
+        let isVisuallyDepressed = isPressed && !isScrubbing
         HStack(spacing: isScrubbing ? 10 : 0) {
             if isScrubbing {
                 Text("‹")
@@ -1336,9 +1430,9 @@ private struct ScalkSpacebarKey: View {
             interactive: true
         )
         .overlay {
-            if isScrubbing || isHardwareEchoed {
+            if isScrubbing {
                 shape
-                    .strokeBorder(palette.accent.opacity(isHardwareEchoed ? 0.85 : 0.75), lineWidth: 1.5)
+                    .strokeBorder(palette.accent.opacity(0.75), lineWidth: 1.5)
                     .allowsHitTesting(false)
             }
         }
@@ -1448,23 +1542,20 @@ private enum ScalkPressGlassStyle: Sendable {
 private struct ScalkPressButtonStyle: ButtonStyle {
     let glass: ScalkPressGlassStyle
     let haptics: HapticsEngine?
-    let isHardwareEchoed: Bool
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(
         glass: ScalkPressGlassStyle,
-        haptics: HapticsEngine? = nil,
-        isHardwareEchoed: Bool = false
+        haptics: HapticsEngine? = nil
     ) {
         self.glass = glass
         self.haptics = haptics
-        self.isHardwareEchoed = isHardwareEchoed
     }
 
     @MainActor
     func makeBody(configuration: Configuration) -> some View {
-        let isVisuallyDepressed = configuration.isPressed || isHardwareEchoed
+        let isVisuallyDepressed = configuration.isPressed
         Group {
             switch glass {
             case .key(let palette, let cornerRadius, let tint):
@@ -1472,13 +1563,6 @@ private struct ScalkPressButtonStyle: ButtonStyle {
                 configuration.label
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .scalkGlassKey(palette: palette, cornerRadius: cornerRadius, tint: tint, interactive: true)
-                    .overlay {
-                        if isHardwareEchoed {
-                            shape
-                                .strokeBorder(palette.accent.opacity(0.85), lineWidth: 1.6)
-                                .allowsHitTesting(false)
-                        }
-                    }
                     .scaleEffect(isVisuallyDepressed && !reduceMotion ? 0.95 : 1.0)
                     .animation(reduceMotion ? nil : .spring(duration: 0.14, bounce: 0.18), value: isVisuallyDepressed)
                     .contentShape(shape)
@@ -1487,13 +1571,6 @@ private struct ScalkPressButtonStyle: ButtonStyle {
                 configuration.label
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .scalkGlassPill(palette: palette, tint: tint, isActive: isActive, interactive: true)
-                    .overlay {
-                        if isHardwareEchoed {
-                            Capsule()
-                                .strokeBorder(palette.accent.opacity(0.85), lineWidth: 1.5)
-                                .allowsHitTesting(false)
-                        }
-                    }
                     .scaleEffect(isVisuallyDepressed && !reduceMotion ? 0.95 : 1.0)
                     .animation(reduceMotion ? nil : .spring(duration: 0.14, bounce: 0.18), value: isVisuallyDepressed)
                     .contentShape(Capsule())

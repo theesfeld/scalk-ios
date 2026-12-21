@@ -122,10 +122,6 @@
 				<array>
 					<string>scalk</string>
 				</array>
-				<key>public.mime-type</key>
-				<array>
-					<string>text/plain</string>
-				</array>
 			</dict>
 		</dict>
 	</array>

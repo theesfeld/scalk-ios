@@ -155,8 +155,10 @@ pub fn convolve_or_correlate(
             let (idx, b_eff) = if correlate {
                 let rev_j = b.len() - 1 - j;
                 let cj = match &b[rev_j] {
-                    Val::Complex(ComplexVal::Exact(re, im)) => Val::complex_exact(re.clone(), -im.clone()),
-                    Val::Complex(ComplexVal::Float(z)) => Val::complex_float(z.clone().conj()),
+                    Val::Complex(c) => match c.as_ref() {
+                        ComplexVal::Exact(re, im) => Val::complex_exact(re.clone(), -im.clone()),
+                        ComplexVal::Float(z) => Val::complex_float(z.clone().conj()),
+                    },
                     other => other.clone(),
                 };
                 (i + j, cj)

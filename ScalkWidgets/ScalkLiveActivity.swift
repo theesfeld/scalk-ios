@@ -431,6 +431,7 @@ private struct ScalkLiveActivityBannerView: View {
                     .opacity(inkOpacity)
                     .lineLimit(1)
                     .truncationMode(.tail)
+                    .privacySensitive()
             }
 
             HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -440,6 +441,7 @@ private struct ScalkLiveActivityBannerView: View {
                     .foregroundStyle(accent.opacity(inkOpacity))
                     .lineLimit(1)
                     .minimumScaleFactor(0.42)
+                    .privacySensitive()
 
                 if let unit = primaryParts.unit, !unit.isEmpty {
                     Text(unit)
@@ -453,6 +455,7 @@ private struct ScalkLiveActivityBannerView: View {
                             Capsule()
                                 .strokeBorder(unitColor.opacity(0.35 * inkOpacity), lineWidth: 0.75)
                         )
+                        .privacySensitive()
                 }
                 Spacer(minLength: 0)
             }
@@ -464,6 +467,7 @@ private struct ScalkLiveActivityBannerView: View {
                     .opacity(inkOpacity * 0.85)
                     .lineLimit(1)
                     .truncationMode(.tail)
+                    .privacySensitive()
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -488,6 +492,7 @@ private struct ScalkLiveActivityBannerView: View {
                     .opacity(inkOpacity)
                     .lineLimit(1)
                     .truncationMode(.tail)
+                    .privacySensitive()
             }
 
             Text(formattedPrimary)
@@ -496,6 +501,7 @@ private struct ScalkLiveActivityBannerView: View {
                 .foregroundStyle(accent.opacity(inkOpacity))
                 .lineLimit(1)
                 .minimumScaleFactor(0.6)
+                .privacySensitive()
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 10)
@@ -524,6 +530,7 @@ private struct ScalkLiveActivityBannerView: View {
                     .opacity(inkOpacity)
                     .lineLimit(1)
                     .truncationMode(.tail)
+                    .privacySensitive()
 
                 Spacer(minLength: 4)
 
@@ -591,6 +598,7 @@ private struct ScalkLiveActivityBannerView: View {
                     .foregroundStyle(accent.opacity(inkOpacity))
                     .lineLimit(1)
                     .minimumScaleFactor(0.6)
+                    .privacySensitive()
                 if let unit = primaryParts.unit, !unit.isEmpty {
                     Text(unit)
                         .font(.scalkWidgetMono(size: 11, weight: .semibold))
@@ -603,6 +611,7 @@ private struct ScalkLiveActivityBannerView: View {
                             Capsule()
                                 .strokeBorder(unitColor.opacity(0.30 * inkOpacity), lineWidth: 0.5)
                         )
+                        .privacySensitive()
                 }
                 Spacer(minLength: 4)
                 if let secondary = formattedSecondary, !secondary.isEmpty {
@@ -611,6 +620,7 @@ private struct ScalkLiveActivityBannerView: View {
                         .foregroundStyle(.secondary)
                         .opacity(inkOpacity)
                         .lineLimit(1)
+                        .privacySensitive()
                 }
             }
 

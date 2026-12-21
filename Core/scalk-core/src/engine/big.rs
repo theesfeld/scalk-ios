@@ -1519,10 +1519,14 @@ impl IntoFloat for f32 {
 static PI_256: std::sync::OnceLock<Float> = std::sync::OnceLock::new();
 static E_256: std::sync::OnceLock<Float> = std::sync::OnceLock::new();
 
-/// Cached 256-bit Euler's number `e` (fast path for default precision, computes at `prec` otherwise).
+/// Cached 256-bit Euler's number `e` (fast path for any `prec <= 256`, computes at `prec` otherwise).
 pub fn const_e(prec: u32) -> Float {
-    if prec == 256 {
-        return E_256.get_or_init(|| Float::with_val(256, 1).exp()).clone();
+    if prec <= 256 {
+        let e256 = E_256.get_or_init(|| Float::with_val(256, 1).exp());
+        if prec == 256 {
+            return e256.clone();
+        }
+        return Float::with_val(prec, e256);
     }
     Float::with_val(prec, 1).exp()
 }
@@ -1531,10 +1535,12 @@ impl IntoFloat for float::Constant {
     fn into_float(self, prec: u32) -> Float {
         match self {
             float::Constant::Pi => {
-                if prec == 256 {
-                    return PI_256
-                        .get_or_init(|| wrap_bin(BinFloat::pi(256), 256))
-                        .clone();
+                if prec <= 256 {
+                    let pi256 = PI_256.get_or_init(|| wrap_bin(BinFloat::pi(256), 256));
+                    if prec == 256 {
+                        return pi256.clone();
+                    }
+                    return Float::with_val(prec, pi256);
                 }
                 wrap_bin(BinFloat::pi((prec as usize).max(2)), prec)
             }
@@ -1757,33 +1763,36 @@ impl Float {
                     .unwrap_or_else(|| (f64::from(self.prec) * std::f64::consts::LOG10_2).ceil() as usize + 2)
                     .max(1);
                 if radix == 10 {
-                    // Convert binary float to base-10 with `req` significant decimal digits
-                    let dec: FBig<HalfEven, 10> = fb
-                        .clone()
-                        .with_base_and_precision::<10>(req)
-                        .value();
-                    let sig_u = dec.repr().significand().unsigned_abs();
-                    if sig_u.is_zero() {
-                        return (neg, "0".to_string(), None);
+                    if let Some((digits, exp10)) = try_format_dec_f64_fast(fb, req) {
+                        return (neg, digits, Some(exp10));
                     }
-                    let mut digits = sig_u.to_string();
-                    let dec_exp = dec.repr().exponent();
-                    // Value is sig_u * 10^dec_exp = 0.<digits> * 10^(dec_exp + digits.len())
-                    let exp10 = (dec_exp as i64 + digits.len() as i64).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
-                    while digits.len() < req {
-                        digits.push('0');
-                    }
-                    if digits.len() > req {
-                        digits.truncate(req);
-                    }
-                    (neg, digits, Some(exp10))
-                } else {
-                    let s = format!("{:.*}e", req.saturating_sub(1), self.to_f64().abs());
-                    let (m, e) = s.split_once('e').unwrap_or((&s, "0"));
-                    let digits: String = m.chars().filter(|c| *c != '.').collect();
-                    let exp = e.parse::<i32>().unwrap_or(0) + 1;
-                    (neg, digits, Some(exp))
+                    return format_dec_dashu(fb, neg, req);
                 }
+                let s = format!("{:.*}e", req.saturating_sub(1), self.to_f64().abs());
+                let (m, e) = s.split_once('e').unwrap_or((&s, "0"));
+                let digits: String = m.chars().filter(|c| *c != '.').collect();
+                let exp = e.parse::<i32>().unwrap_or(0) + 1;
+                (neg, digits, Some(exp))
+            }
+        }
+    }
+
+    /// Reference base-10 conversion directly through `dashu::FBig::<HalfEven, 10>` (for parity testing).
+    #[doc(hidden)]
+    pub fn to_sign_string_exp_dashu(&self, num_digits: Option<usize>) -> (bool, String, Option<i32>) {
+        match &self.repr {
+            FloatRepr::Nan => (false, "NaN".to_string(), None),
+            FloatRepr::PosInf => (false, "inf".to_string(), None),
+            FloatRepr::NegInf => (true, "inf".to_string(), None),
+            FloatRepr::Finite(fb) => {
+                if repr_is_zero(fb) {
+                    return (fb.sign() == Sign::Negative, "0".to_string(), None);
+                }
+                let neg = fb.sign() == Sign::Negative;
+                let req = num_digits
+                    .unwrap_or_else(|| (f64::from(self.prec) * std::f64::consts::LOG10_2).ceil() as usize + 2)
+                    .max(1);
+                format_dec_dashu(fb, neg, req)
             }
         }
     }
@@ -3924,6 +3933,197 @@ impl ops::Pow<u32> for Complex {
         };
         Complex::from_cfp(cctx(p).powi(&a, IBig::from(rhs)), p)
     }
+}
+
+struct StackStr {
+    buf: [u8; 32],
+    len: usize,
+}
+
+impl StackStr {
+    const fn new() -> Self {
+        Self { buf: [0; 32], len: 0 }
+    }
+}
+
+impl std::fmt::Write for StackStr {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let bytes = s.as_bytes();
+        if self.len + bytes.len() > self.buf.len() {
+            return Err(std::fmt::Error);
+        }
+        self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+        self.len += bytes.len();
+        Ok(())
+    }
+}
+
+/// Guarded native IEEE-754 `f64` fast path for base-10 rounding to `req` (`1..=15`) significant
+/// digits. Returns `None` near a halfway decimal rounding tie or outside normal `f64` range so
+/// the caller falls back to exact `dashu::FBig::<HalfEven, 10>` conversion.
+fn try_format_dec_f64_fast(fb: &BinFloat, req: usize) -> Option<(String, i32)> {
+    use std::fmt::Write as _;
+
+    const MARGIN: u64 = 16;
+
+    if req == 0 || req > 15 {
+        return None;
+    }
+    let abs_x = fb.to_f64().value().abs();
+    if !abs_x.is_finite() || !(1e-290..=1e290).contains(&abs_x) {
+        return None;
+    }
+
+    let mut sbuf = StackStr::new();
+    if write!(&mut sbuf, "{abs_x:.16e}").is_err() {
+        return None;
+    }
+    let bytes = &sbuf.buf[..sbuf.len];
+    if bytes.len() < 20 || bytes[1] != b'.' || bytes[18] != b'e' {
+        return None;
+    }
+    if !(b'1'..=b'9').contains(&bytes[0]) {
+        return None;
+    }
+
+    let mut digs = [0u8; 17];
+    digs[0] = bytes[0];
+    digs[1..17].copy_from_slice(&bytes[2..18]);
+    if !digs[1..17].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+
+    let exp_str = std::str::from_utf8(&bytes[19..]).ok()?;
+    let sci_exp: i32 = exp_str.parse().ok()?;
+
+    // Error between exact `fb` and 17-digit formatted `abs_x` is strictly < 11.61 units of digs[16].
+    // Guard a ±16 band around the halfway midpoint so rounding matches `dashu` HalfEven bit-for-bit.
+    let mut tail_val: u64 = 0;
+    for &b in &digs[req..17] {
+        tail_val = tail_val * 10 + u64::from(b - b'0');
+    }
+    let tail_len = (17 - req) as u32;
+    let half = 5_u64 * 10_u64.pow(tail_len - 1);
+
+    if tail_val >= half - MARGIN && tail_val <= half + MARGIN {
+        return None;
+    }
+
+    let mut exp10 = sci_exp.checked_add(1)?;
+    if tail_val > half + MARGIN {
+        let mut carry = true;
+        for i in (0..req).rev() {
+            if digs[i] < b'9' {
+                digs[i] += 1;
+                carry = false;
+                break;
+            }
+            digs[i] = b'0';
+        }
+        if carry {
+            digs[0] = b'1';
+            exp10 = exp10.checked_add(1)?;
+        }
+    }
+
+    let digits = std::str::from_utf8(&digs[..req]).ok()?.to_string();
+    Some((digits, exp10))
+}
+
+fn format_dec_dashu(fb: &BinFloat, neg: bool, req: usize) -> (bool, String, Option<i32>) {
+    // Note: `dashu-float`'s `with_base_and_precision::<10>(p)` uses an internal working precision
+    // of `2 * p` when `|exponent| > 38` (true for 256-bit floats), which loses accuracy for small
+    // `p` (e.g. `p <= 6`). For `req < 12`, convert at 16 decimal digits (working precision 32) and
+    // round once using the exact `Approximation` direction so there is zero double-rounding.
+    if req < 12 {
+        const WORK_PREC: usize = 16;
+        let approx = fb.clone().abs().with_base_and_precision::<10>(WORK_PREC);
+        let (dec, rounded_dir) = match approx {
+            dashu::base::Approximation::Exact(v) => (v, Ordering::Equal),
+            dashu::base::Approximation::Inexact(v, r) => {
+                // For positive `v`: `NoOp` means `|fb| > v`; `AddOne` means `|fb| < v`.
+                let ord = match r {
+                    dashu::float::round::Rounding::AddOne => Ordering::Less,
+                    dashu::float::round::Rounding::SubOne | dashu::float::round::Rounding::NoOp => {
+                        Ordering::Greater
+                    }
+                };
+                (v, ord)
+            }
+        };
+        let sig_u = dec.repr().significand().unsigned_abs();
+        if sig_u.is_zero() {
+            return (neg, "0".to_string(), None);
+        }
+        let mut digits = sig_u.to_string();
+        let dec_exp = dec.repr().exponent();
+        let mut exp10 = (dec_exp as i64 + digits.len() as i64)
+            .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+        while digits.len() < WORK_PREC {
+            digits.push('0');
+        }
+        let b = digits.as_bytes();
+        let tail = &b[req..WORK_PREC];
+        let cmp_half = match tail[0].cmp(&b'5') {
+            Ordering::Less => Ordering::Less,
+            Ordering::Greater => Ordering::Greater,
+            Ordering::Equal => {
+                if tail[1..].iter().any(|&c| c != b'0') {
+                    Ordering::Greater
+                } else {
+                    Ordering::Equal
+                }
+            }
+        };
+        let round_up = match cmp_half {
+            Ordering::Greater => true,
+            Ordering::Less => false,
+            Ordering::Equal => match rounded_dir {
+                Ordering::Greater => true,
+                Ordering::Less => false,
+                Ordering::Equal => ((b[req - 1] - b'0') % 2) == 1,
+            },
+        };
+        let mut out = b[..req].to_vec();
+        if round_up {
+            let mut carry = true;
+            for d in out.iter_mut().rev() {
+                if *d < b'9' {
+                    *d += 1;
+                    carry = false;
+                    break;
+                }
+                *d = b'0';
+            }
+            if carry {
+                out[0] = b'1';
+                exp10 = exp10.saturating_add(1);
+            }
+        }
+        let out_str = String::from_utf8(out).unwrap_or_else(|_| "0".to_string());
+        return (neg, out_str, Some(exp10));
+    }
+
+    let dec: FBig<HalfEven, 10> = fb
+        .clone()
+        .with_base_and_precision::<10>(req)
+        .value();
+    let sig_u = dec.repr().significand().unsigned_abs();
+    if sig_u.is_zero() {
+        return (neg, "0".to_string(), None);
+    }
+    let mut digits = sig_u.to_string();
+    let dec_exp = dec.repr().exponent();
+    // Value is sig_u * 10^dec_exp = 0.<digits> * 10^(dec_exp + digits.len())
+    let exp10 = (dec_exp as i64 + digits.len() as i64)
+        .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+    while digits.len() < req {
+        digits.push('0');
+    }
+    if digits.len() > req {
+        digits.truncate(req);
+    }
+    (neg, digits, Some(exp10))
 }
 
 // Keep Hash unused warning away if needed

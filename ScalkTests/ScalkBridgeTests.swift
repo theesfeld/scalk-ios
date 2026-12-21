@@ -4,6 +4,7 @@
 import Foundation
 import SwiftUI
 import Testing
+import UniformTypeIdentifiers
 @testable import ScalkApp
 
 @Suite("scalk Rust Core FFI & App Integration")
@@ -1927,5 +1928,115 @@ struct ScalkBridgeTests {
         ctx.clearTape()
         #expect(store.entries.isEmpty)
         #expect(store.canUndoClear)
+    }
+
+    @Test("v1.2.4 optimizations: hasBuffer, Transferable export doc, palette memoization, logical snapshot equality, and trailing sheet flag")
+    @MainActor
+    func v124StoreThemeAndSDK27Compliance() throws {
+        // 1. ScalkExportDocument Transferable conformance, text/content API, and specific-first UTTypes
+        let fromText = ScalkExportDocument(text: "* 5 6")
+        #expect(fromText.text == "* 5 6")
+        #expect(fromText.content == "* 5 6")
+        let types = ScalkExportDocument.exportableContentTypes
+        #expect(types.contains(.scalkNotebook))
+        #expect(types.contains(.scalkMarkdown))
+        #expect(types.contains(.json))
+        #expect(types.contains(.commaSeparatedText))
+        #expect(types.last == .plainText)
+
+        // 2. ScalkPalette.resolve static preset fast path, memoization, and canonical Equatable
+        let defaultDark = ScalkPalette.resolve(
+            theme: .noctalia,
+            colorScheme: .dark,
+            contrast: .standard,
+            outputAccent: .themeDefault,
+            customOutputHex: nil,
+            pureBlackOLED: false
+        )
+        #expect(defaultDark == ScalkPalette.noctaliaDark)
+
+        let autoDark = ScalkPalette.resolve(
+            theme: .auto,
+            colorScheme: .dark,
+            contrast: .standard,
+            outputAccent: .themeDefault,
+            customOutputHex: nil,
+            pureBlackOLED: false
+        )
+        #expect(autoDark == ScalkPalette.noctaliaDark)
+
+        let oled1 = ScalkPalette.resolve(
+            theme: .noctalia,
+            colorScheme: .dark,
+            contrast: .standard,
+            outputAccent: .emerald,
+            customOutputHex: "#88FFAA",
+            pureBlackOLED: true
+        )
+        let oled2 = ScalkPalette.resolve(
+            theme: .noctalia,
+            colorScheme: .dark,
+            contrast: .standard,
+            outputAccent: .emerald,
+            customOutputHex: "  #88ffaa ",
+            pureBlackOLED: true
+        )
+        #expect(oled1 == oled2)
+        #expect(oled1 != defaultDark)
+
+        // 3. hasBuffer & ScalkSceneCommandContext.canClearTape
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("scalk-v124-tests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let io = ScalkDocumentIO(baseDirectory: tempDir)
+        let store = ScalkSessionStore(bridge: ScalkBridge(), documentIO: io)
+        let haptics = HapticsEngine(isEnabled: { false })
+        let ctx = ScalkSceneCommandContext(store: store, haptics: haptics)
+
+        #expect(!store.hasInput)
+        #expect(!store.hasBuffer)
+        #expect(!ctx.canClearTape)
+
+        store.bufferText = "* 7 8"
+        #expect(store.hasBuffer)
+        #expect(ctx.canClearTape)
+        store.flushPersistence()
+        let reloaded = io.loadNotebooks()
+        #expect(reloaded.first?.bufferText == "* 7 8")
+
+        store.clearTapeWithUndo()
+        #expect(!store.hasBuffer)
+        #expect(!store.hasInput)
+        #expect(!ctx.canClearTape)
+
+        // 4. Logical equality ignores `updatedAt` for WidgetKit & ActivityKit deduplication
+        let snapA = ScalkWidgetSnapshot(
+            expression: "* 5 6",
+            primaryResult: "30",
+            updatedAt: Date(timeIntervalSince1970: 100)
+        )
+        let snapB = ScalkWidgetSnapshot(
+            expression: "* 5 6",
+            primaryResult: "30",
+            updatedAt: Date(timeIntervalSince1970: 999)
+        )
+        #expect(snapA.isLogicallyEqual(to: snapB))
+
+        let stateA = ScalkActivityAttributes.ContentState(
+            expression: "* 5 6",
+            primaryResult: "30",
+            updatedAt: Date(timeIntervalSince1970: 100)
+        )
+        let stateB = ScalkActivityAttributes.ContentState(
+            expression: "* 5 6",
+            primaryResult: "30",
+            updatedAt: Date(timeIntervalSince1970: 999)
+        )
+        #expect(stateA.isLogicallyEqual(to: stateB))
+
+        // 5. scalkTrailingSheet(enabled:) overload compiles cleanly for both regular & compact widths
+        _ = Text("Sheet").scalkTrailingSheet(enabled: true)
+        _ = Text("Sheet").scalkTrailingSheet(enabled: false)
     }
 }

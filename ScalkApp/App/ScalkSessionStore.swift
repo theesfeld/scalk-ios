@@ -128,8 +128,11 @@ public final class ScalkSessionStore {
     @ObservationIgnored private var previewTask: Task<Void, Never>?
     @ObservationIgnored private var catalogLoadTask: Task<Void, Never>?
     @ObservationIgnored private var hardwareKeyEchoTask: Task<Void, Never>?
+    @ObservationIgnored private var bufferSyncTask: Task<Void, Never>?
+    @ObservationIgnored private var linkedFolderSyncTask: Task<Bool, Never>?
     @ObservationIgnored private var lastPreferences: AppPreferences?
     @ObservationIgnored private var lastPalette: ScalkPalette?
+    @ObservationIgnored private var lastPersistedWidgetSnapshot: ScalkWidgetSnapshot?
     @ObservationIgnored private var lastAppliedEngineConfig: AppliedEngineConfig?
     @ObservationIgnored private var lastAppliedFXRatesJSON: String?
     @ObservationIgnored private var activePersonalLibrary: String = ""
@@ -137,6 +140,8 @@ public final class ScalkSessionStore {
     @ObservationIgnored private var hasFreshValidEvalInSession = false
     @ObservationIgnored private var userDismissedIslandInSession = false
     @ObservationIgnored private var lastObservedExternalDismissTimestamp: Double = 0
+    @ObservationIgnored private var hasUnsyncedBufferEdit = false
+    @ObservationIgnored private var hasDirtyPersistence = false
     @ObservationIgnored private var quickUndoBannerSnapshot: TapeUndoSnapshot?
     @ObservationIgnored private var historyByNotebook: [UUID: NotebookUndoHistory] = [:]
     @ObservationIgnored private var isScrubSessionActive = false
@@ -176,11 +181,19 @@ public final class ScalkSessionStore {
         }
     }
     public var isCursorScrubbing: Bool = false
+    /// Tracks whether `bufferText` is non-empty, mutating ONLY when empty <-> non-empty flips
+    /// so menu bar commands (`canClearTape`) avoid re-rendering on every scratchpad keystroke.
+    public private(set) var hasBuffer: Bool = false
     public var bufferText: String = "" {
         didSet {
+            let nextHasBuffer = !bufferText.isEmpty
+            if hasBuffer != nextHasBuffer {
+                hasBuffer = nextHasBuffer
+            }
             guard !isSyncingBuffer else { return }
-            syncActiveNotebookBuffer(bufferText)
-            schedulePersistActiveNotebook()
+            hasUnsyncedBufferEdit = true
+            hasDirtyPersistence = true
+            scheduleSyncActiveNotebookBuffer()
         }
     }
     public var isScratchpadMode: Bool = false
@@ -292,6 +305,7 @@ public final class ScalkSessionStore {
 
         self.isSyncingBuffer = true
         self.bufferText = self.activeNotebook.bufferText
+        self.hasBuffer = !self.bufferText.isEmpty
         self.isSyncingBuffer = false
 
         if !self.bufferText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -550,7 +564,9 @@ public final class ScalkSessionStore {
         smartFixCache.removeAll(keepingCapacity: true)
         lastResult = nil
         lastError = nil
-        userBindings = []
+        if !userBindings.isEmpty {
+            userBindings = []
+        }
         resetBridgePreservingFX()
         setBufferTextInternal("")
         hasEvaluatedCurrentBuffer = true
@@ -696,11 +712,14 @@ public final class ScalkSessionStore {
         activePersonalLibrary = normalized
         if preferences.personalLibraryText != normalized {
             preferences.personalLibraryText = normalized
+        } else if didChange {
+            ScalkPersonalLibraryStore.save(normalized)
         }
-        ScalkPersonalLibraryStore.save(normalized)
-        bridge.setPersonalLibrary(normalized)
+        if didChange {
+            bridge.setPersonalLibrary(normalized)
+        }
 
-        guard didChange || !hasEvaluatedCurrentBuffer || !normalized.isEmpty else {
+        guard didChange || !hasEvaluatedCurrentBuffer else {
             return
         }
 
@@ -1332,7 +1351,9 @@ public final class ScalkSessionStore {
             smartFixCache.removeAll(keepingCapacity: true)
             lastResult = nil
             lastError = nil
-            userBindings = []
+            if !userBindings.isEmpty {
+                userBindings = []
+            }
             resetBridgePreservingFX()
             hasEvaluatedCurrentBuffer = true
             syncWidgetIfConfigured()
@@ -1411,8 +1432,8 @@ public final class ScalkSessionStore {
         let nb = ScalkNotebook(title: resolvedTitle, bufferText: "", updatedAt: Date())
         let insertIndex = notebooks.firstIndex(where: { !$0.isPinned }) ?? notebooks.endIndex
         notebooks.insert(nb, at: insertIndex)
-        selectNotebook(nb.id)
-        documentIO.saveNotebooks(notebooks)
+        selectNotebookInternal(nb.id, forceReload: false, flushBeforeSwitch: false)
+        persistActiveNotebook()
         showStatus("Created \(resolvedTitle)")
     }
 
@@ -1423,7 +1444,7 @@ public final class ScalkSessionStore {
         let pinned = notebooks[idx].isPinned
         let title = notebooks[idx].title
         sortNotebooksPinnedFirst()
-        documentIO.saveNotebooks(notebooks)
+        persistActiveNotebook()
         showStatus(pinned ? "Pinned \(title)" : "Unpinned \(title)")
     }
 
@@ -1432,6 +1453,7 @@ public final class ScalkSessionStore {
     /// Captures a named scenario snapshot of the active notebook's buffer and evaluated tape results.
     @discardableResult
     public func saveScenarioSnapshot(name: String) -> ScalkNotebookSnapshot {
+        flushPendingActiveNotebookBufferSync()
         let cleanedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let existingCount = activeNotebook.snapshots.count
         let resolvedName = cleanedName.isEmpty ? "Scenario \(existingCount + 1)" : cleanedName
@@ -1444,7 +1466,7 @@ public final class ScalkSessionStore {
         )
         if let idx = notebooks.firstIndex(where: { $0.id == activeNotebookID }) {
             notebooks[idx].snapshots.insert(snapshot, at: 0)
-            documentIO.saveNotebooks(notebooks)
+            persistActiveNotebook()
         }
         showStatus("Saved \(resolvedName)")
         return snapshot
@@ -1456,7 +1478,7 @@ public final class ScalkSessionStore {
         let beforeCount = notebooks[idx].snapshots.count
         notebooks[idx].snapshots.removeAll { $0.id == id }
         guard notebooks[idx].snapshots.count != beforeCount else { return }
-        documentIO.saveNotebooks(notebooks)
+        persistActiveNotebook()
         showStatus("Snapshot deleted")
     }
 
@@ -1578,19 +1600,30 @@ public final class ScalkSessionStore {
     }
 
     public func selectNotebook(_ id: UUID, forceReload: Bool = false) {
+        selectNotebookInternal(id, forceReload: forceReload, flushBeforeSwitch: true)
+    }
+
+    private func selectNotebookInternal(_ id: UUID, forceReload: Bool, flushBeforeSwitch: Bool) {
+        if flushBeforeSwitch {
+            flushPendingActiveNotebookBufferSync()
+        }
         guard let target = notebooks.first(where: { $0.id == id }) else { return }
         dismissUndo()
         if !forceReload, id == activeNotebookID, target.bufferText == bufferText {
             syncUndoRedoPublishedState()
             return
         }
-        flushPersistence()
+        if flushBeforeSwitch {
+            flushPersistence()
+        }
         activeNotebookID = target.id
         inputText = ""
         clearPreview()
         lastError = nil
         lastResult = nil
-        userBindings = []
+        if !userBindings.isEmpty {
+            userBindings = []
+        }
         entries = []
         smartFixCache.removeAll(keepingCapacity: true)
         resetBridgePreservingFX()
@@ -1611,10 +1644,11 @@ public final class ScalkSessionStore {
         else { return }
         notebooks[idx].title = cleaned
         notebooks[idx].updatedAt = Date()
-        documentIO.saveNotebooks(notebooks)
+        persistActiveNotebook()
     }
 
     public func deleteNotebook(_ id: UUID) {
+        flushPendingActiveNotebookBufferSync()
         guard let idx = notebooks.firstIndex(where: { $0.id == id }) else { return }
         if quickUndoBannerSnapshot?.notebookID == id {
             dismissUndo()
@@ -1632,25 +1666,32 @@ public final class ScalkSessionStore {
             smartFixCache.removeAll(keepingCapacity: true)
             lastResult = nil
             lastError = nil
-            userBindings = []
+            if !userBindings.isEmpty {
+                userBindings = []
+            }
             clearPreview()
             resetBridgePreservingFX()
             hasEvaluatedCurrentBuffer = true
             syncWidgetIfConfigured()
             syncUndoRedoPublishedState()
         } else if activeNotebookID == id {
-            selectNotebook(notebooks[0].id)
+            selectNotebookInternal(notebooks[0].id, forceReload: false, flushBeforeSwitch: false)
         } else {
             syncUndoRedoPublishedState()
         }
-        documentIO.saveNotebooks(notebooks)
+        persistActiveNotebook()
     }
 
     // MARK: - Persistence & iCloud Drive Sync Folder
 
     public func flushPersistence() {
-        documentIO.saveNotebooks(notebooks)
-        documentIO.flushPendingSaves()
+        let flushedBuffer = flushPendingActiveNotebookBufferSync()
+        if flushedBuffer || hasDirtyPersistence {
+            documentIO.saveNotebooks(notebooks)
+            hasDirtyPersistence = false
+        } else {
+            documentIO.flushPendingSaves()
+        }
     }
 
     public func linkSyncFolder(url: URL) throws {
@@ -1669,41 +1710,91 @@ public final class ScalkSessionStore {
         showStatus("Folder unlinked")
     }
 
+    /// Triggers a coordinated bidirectional iCloud Drive / Files folder sync off `@MainActor`.
+    /// Returns `true` when a linked folder is configured and sync is scheduled/in-flight.
     @discardableResult
     public func syncLinkedFolder() -> Bool {
         guard documentIO.syncFolderName != nil else { return false }
-        flushPersistence()
-        do {
-            let merged = try documentIO.syncWithLinkedFolder(localNotebooks: notebooks)
-            notebooks = merged
-            lastSyncDate = Date()
-            if let current = notebooks.first(where: { $0.id == activeNotebookID }) {
-                if current.bufferText != bufferText {
-                    dismissUndo()
-                    setBufferTextInternal(current.bufferText)
-                    if current.bufferText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        entries = []
-                        smartFixCache.removeAll(keepingCapacity: true)
-                        lastResult = nil
-                        lastError = nil
-                        userBindings = []
-                        resetBridgePreservingFX()
-                        hasEvaluatedCurrentBuffer = true
-                        syncWidgetIfConfigured()
-                    } else {
-                        evaluateBuffer()
-                    }
-                }
-            } else if let first = notebooks.first {
-                selectNotebook(first.id)
+        if linkedFolderSyncTask == nil {
+            Task { @MainActor [weak self] in
+                _ = await self?.syncLinkedFolderAsync()
             }
-            showStatus("Synced with \(linkedSyncFolderName ?? "iCloud Drive")")
-            return true
-        } catch {
-            lastError = error.localizedDescription
-            showStatus("Sync failed")
-            return false
         }
+        return true
+    }
+
+    /// Runs `NSFileCoordinator` iCloud Drive / Files folder sync off `@MainActor` via `Task.detached`,
+    /// then reconciles and applies merged notebooks back on `@MainActor`.
+    @discardableResult
+    public func syncLinkedFolderAsync() async -> Bool {
+        if let existing = linkedFolderSyncTask {
+            return await existing.value
+        }
+        guard documentIO.syncFolderName != nil else { return false }
+        flushPersistence()
+
+        let localSnapshot = notebooks
+        let preSyncActiveID = activeNotebookID
+        let preSyncBuffer = bufferText
+        let io = documentIO
+
+        let task = Task<Bool, Never> { @MainActor [weak self] in
+            defer { self?.linkedFolderSyncTask = nil }
+            do {
+                let merged = try await Task.detached(priority: .userInitiated) {
+                    try io.syncWithLinkedFolder(localNotebooks: localSnapshot)
+                }.value
+                guard let self else { return false }
+
+                var reconciled = merged
+                let userEditedDuringSync = (
+                    self.activeNotebookID == preSyncActiveID && self.bufferText != preSyncBuffer
+                )
+                if userEditedDuringSync,
+                   let idx = reconciled.firstIndex(where: { $0.id == preSyncActiveID }) {
+                    reconciled[idx].bufferText = self.bufferText
+                    reconciled[idx].updatedAt = Date()
+                }
+
+                self.notebooks = reconciled
+                self.lastSyncDate = Date()
+
+                if userEditedDuringSync {
+                    self.hasDirtyPersistence = true
+                    self.schedulePersistActiveNotebook()
+                } else if let current = self.notebooks.first(where: { $0.id == self.activeNotebookID }) {
+                    if current.bufferText != self.bufferText {
+                        self.dismissUndo()
+                        self.setBufferTextInternal(current.bufferText)
+                        if current.bufferText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            self.entries = []
+                            self.smartFixCache.removeAll(keepingCapacity: true)
+                            self.lastResult = nil
+                            self.lastError = nil
+                            if !self.userBindings.isEmpty {
+                                self.userBindings = []
+                            }
+                            self.resetBridgePreservingFX()
+                            self.hasEvaluatedCurrentBuffer = true
+                            self.syncWidgetIfConfigured()
+                        } else {
+                            self.evaluateBuffer()
+                        }
+                    }
+                } else if let first = self.notebooks.first {
+                    self.selectNotebookInternal(first.id, forceReload: false, flushBeforeSwitch: false)
+                }
+
+                self.showStatus("Synced with \(self.linkedSyncFolderName ?? "iCloud Drive")")
+                return true
+            } catch {
+                self?.lastError = error.localizedDescription
+                self?.showStatus("Sync failed")
+                return false
+            }
+        }
+        linkedFolderSyncTask = task
+        return await task.value
     }
 
     // MARK: - Import / Export
@@ -1731,6 +1822,7 @@ public final class ScalkSessionStore {
     }
 
     public func importText(_ text: String, title: String) {
+        flushPersistence()
         let cleanedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let nb = ScalkNotebook(
             title: cleanedTitle.isEmpty ? "Imported" : cleanedTitle,
@@ -1739,8 +1831,8 @@ public final class ScalkSessionStore {
         )
         let insertIndex = notebooks.firstIndex(where: { !$0.isPinned }) ?? notebooks.endIndex
         notebooks.insert(nb, at: insertIndex)
-        selectNotebook(nb.id)
-        documentIO.saveNotebooks(notebooks)
+        selectNotebookInternal(nb.id, forceReload: false, flushBeforeSwitch: false)
+        persistActiveNotebook()
         showStatus("Imported \(nb.title)")
     }
 
@@ -1968,15 +2060,6 @@ public final class ScalkSessionStore {
         let primary = isErr ? (res?.error ?? "Error") : (res?.primary ?? "0")
         let secondary = Self.formattedWidgetSecondaryPreview(for: res, preferences: preferences)
 
-        // Sync AppPreferences shared App Group state + ScalkWidgetSnapshot.
-        preferences.updateSharedState(
-            expression: expr,
-            answer: primary,
-            secondaryPreview: secondary ?? "",
-            isError: isErr,
-            palette: palette
-        )
-
         var snapshot = ScalkWidgetSnapshot(
             expression: expr,
             primaryResult: primary,
@@ -1993,6 +2076,20 @@ public final class ScalkSessionStore {
         snapshot.thousandsSeparator = preferences.thousandsSeparator
         snapshot.angleDeg = preferences.angleDeg
         snapshot.unitTokHex = palette.tokUnitHex
+
+        if let previous = lastPersistedWidgetSnapshot {
+            if previous.isLogicallyEqual(to: snapshot) {
+                return
+            }
+        } else {
+            let persisted = ScalkWidgetSnapshot.loadFromAppGroup()
+            if persisted.isLogicallyEqual(to: snapshot) {
+                lastPersistedWidgetSnapshot = snapshot
+                return
+            }
+        }
+
+        lastPersistedWidgetSnapshot = snapshot
         snapshot.saveToAppGroup()
         WidgetCenter.shared.reloadTimelines(ofKind: ScalkAppConstants.widgetKindQuick)
     }
@@ -2176,7 +2273,9 @@ public final class ScalkSessionStore {
             entries = []
             lastResult = nil
             lastError = nil
-            userBindings = []
+            if !userBindings.isEmpty {
+                userBindings = []
+            }
             resetBridgePreservingFX()
             hasEvaluatedCurrentBuffer = true
             syncWidgetIfConfigured()
@@ -2682,7 +2781,10 @@ public final class ScalkSessionStore {
     }
 
     private func refreshUserBindings() {
-        userBindings = bridge.userBindings()
+        let next = bridge.userBindings()
+        if userBindings != next {
+            userBindings = next
+        }
     }
 
     private func replaceBufferLines(forEntryAt idx: Int, with replacement: String?) -> String {
@@ -2726,8 +2828,20 @@ public final class ScalkSessionStore {
         return rebuilt.joined(separator: "\n")
     }
 
+    private static let maxActivityExpressionChars = 80
+    private static let maxActivityPrimaryChars = 112
+    private static let maxActivitySecondaryChars = 80
+    private static let maxActivityAlternateCopyChars = 64
+
+    private static func truncateForLiveActivity(_ text: String, maxChars: Int) -> String {
+        guard text.count > maxChars else { return text }
+        let safeLimit = max(1, maxChars - 1)
+        return String(text.prefix(safeLimit)) + "…"
+    }
+
     /// Builds a Live Activity `ContentState` strictly from the last 5 **valid** (`result.ok == true`)
-    /// tape entries so transient syntax/eval errors, empty tapes, or `; ready` never pollute the Island.
+    /// tape entries so transient syntax/eval errors, empty tapes, or `; ready` never pollute the Island,
+    /// bounding string lengths so the serialized payload stays safely under ActivityKit's 4 KiB cap.
     private func buildValidActivityState(
         preferences: AppPreferences,
         palette: ScalkPalette,
@@ -2741,11 +2855,42 @@ public final class ScalkSessionStore {
         let recentWindow = Array(validEntries.suffix(5))
         let historyItems: [ScalkIslandAnswerItem] = recentWindow.compactMap { entry in
             guard let res = entry.result, res.ok else { return nil }
-            let secondary = Self.formattedWidgetSecondaryPreview(for: res, preferences: preferences)
+            let rawSecondary = Self.formattedWidgetSecondaryPreview(for: res, preferences: preferences)
+            let compact = ScalkCompactResultFormatter.compactText(
+                primary: res.primary,
+                secondary: rawSecondary
+            )
+            let rawAlt = ScalkCompactResultFormatter.alternateCopy(
+                primary: res.primary,
+                secondary: rawSecondary
+            )
+            let altLabel: String?
+            let altValue: String?
+            if let rawAlt, rawAlt.value.count <= Self.maxActivityAlternateCopyChars {
+                altLabel = rawAlt.label
+                altValue = rawAlt.value
+            } else {
+                altLabel = nil
+                altValue = nil
+            }
+            let boundedExpr = Self.truncateForLiveActivity(
+                entry.expression,
+                maxChars: Self.maxActivityExpressionChars
+            )
+            let boundedPrimary = Self.truncateForLiveActivity(
+                res.primary,
+                maxChars: Self.maxActivityPrimaryChars
+            )
+            let boundedSecondary = rawSecondary.map {
+                Self.truncateForLiveActivity($0, maxChars: Self.maxActivitySecondaryChars)
+            }
             return ScalkIslandAnswerItem(
-                expression: entry.expression,
-                primaryResult: res.primary,
-                secondaryPreview: secondary
+                expression: boundedExpr,
+                primaryResult: boundedPrimary,
+                secondaryPreview: boundedSecondary,
+                compactText: compact,
+                alternateCopyLabel: altLabel,
+                alternateCopyValue: altValue
             )
         }
         guard let latest = historyItems.last else { return nil }
@@ -2784,24 +2929,55 @@ public final class ScalkSessionStore {
     }
 
     private func setBufferTextInternal(_ text: String) {
+        bufferSyncTask?.cancel()
+        bufferSyncTask = nil
+        hasUnsyncedBufferEdit = false
         isSyncingBuffer = true
         bufferText = text
         isSyncingBuffer = false
         syncActiveNotebookBuffer(text)
     }
 
+    private func scheduleSyncActiveNotebookBuffer() {
+        bufferSyncTask?.cancel()
+        bufferSyncTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled, let self else { return }
+            self.bufferSyncTask = nil
+            if self.flushPendingActiveNotebookBufferSync() {
+                self.schedulePersistActiveNotebook()
+            }
+        }
+    }
+
+    @discardableResult
+    private func flushPendingActiveNotebookBufferSync() -> Bool {
+        bufferSyncTask?.cancel()
+        bufferSyncTask = nil
+        guard hasUnsyncedBufferEdit else { return false }
+        hasUnsyncedBufferEdit = false
+        syncActiveNotebookBuffer(bufferText)
+        return true
+    }
+
     private func syncActiveNotebookBuffer(_ text: String) {
         guard let idx = notebooks.firstIndex(where: { $0.id == activeNotebookID }) else { return }
+        guard notebooks[idx].bufferText != text else { return }
         notebooks[idx].bufferText = text
         notebooks[idx].updatedAt = Date()
+        hasDirtyPersistence = true
     }
 
     private func persistActiveNotebook() {
+        flushPendingActiveNotebookBufferSync()
         documentIO.saveNotebooks(notebooks)
+        hasDirtyPersistence = false
     }
 
     private func schedulePersistActiveNotebook() {
+        flushPendingActiveNotebookBufferSync()
         documentIO.scheduleSave(notebooks)
+        hasDirtyPersistence = false
     }
 
     private static func isCommentLine(_ trimmed: String) -> Bool {
