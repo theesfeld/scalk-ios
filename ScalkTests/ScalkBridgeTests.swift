@@ -1865,4 +1865,67 @@ struct ScalkBridgeTests {
             Issue.record("Expected in->mm transform expression")
         }
     }
+
+    @Test("Constrained Dynamic Island formatter tightens answers to <= 5 chars and command context routes actions")
+    @MainActor
+    func sdk27DynamicIslandTightFormatterAndCommandContext() {
+        // Landscape Dynamic Island constrained width (`maxCharacters: 5`)
+        #expect(ScalkCompactResultFormatter.compactText(primary: "30", secondary: nil, maxCharacters: 5) == "30")
+        let tightUnit = ScalkCompactResultFormatter.compactText(primary: "420 cfm", secondary: nil, maxCharacters: 5)
+        #expect(tightUnit.count <= 5)
+        #expect(tightUnit == "420")
+
+        let tightDecimal = ScalkCompactResultFormatter.compactText(primary: "1482.35", secondary: nil, maxCharacters: 5)
+        #expect(tightDecimal.count <= 5)
+        #expect(tightDecimal == "1482")
+
+        let tightRational = ScalkCompactResultFormatter.compactText(
+            primary: "355/226",
+            secondary: "≈ 1.5707963268",
+            maxCharacters: 5
+        )
+        #expect(tightRational.count <= 5)
+        #expect(tightRational.hasPrefix("≈"))
+
+        // Menu bar command context routes directly to ScalkSessionStore and sheet triggers
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("scalk-menu-cmd-tests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let io = ScalkDocumentIO(baseDirectory: tempDir)
+        let store = ScalkSessionStore(bridge: ScalkBridge(), documentIO: io)
+        let haptics = HapticsEngine(isEnabled: { false })
+        let ctx = ScalkSceneCommandContext(store: store, haptics: haptics)
+
+        #expect(!ctx.canCopyLastAnswer)
+        #expect(!ctx.canClearTape)
+        #expect(!ctx.isScratchpadMode)
+
+        ctx.requestUnitConverter()
+        ctx.requestFunctions()
+        ctx.requestAppearance()
+        #expect(ctx.openConverterTrigger == 1)
+        #expect(ctx.openFunctionsTrigger == 1)
+        #expect(ctx.openAppearanceTrigger == 1)
+
+        store.evaluateExpression("* 6 7")
+        #expect(ctx.canCopyLastAnswer)
+        #expect(ctx.canClearTape)
+        ctx.copyLastAnswer()
+        #expect(store.statusMessage == "Copied 42")
+
+        ctx.toggleScratchpadMode()
+        #expect(ctx.isScratchpadMode)
+        ctx.toggleScratchpadMode()
+        #expect(!ctx.isScratchpadMode)
+
+        let beforeNotebooks = store.notebooks.count
+        ctx.createNewNotebook()
+        #expect(store.notebooks.count == beforeNotebooks + 1)
+
+        store.evaluateExpression("+ 1 2")
+        ctx.clearTape()
+        #expect(store.entries.isEmpty)
+        #expect(store.canUndoClear)
+    }
 }

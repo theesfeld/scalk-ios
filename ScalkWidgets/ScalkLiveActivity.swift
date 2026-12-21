@@ -167,27 +167,36 @@ struct ScalkLiveActivity: Widget {
                     .padding(.top, 2)
                 }
             } compactLeading: {
-                if state.isSteppedBack {
-                    Text("λ·\(state.selectedIndex + 1)")
-                        .font(.scalkWidgetMono(size: 11.5, weight: .bold))
-                        .foregroundStyle(accent.opacity(inkOpacity))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-                        .padding(.leading, 3)
+                if #available(iOS 27, *) {
+                    ScalkAdaptiveCompactLeadingView(
+                        isSteppedBack: state.isSteppedBack,
+                        stepIndex: state.selectedIndex + 1,
+                        accent: accent,
+                        inkOpacity: inkOpacity
+                    )
                 } else {
-                    Text("λ")
-                        .font(.scalkWidgetMono(size: 14, weight: .bold))
-                        .foregroundStyle(accent.opacity(inkOpacity))
-                        .padding(.leading, 3)
+                    ScalkCompactLeadingContent(
+                        showStepBadge: state.isSteppedBack,
+                        stepIndex: state.selectedIndex + 1,
+                        accent: accent,
+                        inkOpacity: inkOpacity
+                    )
                 }
             } compactTrailing: {
-                Text(state.compactText)
-                    .font(.scalkWidgetMono(size: 11.5, weight: .semibold))
-                    .contentTransition(.numericText())
-                    .foregroundStyle(accent.opacity(inkOpacity))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.75)
-                    .padding(.trailing, 3)
+                if #available(iOS 27, *) {
+                    ScalkAdaptiveCompactTrailingView(
+                        state: state,
+                        accent: accent,
+                        inkOpacity: inkOpacity
+                    )
+                } else {
+                    ScalkCompactTrailingContent(
+                        state: state,
+                        isLimitedInWidth: false,
+                        accent: accent,
+                        inkOpacity: inkOpacity
+                    )
+                }
             } minimal: {
                 Text("λ")
                     .font(.scalkWidgetMono(size: 11.5, weight: .bold))
@@ -272,6 +281,98 @@ struct ScalkLiveActivity: Widget {
         let b = Double(value & 0xFF) / 255.0
         let luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b
         return luminance < 0.5
+    }
+}
+
+// MARK: - Landscape / Constrained Dynamic Island Compact Views (iOS 27 Width Adaptation)
+
+@available(iOS 27, *)
+private struct ScalkAdaptiveCompactLeadingView: View {
+    let isSteppedBack: Bool
+    let stepIndex: Int
+    let accent: Color
+    let inkOpacity: Double
+
+    @Environment(\.isDynamicIslandLimitedInWidth) private var isLimitedInWidth
+
+    var body: some View {
+        ScalkCompactLeadingContent(
+            showStepBadge: isSteppedBack && !isLimitedInWidth,
+            stepIndex: stepIndex,
+            accent: accent,
+            inkOpacity: inkOpacity
+        )
+    }
+}
+
+private struct ScalkCompactLeadingContent: View {
+    let showStepBadge: Bool
+    let stepIndex: Int
+    let accent: Color
+    let inkOpacity: Double
+
+    var body: some View {
+        if showStepBadge {
+            Text("λ·\(stepIndex)")
+                .font(.scalkWidgetMono(size: 11.5, weight: .bold))
+                .foregroundStyle(accent.opacity(inkOpacity))
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .padding(.leading, 3)
+        } else {
+            Text("λ")
+                .font(.scalkWidgetMono(size: 14, weight: .bold))
+                .foregroundStyle(accent.opacity(inkOpacity))
+                .padding(.leading, 3)
+        }
+    }
+}
+
+@available(iOS 27, *)
+private struct ScalkAdaptiveCompactTrailingView: View {
+    let state: ScalkActivityAttributes.ContentState
+    let accent: Color
+    let inkOpacity: Double
+
+    @Environment(\.isDynamicIslandLimitedInWidth) private var isLimitedInWidth
+
+    var body: some View {
+        ScalkCompactTrailingContent(
+            state: state,
+            isLimitedInWidth: isLimitedInWidth,
+            accent: accent,
+            inkOpacity: inkOpacity
+        )
+    }
+}
+
+private struct ScalkCompactTrailingContent: View {
+    let state: ScalkActivityAttributes.ContentState
+    let isLimitedInWidth: Bool
+    let accent: Color
+    let inkOpacity: Double
+
+    private var displayText: String {
+        guard isLimitedInWidth else { return state.compactText }
+        if state.compactText.count <= 5 {
+            return state.compactText
+        }
+        return ScalkCompactResultFormatter.compactText(
+            primary: state.primaryResult,
+            secondary: state.secondaryPreview,
+            maxCharacters: 5
+        )
+    }
+
+    var body: some View {
+        Text(displayText)
+            .font(.scalkWidgetMono(size: isLimitedInWidth ? 10.5 : 11.5, weight: .semibold))
+            .contentTransition(.numericText())
+            .foregroundStyle(accent.opacity(inkOpacity))
+            .lineLimit(1)
+            .minimumScaleFactor(isLimitedInWidth ? 0.65 : 0.75)
+            .frame(maxWidth: isLimitedInWidth ? 44 : nil, alignment: .trailing)
+            .padding(.trailing, isLimitedInWidth ? 2 : 3)
     }
 }
 

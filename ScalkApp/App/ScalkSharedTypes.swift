@@ -325,8 +325,14 @@ public struct ScalkIslandAnswerItem: Codable, Hashable, Sendable {
 public enum ScalkCompactResultFormatter: Sendable {
     public static let maxCompactCharacters = 7
 
-    /// Produces a crisp <= 7-character compact trailing string for the Dynamic Island pill.
-    public static func compactText(primary: String, secondary: String?) -> String {
+    /// Produces a crisp compact trailing string (default <= 7 characters; pass `maxCharacters: 5`
+    /// when Dynamic Island width is constrained in landscape) for the Dynamic Island pill.
+    public static func compactText(
+        primary: String,
+        secondary: String?,
+        maxCharacters: Int = maxCompactCharacters
+    ) -> String {
+        let limit = max(3, maxCharacters)
         let trimmed = primary
             .replacingOccurrences(of: "\n", with: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -340,11 +346,11 @@ public enum ScalkCompactResultFormatter: Sendable {
             return "mat"
         }
         if trimmed.hasPrefix("[") {
-            return trimmed.count <= maxCompactCharacters ? trimmed : "vec"
+            return trimmed.count <= limit ? trimmed : "vec"
         }
 
         // Exact short fit (e.g. "30", "5/2", "1482.35", "355/226", "420 cfm", "-42.5")
-        if trimmed.count <= maxCompactCharacters {
+        if trimmed.count <= limit {
             return trimmed
         }
 
@@ -375,28 +381,28 @@ public enum ScalkCompactResultFormatter: Sendable {
             let prefix = isRational ? "≈" : ""
             let unitCompact = compactUnit(unitToken)
 
-            // Try keeping compact unit attached (no space) when it fits comfortably in <= 7 chars
+            // Try keeping compact unit attached (no space) when it fits comfortably within `limit`
             if let unitCompact, !unitCompact.isEmpty {
-                let budgetWithUnit = maxCompactCharacters - prefix.count - unitCompact.count
+                let budgetWithUnit = limit - prefix.count - unitCompact.count
                 if budgetWithUnit >= 3 {
                     let numStr = formatCompactNumber(val, maxChars: budgetWithUnit)
-                    if prefix.count + numStr.count + unitCompact.count <= maxCompactCharacters {
+                    if prefix.count + numStr.count + unitCompact.count <= limit {
                         return prefix + numStr + unitCompact
                     }
                 }
             }
 
             // Otherwise show clean number (full unit & exact value appear in Expanded view)
-            let budget = max(3, maxCompactCharacters - prefix.count)
+            let budget = max(3, limit - prefix.count)
             let numStr = formatCompactNumber(val, maxChars: budget)
             return prefix + numStr
         }
 
-        // Hex / octal / binary integer literal > 7 chars -> compact scientific from secondary if available
+        // Hex / octal / binary integer literal > limit -> compact prefix
         if valueToken.lowercased().hasPrefix("0x")
             || valueToken.lowercased().hasPrefix("0o")
             || valueToken.lowercased().hasPrefix("0b") {
-            return String(valueToken.prefix(maxCompactCharacters))
+            return String(valueToken.prefix(limit))
         }
 
         return trimmed.contains("x") ? "f(x)" : "expr"

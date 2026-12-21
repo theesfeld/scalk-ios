@@ -1408,4 +1408,21 @@ extension View {
             )
         )
     }
+
+    /// Docks modal sheets to the trailing edge on iPadOS 27+ while keeping the live tape interactive,
+    /// falling back cleanly to standard sheet presentation on iOS 26.
+    @ViewBuilder
+    public func scalkTrailingSheet() -> some View {
+        #if os(iOS)
+        if #available(iOS 27, *) {
+            self
+                .presentationPlacement(.trailing)
+                .presentationBackgroundInteraction(.enabled)
+        } else {
+            self
+        }
+        #else
+        self
+        #endif
+    }
 }

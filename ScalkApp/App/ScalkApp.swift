@@ -2,6 +2,7 @@
 // Copyright (c) 2026 TJ Theesfeld <william@theesfeld.net> — scalk for iOS & iPadOS
 
 import AppIntents
+import Observation
 import SwiftUI
 
 /// Registers scalk App Shortcuts for Siri, Spotlight, and the iPhone Action Button.
@@ -206,6 +207,168 @@ private struct ScalkSceneView: View {
     }
 }
 
+// MARK: - iPadOS & macOS Menu Bar Command Routing
+
+/// Per-scene `@MainActor` command context published via `.focusedSceneValue` so iPadOS
+/// menu bar commands and hardware keyboard shortcuts target the active window cleanly.
+@Observable
+@MainActor
+public final class ScalkSceneCommandContext {
+    public let store: ScalkSessionStore
+    public let haptics: HapticsEngine
+
+    public private(set) var openConverterTrigger: Int = 0
+    public private(set) var openFunctionsTrigger: Int = 0
+    public private(set) var openAppearanceTrigger: Int = 0
+
+    public init(store: ScalkSessionStore, haptics: HapticsEngine) {
+        self.store = store
+        self.haptics = haptics
+    }
+
+    public var canCopyLastAnswer: Bool {
+        store.lastResult?.ok == true
+    }
+
+    public var canClearTape: Bool {
+        !store.entries.isEmpty || !store.bufferText.isEmpty || !store.inputText.isEmpty
+    }
+
+    public var isScratchpadMode: Bool {
+        store.isScratchpadMode
+    }
+
+    public func createNewNotebook() {
+        haptics.utilityTap()
+        store.createNotebook()
+    }
+
+    public func requestUnitConverter() {
+        haptics.utilityTap()
+        openConverterTrigger += 1
+    }
+
+    public func requestFunctions() {
+        haptics.utilityTap()
+        openFunctionsTrigger += 1
+    }
+
+    public func requestAppearance() {
+        haptics.utilityTap()
+        openAppearanceTrigger += 1
+    }
+
+    public func toggleScratchpadMode() {
+        haptics.utilityTap()
+        withAnimation(.spring(duration: 0.28)) {
+            store.isScratchpadMode.toggle()
+        }
+    }
+
+    public func copyLastAnswer() {
+        guard let last = store.lastResult, last.ok else { return }
+        haptics.evalSuccess()
+        let payload = last.copyAscii.isEmpty ? last.primary : last.copyAscii
+        store.copyText(payload, label: "Copied \(last.primary)")
+    }
+
+    public func clearTape() {
+        haptics.destructiveTap()
+        store.clearTapeWithUndo()
+    }
+}
+
+private struct ScalkSceneCommandContextKey: FocusedValueKey {
+    typealias Value = ScalkSceneCommandContext
+}
+
+extension FocusedValues {
+    public var scalkCommandContext: ScalkSceneCommandContext? {
+        get { self[ScalkSceneCommandContextKey.self] }
+        set { self[ScalkSceneCommandContextKey.self] = newValue }
+    }
+}
+
+private struct ScalkMenuCommands: Commands {
+    @FocusedValue(\.scalkCommandContext) private var commandContext
+
+    var body: some Commands {
+        CommandGroup(replacing: .appSettings) {
+            Button {
+                commandContext?.requestAppearance()
+            } label: {
+                Label("Appearance & Settings…", systemImage: "paintbrush")
+            }
+            .keyboardShortcut(",", modifiers: .command)
+            .disabled(commandContext == nil)
+        }
+
+        CommandGroup(replacing: .newItem) {
+            Button {
+                commandContext?.createNewNotebook()
+            } label: {
+                Label("New Notebook", systemImage: "doc.badge.plus")
+            }
+            .keyboardShortcut("n", modifiers: .command)
+            .disabled(commandContext == nil)
+        }
+
+        CommandGroup(after: .pasteboard) {
+            Button {
+                commandContext?.copyLastAnswer()
+            } label: {
+                Label("Copy Last Answer", systemImage: "doc.on.doc")
+            }
+            .keyboardShortcut("c", modifiers: [.command, .shift])
+            .disabled(commandContext?.canCopyLastAnswer != true)
+        }
+
+        CommandMenu("Calculate") {
+            Button {
+                commandContext?.requestUnitConverter()
+            } label: {
+                Label("Unit Converter…", systemImage: "arrow.left.arrow.right")
+            }
+            .keyboardShortcut("u", modifiers: [.command, .shift])
+            .disabled(commandContext == nil)
+
+            Button {
+                commandContext?.requestFunctions()
+            } label: {
+                Label("Functions & Templates…", systemImage: "function")
+            }
+            .keyboardShortcut("f", modifiers: [.command, .shift])
+            .disabled(commandContext == nil)
+
+            Divider()
+
+            Button {
+                commandContext?.toggleScratchpadMode()
+            } label: {
+                Label(
+                    commandContext?.isScratchpadMode == true
+                        ? "Show Calculator Keypad"
+                        : "Toggle Scratchpad Mode",
+                    systemImage: commandContext?.isScratchpadMode == true
+                        ? "keyboard"
+                        : "note.text"
+                )
+            }
+            .keyboardShortcut("e", modifiers: [.command, .shift])
+            .disabled(commandContext == nil)
+
+            Divider()
+
+            Button(role: .destructive) {
+                commandContext?.clearTape()
+            } label: {
+                Label("Clear Tape", systemImage: "trash")
+            }
+            .disabled(commandContext?.canClearTape != true)
+        }
+    }
+}
+
 @main
 struct ScalkApp: App {
     @State private var preferences: AppPreferences
@@ -224,6 +387,9 @@ struct ScalkApp: App {
                 preferences: preferences,
                 haptics: haptics
             )
+        }
+        .commands {
+            ScalkMenuCommands()
         }
     }
 }

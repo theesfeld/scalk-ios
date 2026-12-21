@@ -218,6 +218,7 @@ public struct ScratchpadTapeView: View {
             .presentationDragIndicator(.visible)
             .presentationCornerRadius(28)
             .presentationBackground(palette.bgCanvas)
+            .scalkTrailingSheet()
         }
     }
 
@@ -597,6 +598,7 @@ public struct ScratchpadTapeView: View {
                     .padding(.top, 12)
                     .padding(.bottom, 10)
                 }
+                .scalkSwipeActionsContainer()
                 .mask(
                     VStack(spacing: 0) {
                         LinearGradient(
@@ -1327,7 +1329,110 @@ private struct TapeRowCardView: View {
         return res.copyAscii.isEmpty ? res.primary : res.copyAscii
     }
 
+    private var usesLegacySwipeGesture: Bool {
+        if #available(iOS 27, *) {
+            return false
+        }
+        return true
+    }
+
     var body: some View {
+        Group {
+            if #available(iOS 27, *) {
+                rowCardContent
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                        if !isEditing {
+                            Button(role: .destructive) {
+                                performDelete()
+                            } label: {
+                                Label("Delete", systemImage: "trash")
+                            }
+
+                            if canSwipeCopy, let res = entry.result {
+                                Button {
+                                    performSwipeCopy(
+                                        payload: cleanPrimaryCopyPayload(for: res),
+                                        label: "Copied \(displayedPrimaryText(for: res))"
+                                    )
+                                } label: {
+                                    Label("Copy", systemImage: "doc.on.doc")
+                                }
+                                .tint(palette.ok)
+                            }
+                        }
+                    }
+                    .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                        if !isEditing, !entry.isComment {
+                            if let res = entry.result, res.ok {
+                                if isLatestValid {
+                                    Button {
+                                        haptics.utilityTap()
+                                        store.insertAns()
+                                    } label: {
+                                        Label("Insert ans", systemImage: "arrow.turn.down.left")
+                                    }
+                                    .tint(palette.accent)
+                                } else {
+                                    Button {
+                                        haptics.utilityTap()
+                                        if hasPolarSecondary && isPolarSwapped {
+                                            insertValueIntoInput(displayedPrimaryText(for: res))
+                                        } else {
+                                            insertValueIntoInput(res.copyScalar.isEmpty ? res.copyAscii : res.copyScalar)
+                                        }
+                                    } label: {
+                                        Label("Insert Value", systemImage: "plus.circle")
+                                    }
+                                    .tint(palette.accent)
+                                }
+                            } else {
+                                Button {
+                                    loadIntoInputBar()
+                                } label: {
+                                    Label("Load Input", systemImage: "arrow.down.to.line")
+                                }
+                                .tint(palette.accent)
+                            }
+                        }
+                    }
+            } else {
+                legacySwipeableRowCard
+            }
+        }
+        .accessibilityAction(named: "Copy Result") {
+            if let res = entry.result, res.ok {
+                performSwipeCopy(
+                    payload: cleanPrimaryCopyPayload(for: res),
+                    label: "Copied \(displayedPrimaryText(for: res))"
+                )
+            }
+        }
+        .accessibilityAction(named: "Delete") {
+            performDelete()
+        }
+        .onChange(of: entry.result?.primary) { oldVal, newVal in
+            guard let oldVal, let newVal, oldVal != newVal, entry.result?.ok == true else { return }
+            triggerInkBloom()
+        }
+        .onChange(of: entry.expression) { _, _ in
+            if !hasPolarSecondary && isPolarSwapped {
+                isPolarSwapped = false
+            }
+        }
+        .onDisappear {
+            if isDirectScrubbing || isInlineTrackScrubbing {
+                isDirectScrubbing = false
+                isInlineTrackScrubbing = false
+                store.endScrubSession()
+            }
+            inkBloomTask?.cancel()
+            inkBloomTask = nil
+            copyFlashTask?.cancel()
+            copyFlashTask = nil
+        }
+    }
+
+    private var legacySwipeableRowCard: some View {
         ZStack {
             // Leading swipe-right copy tray
             if canSwipeCopy && (swipeOffsetX > 4 || isCopyRevealed), let res = entry.result {
@@ -1404,37 +1509,6 @@ private struct TapeRowCardView: View {
             rowCardContent
                 .offset(x: swipeOffsetX)
         }
-        .accessibilityAction(named: "Copy Result") {
-            if let res = entry.result, res.ok {
-                performSwipeCopy(
-                    payload: cleanPrimaryCopyPayload(for: res),
-                    label: "Copied \(displayedPrimaryText(for: res))"
-                )
-            }
-        }
-        .accessibilityAction(named: "Delete") {
-            performDelete()
-        }
-        .onChange(of: entry.result?.primary) { oldVal, newVal in
-            guard let oldVal, let newVal, oldVal != newVal, entry.result?.ok == true else { return }
-            triggerInkBloom()
-        }
-        .onChange(of: entry.expression) { _, _ in
-            if !hasPolarSecondary && isPolarSwapped {
-                isPolarSwapped = false
-            }
-        }
-        .onDisappear {
-            if isDirectScrubbing || isInlineTrackScrubbing {
-                isDirectScrubbing = false
-                isInlineTrackScrubbing = false
-                store.endScrubSession()
-            }
-            inkBloomTask?.cancel()
-            inkBloomTask = nil
-            copyFlashTask?.cancel()
-            copyFlashTask = nil
-        }
     }
 
     @ViewBuilder
@@ -1484,7 +1558,10 @@ private struct TapeRowCardView: View {
                         beginInlineEdit()
                     }
                 }
-                .simultaneousGesture(rowHeaderSwipeGesture)
+                .simultaneousGesture(
+                    rowHeaderSwipeGesture,
+                    including: usesLegacySwipeGesture ? .all : .none
+                )
                 .contextMenu {
                     Button {
                         beginInlineEdit()
@@ -1527,7 +1604,10 @@ private struct TapeRowCardView: View {
                             beginInlineEdit()
                         }
                     }
-                    .simultaneousGesture(rowHeaderSwipeGesture)
+                    .simultaneousGesture(
+                        rowHeaderSwipeGesture,
+                        including: usesLegacySwipeGesture ? .all : .none
+                    )
                     .contextMenu {
                         Button {
                             beginInlineEdit()
@@ -1586,7 +1666,10 @@ private struct TapeRowCardView: View {
                     inlineEditorRow(baseFontSize: baseFontSize)
                 } else {
                     expressionAndPrimaryAnswerRow(baseFontSize: baseFontSize)
-                        .simultaneousGesture(rowHeaderSwipeGesture)
+                        .simultaneousGesture(
+                            rowHeaderSwipeGesture,
+                            including: usesLegacySwipeGesture ? .all : .none
+                        )
                     rightAlignedPreviewChipsRow
                     smartErrorFixRow
                 }
@@ -3196,5 +3279,18 @@ private struct BlinkingCaretView: View {
                 value: isDimmed
             )
             .accessibilityHidden(true)
+    }
+}
+
+private extension View {
+    /// Coordinates native SwiftUI `.swipeActions` inside the tape `ScrollView` on iOS 27+
+    /// (mutual exclusion + scroll/tap dismissal), falling back cleanly on iOS 26.
+    @ViewBuilder
+    func scalkSwipeActionsContainer() -> some View {
+        if #available(iOS 27, *) {
+            self.swipeActionsContainer()
+        } else {
+            self
+        }
     }
 }

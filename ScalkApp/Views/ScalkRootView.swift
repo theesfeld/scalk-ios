@@ -29,6 +29,7 @@ public struct ScalkRootView: View {
     @State private var showHelpSheet = false
     @State private var showAboutSheet = false
     @State private var showIPadSidebar = false
+    @State private var commandContext: ScalkSceneCommandContext
 
     // File Import / Export state
     @State private var showFileImporter = false
@@ -46,6 +47,9 @@ public struct ScalkRootView: View {
         self._store = Bindable(wrappedValue: store)
         self._preferences = Bindable(wrappedValue: preferences)
         self.haptics = haptics
+        self._commandContext = State(
+            initialValue: ScalkSceneCommandContext(store: store, haptics: haptics)
+        )
     }
 
     private var palette: ScalkPalette {
@@ -60,6 +64,7 @@ public struct ScalkRootView: View {
             withLifecycleObservers(rootCanvas)
         )
         .environment(\.scalkGlassFinish, preferences.glassFinish)
+        .focusedSceneValue(\.scalkCommandContext, commandContext)
     }
 
     private var rootCanvas: some View {
@@ -140,6 +145,15 @@ public struct ScalkRootView: View {
             .onChange(of: store.lastResult) { _, _ in
                 store.syncWidgetAndLiveActivity(preferences: preferences, palette: palette)
             }
+            .onChange(of: commandContext.openConverterTrigger) { _, _ in
+                presentSheetFromMenu(.converter)
+            }
+            .onChange(of: commandContext.openFunctionsTrigger) { _, _ in
+                presentSheetFromMenu(.functions)
+            }
+            .onChange(of: commandContext.openAppearanceTrigger) { _, _ in
+                presentSheetFromMenu(.appearance)
+            }
     }
 
     private func withModalPresentations<Content: View>(_ content: Content) -> some View {
@@ -161,6 +175,7 @@ public struct ScalkRootView: View {
                     .presentationDragIndicator(.visible)
                     .presentationCornerRadius(28)
                     .presentationBackground(palette.bgCanvas)
+                    .scalkTrailingSheet()
                 }
                 .sheet(isPresented: $showFunctionsSheet) {
                     FunctionDrawerSheet(
@@ -173,6 +188,7 @@ public struct ScalkRootView: View {
                     .presentationDragIndicator(.visible)
                     .presentationCornerRadius(28)
                     .presentationBackground(palette.bgCanvas)
+                    .scalkTrailingSheet()
                 }
                 .sheet(isPresented: $showAppearanceSheet) {
                     AppearanceSheet(
@@ -187,6 +203,7 @@ public struct ScalkRootView: View {
                     .presentationDragIndicator(.visible)
                     .presentationCornerRadius(28)
                     .presentationBackground(palette.bgCanvas)
+                    .scalkTrailingSheet()
                 }
                 .sheet(isPresented: $showNotebooksSheet) {
                     NotebookSidebarView(
@@ -591,6 +608,52 @@ public struct ScalkRootView: View {
             return .handled
         default:
             return .ignored
+        }
+    }
+
+    private enum MenuSheetTarget {
+        case converter
+        case functions
+        case appearance
+    }
+
+    private func presentSheetFromMenu(_ target: MenuSheetTarget) {
+        let alreadyPresented: Bool
+        switch target {
+        case .converter: alreadyPresented = showConverterSheet
+        case .functions: alreadyPresented = showFunctionsSheet
+        case .appearance: alreadyPresented = showAppearanceSheet
+        }
+        guard !alreadyPresented else { return }
+
+        let anyOtherPresented = showConverterSheet
+            || showFunctionsSheet
+            || showAppearanceSheet
+            || showNotebooksSheet
+            || showHelpSheet
+            || showAboutSheet
+
+        if anyOtherPresented {
+            showConverterSheet = false
+            showFunctionsSheet = false
+            showAppearanceSheet = false
+            showNotebooksSheet = false
+            showHelpSheet = false
+            showAboutSheet = false
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(300))
+                switch target {
+                case .converter: openConverter()
+                case .functions: showFunctionsSheet = true
+                case .appearance: showAppearanceSheet = true
+                }
+            }
+        } else {
+            switch target {
+            case .converter: openConverter()
+            case .functions: showFunctionsSheet = true
+            case .appearance: showAppearanceSheet = true
+            }
         }
     }
 

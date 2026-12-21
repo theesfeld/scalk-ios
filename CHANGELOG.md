@@ -5,7 +5,16 @@ Format: [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/) · [SemVe
 
 ## [Unreleased]
 
+## [1.2.3] - 2026-12-21
+
+### Added
+- **iPadOS Menu Bar Commands (`.commands`)**: Added native scene-focused menu bar commands (`New Notebook` `⌘N`, `Unit Converter…` `⇧⌘U`, `Functions & Templates…` `⇧⌘F`, `Toggle Scratchpad Mode` `⇧⌘E`, `Copy Last Answer` `⇧⌘C`, destructive `Clear Tape`, and `Appearance & Settings…` `⌘,`) working on iPadOS 26 and tailored for iPadOS 27's permanent menu bar.
+- **Side-Docked iPad Sheets (`iOS 27+`)**: Added `#available(iOS 27, *)` `.scalkTrailingSheet()` using `presentationPlacement(.trailing)` with `presentationBackgroundInteraction(.enabled)` on `AppearanceSheet`, `UnitConverterSheet`, `FunctionDrawerSheet`, and `ParameterSlidersSheet` so users can adjust themes, units, functions, and live parameter sliders while watching the tape update.
+- **Landscape Dynamic Island Width Adaptation (`iOS 27+`)**: Added `#available(iOS 27, *)` `@Environment(\.isDynamicIslandLimitedInWidth)` adaptation in `ScalkLiveActivity` collapsing `compactLeading` to `"λ"` and tightening `compactTrailing` (`<= 5` chars) so answers never clip in landscape Dynamic Island or multi-activity layouts.
+- **Native Swipe Actions Container (`iOS 27+`)**: Adopted `#available(iOS 27, *)` `.swipeActionsContainer()` on the tape `ScrollView` with native trailing `Delete` / `Copy` and leading `Insert ans` / `Insert Value` / `Load Input` swipe actions on tape cards, preserving the custom iOS 26 swipe gesture fallback.
+
 ### Changed
+- **Xcode 27 / iOS 27 SDK (`ITMS-90725`)**: Built with Xcode 27 / iOS 27 SDK while strictly maintaining `IPHONEOS_DEPLOYMENT_TARGET = 26.0` backward compatibility with `#available(iOS 27, *)` guards on all iOS 27-only APIs.
 - **License Migration (`MITNC-1.0`)**: Relicensed `scalk-ios` to the MIT + NO CLAUDE License (`MITNC-1.0`, `SPDX-License-Identifier: LicenseRef-MITNC-1.0`, `Copyright (c) 2026 TJ Theesfeld <william@theesfeld.net>`) across `LICENSE`, `NOTICE`, `Core/scalk-core/Cargo.toml` (`license-file = "../../LICENSE"`), source SPDX headers, in-app About/Settings/Guide views, and repository documentation.
 
 ## [1.2.2] - 2026-12-19
